@@ -1,0 +1,18 @@
+# dependencies
+/node_modules
+
+# next.js
+/.next/
+/out/
+next-env.d.ts
+*.tsbuildinfo
+
+# secrets: keep only the example
+.env*
+!.env.example
+
+# teaching sessions and runs (steps, recordings, screenshots, live-view links)
+/runs/
+
+.DS_Store
+npm-debug.log*
