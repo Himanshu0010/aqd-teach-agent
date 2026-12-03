@@ -25,7 +25,7 @@ export default function Home() {
   const missing = health
     ? [
         !health.steel && "STEEL_API_KEY (needed for the browser)",
-        !health.anthropic && "ANTHROPIC_API_KEY (needed to turn a demo into a procedure)",
+        !health.anthropic && "ANTHROPIC_API_KEY (needed to turn a demo into instructions)",
       ].filter(Boolean)
     : [];
 
@@ -33,7 +33,7 @@ export default function Home() {
     <div className="shell">
       <aside className="sidebar">
         <h1>Teach the agent</h1>
-        <p className="sub">Show a browser task once. Review it. Let the agent run it.</p>
+        <p className="sub">Show a browser task once. Review the instructions. Let the agent follow them.</p>
         <button className="btn block" onClick={() => setSelected("new")}>
           New teaching
         </button>
@@ -45,10 +45,11 @@ export default function Home() {
             {procedures.map((p) => (
               <li key={p.id}>
                 <button className={selected === p.id ? "active" : ""} onClick={() => setSelected(p.id)}>
-                  <span className="t">{p.title}</span>
-                  <span className="m">
-                    {p.steps} steps · {p.createdAt ? new Date(p.createdAt).toLocaleString() : ""}
+                  <span className="t">
+                    {p.title}
+                    {p.legacy && <span className="badge muted">legacy</span>}
                   </span>
+                  <span className="m">{p.createdAt ? new Date(p.createdAt).toLocaleString() : ""}</span>
                 </button>
               </li>
             ))}
@@ -62,7 +63,7 @@ export default function Home() {
         )}
         {health && !health.openai && selected === "new" && (
           <p className="notice warn">
-            No OPENAI_API_KEY: your voice is recorded but not transcribed, so the procedure is built from your clicks
+            No OPENAI_API_KEY: your voice is recorded but not transcribed, so the instructions are built from your clicks
             only.
           </p>
         )}

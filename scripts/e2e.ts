@@ -1,9 +1,11 @@
 // Full loop on Steel's practice site, no person needed:
-//   teach (simulated person in the live browser) -> compile with Claude -> replay in a new browser.
+//   teach (simulated person in the live browser) -> compile the demo into instructions with the Flue compiler.
 import { startTeaching } from "../lib/teach";
-import { compileProcedure, toMarkdown } from "../lib/compile";
-import { saveProcedure } from "../lib/procedures";
-import { startRun } from "../lib/runner";
+import { compileTask } from "../lib/compile";
+import { saveTask, toMarkdown } from "../lib/procedures";
+
+// A script is its own process: keep Flue's state in memory so it never contends with a running server for runs/flue.db.
+process.env.FLUE_DB ??= ":memory:";
 
 const USER = "tomsmith";
 const PASS = "SuperSecretPassword!"; // public demo credentials printed on the practice page
@@ -28,15 +30,11 @@ console.log(`recorded ${steps.length} steps`);
 const narration =
   "I'm signing in to the practice portal. Username first, then the password, then Login. " +
   "It worked when the secure area page opens. If it says the password is invalid, stop and tell me.";
-const { procedure } = await compileProcedure({ steps, startedAt, narration });
-await saveProcedure(t.id, procedure);
-console.log(`\n${toMarkdown(procedure)}`);
+const task = await compileTask({ steps, startedAt, narration });
+await saveTask(t.id, task);
+console.log(`\n${toMarkdown(task)}`);
 
-const inputs: Record<string, string> = {};
-const secrets: Record<string, string> = {};
-for (const i of procedure.inputs) (i.source === "secret" ? secrets : inputs)[i.name] = i.source === "secret" ? PASS : i.example;
-const run = await startRun({ procedure, procedureId: t.id, inputs, secrets, autoApprove: true });
-const result = await run.done;
-for (const e of result.events) console.log(`${e.n}. ${e.status.padEnd(8)} ${e.instruction}${e.detail ? ` -- ${e.detail}` : ""}`);
-console.log(`\nreplay: ${result.status}, final page ${result.finalUrl}`);
-process.exit(result.status === "succeeded" ? 0 : 1);
+// The next PR adds the LLM run of these instructions in a fresh browser.
+const ok = task.instructions.trim().length > 0 && task.inputs.some((i) => i.source === "secret");
+console.log(ok ? "e2e ok: instructions compiled, password is a secret input" : "e2e FAILED: instructions empty or no secret input");
+process.exit(ok ? 0 : 1);

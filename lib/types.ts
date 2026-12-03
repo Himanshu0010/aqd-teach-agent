@@ -1,5 +1,5 @@
 // Plain data types shared by the server and the UI.
-import type { Procedure } from "./procedure-schema";
+import type { TaughtTask } from "./task-schema";
 
 /** One step captured by lib/recorder.js (or a navigation seen by the server). */
 export type RecordedStep = {
@@ -15,21 +15,8 @@ export type RecordedStep = {
   key?: string;
 };
 
-export type ProcedureSummary = {
-  id: string;
-  title: string;
-  goal: string;
-  steps: number;
-  createdAt: number;
-};
-
-export type ProcedureDetail = {
-  id: string;
-  procedure: Procedure;
-  markdown: string;
-  narration: string;
-  createdAt: number;
-};
+export type ProcedureSummary = { id: string; title: string; goal: string; createdAt: number; legacy: boolean };
+export type ProcedureDetail = { id: string; task: TaughtTask; narration: string; createdAt: number; legacy: boolean; recordedSteps: number };
 
 export type TeachStopResult = {
   id: string;
@@ -41,36 +28,31 @@ export type TeachStopResult = {
   procedureId?: string;
 };
 
-export type RunStatus =
-  | "running"
-  | "waiting_approval"
-  | "succeeded"
-  | "stopped_for_approval"
-  | "needs_repair"
-  | "verify_failed"
-  | "error";
+export type RunStatus = "starting" | "running" | "waiting_approval" | "waiting_person" | "succeeded" | "failed" | "stopped" | "error";
+export const FINISHED: RunStatus[] = ["succeeded", "failed", "stopped", "error"];
 
-export type RunEvent = {
-  n: number;
-  action: string;
-  instruction: string;
-  status: "ok" | "failed" | "declined";
-  detail?: string;
-  ms?: number;
-};
+/** One line in the run log. `text` is the model's own short "why" for an action, or a status note. */
+export type RunEvent = { n: number; at: number; kind: "action" | "note" | "approval" | "person" | "finish" | "error"; tool: string; text: string; ok: boolean; detail?: string };
+
+export type RunWaiting =
+  | { kind: "approval"; action: string; reason: string }
+  | { kind: "person"; question: string; takeOver: boolean };
 
 export type RunView = {
   id: string;
   procedureId: string;
   status: RunStatus;
+  model: string;
+  /** Watch-only live view. */
   viewerUrl: string;
+  /** Interactive live view; set only while waiting for a person to take over. */
+  controlUrl?: string;
   events: RunEvent[];
-  pendingApproval?: { n: number; instruction: string; reason: string };
+  waiting?: RunWaiting;
+  summary?: string;
+  startedAt: number;
+  endedAt?: number;
   finalUrl?: string;
   hasScreenshot?: boolean;
   error?: string;
-  startedAt: number;
-  endedAt?: number;
 };
-
-export const FINISHED: RunStatus[] = ["succeeded", "stopped_for_approval", "needs_repair", "verify_failed", "error"];

@@ -9,6 +9,8 @@ const SOURCE: Record<string, string> = { matter: "from the matter", ask_person: 
 export default function ProcedureView({ id }: { id: string }) {
   const [detail, setDetail] = useState<ProcedureDetail>();
   const [error, setError] = useState<string>();
+  const [rebuilding, setRebuilding] = useState(false);
+  const [rebuildError, setRebuildError] = useState<string>();
 
   useEffect(() => {
     fetch(`/api/procedures/${id}`)
@@ -17,66 +19,92 @@ export default function ProcedureView({ id }: { id: string }) {
       .catch((e) => setError(String(e)));
   }, [id]);
 
+  async function rebuild() {
+    setRebuilding(true);
+    setRebuildError(undefined);
+    try {
+      const d = await fetch(`/api/procedures/${id}/recompile`, { method: "POST" }).then((r) => r.json());
+      if (d.error) setRebuildError(d.error);
+      else setDetail(d);
+    } catch (e) {
+      setRebuildError(String(e));
+    }
+    setRebuilding(false);
+  }
+
   if (error) return <p className="notice bad">{error}</p>;
   if (!detail) return <p className="status">Loading…</p>;
-  const p = detail.procedure;
+  const t = detail.task;
 
   return (
     <section>
-      <h2>{p.title}</h2>
+      <h2>
+        {t.title}
+        {detail.legacy && <span className="badge muted">legacy format</span>}
+      </h2>
       <p className="lead">
-        {p.goal} Starts at <a href={p.start_url} target="_blank" rel="noreferrer">{p.start_url}</a>
+        {t.goal} Starts at <a href={t.start_url} target="_blank" rel="noreferrer">{t.start_url}</a>
       </p>
+
+      {detail.legacy && (
+        <div className="notice warn">
+          <p style={{ margin: "0 0 8px" }}>
+            This was taught in the legacy format (a rigid step list), shown here converted. Rebuild it as instructions for an
+            AI agent from the saved demo{detail.recordedSteps ? ` (${detail.recordedSteps} recorded steps)` : ""}.
+          </p>
+          <button className="btn" onClick={rebuild} disabled={rebuilding || !detail.recordedSteps}>
+            {rebuilding ? "Rebuilding… (about a minute)" : "Rebuild instructions"}
+          </button>
+          {rebuildError && <p style={{ margin: "8px 0 0" }}>{rebuildError}</p>}
+        </div>
+      )}
 
       <div className="grid2">
         <div>
           <div className="card">
-            <h3>Steps</h3>
-            <ol className="steps">
-              {p.steps.map((s, i) => (
-                <li key={i}>
-                  {s.instruction}
-                  {s.requires_approval && <span className="badge approve">approval</span>}
-                  {s.target && (
-                    <div className="target">
-                      {s.target.role} &ldquo;{s.target.name}&rdquo;
-                    </div>
-                  )}
-                  {s.requires_approval && s.approval_reason && <div className="target">{s.approval_reason}</div>}
-                </li>
-              ))}
-            </ol>
+            <h3>Instructions</h3>
+            <div style={{ whiteSpace: "pre-wrap" }}>{t.instructions}</div>
           </div>
 
-          {p.inputs.length > 0 && (
+          {t.inputs.length > 0 && (
             <div className="card">
               <h3>Inputs</h3>
               <ul className="plain">
-                {p.inputs.map((i) => (
+                {t.inputs.map((i) => (
                   <li key={i.name}>
                     <strong>{i.name}</strong> <span className="badge muted">{SOURCE[i.source] ?? i.source}</span>
-                    <div className="target">{i.description}</div>
+                    <div className="target">
+                      {i.description}
+                      {i.example ? ` e.g. “${i.example}”` : ""}
+                    </div>
                   </li>
                 ))}
               </ul>
             </div>
           )}
 
+          {t.approval_before.length > 0 && (
+            <div className="card">
+              <h3>Needs a person&rsquo;s OK before</h3>
+              <ul className="plain">{t.approval_before.map((d, i) => <li key={i}>{d}</li>)}</ul>
+            </div>
+          )}
+
           <div className="card">
             <h3>Done when</h3>
-            <ul className="plain">{p.done_when.map((d, i) => <li key={i}>{d}</li>)}</ul>
-            {p.stop_and_ask_if.length > 0 && (
+            <ul className="plain">{t.done_when.map((d, i) => <li key={i}>{d}</li>)}</ul>
+            {t.stop_and_ask_if.length > 0 && (
               <>
                 <h3 style={{ marginTop: 14 }}>Stop and ask a person if</h3>
-                <ul className="plain">{p.stop_and_ask_if.map((d, i) => <li key={i}>{d}</li>)}</ul>
+                <ul className="plain">{t.stop_and_ask_if.map((d, i) => <li key={i}>{d}</li>)}</ul>
               </>
             )}
           </div>
 
-          {p.questions.length > 0 && (
+          {t.questions.length > 0 && (
             <div className="card">
               <h3>Questions for the reviewer</h3>
-              <ul className="plain">{p.questions.map((q, i) => <li key={i}>{q}</li>)}</ul>
+              <ul className="plain">{t.questions.map((q, i) => <li key={i}>{q}</li>)}</ul>
             </div>
           )}
 
@@ -88,7 +116,7 @@ export default function ProcedureView({ id }: { id: string }) {
           )}
         </div>
 
-        <RunPanel procedureId={detail.id} procedure={p} />
+        <RunPanel procedureId={detail.id} task={t} />
       </div>
     </section>
   );

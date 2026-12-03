@@ -1,10 +1,10 @@
-// Stop teaching: release the browser, transcribe the narration, compile the procedure.
+// Stop teaching: release the browser, transcribe the narration, compile the instructions.
 import { writeFile } from "node:fs/promises";
 import path from "node:path";
 import { store } from "@/lib/store";
 import { transcribe } from "@/lib/transcribe";
-import { compileProcedure } from "@/lib/compile";
-import { saveProcedure } from "@/lib/procedures";
+import { compileTask } from "@/lib/compile";
+import { saveTask } from "@/lib/procedures";
 import type { TeachStopResult } from "@/lib/types";
 
 export async function POST(req: Request, ctx: RouteContext<"/api/teach/[id]/stop">) {
@@ -26,8 +26,8 @@ export async function POST(req: Request, ctx: RouteContext<"/api/teach/[id]/stop
     result.narrationError = String((e as Error).message || e);
   }
   try {
-    const { procedure } = await compileProcedure({ steps, startedAt, narration: result.narration });
-    await saveProcedure(id, procedure);
+    const task = await compileTask({ steps, startedAt, narration: result.narration });
+    await saveTask(id, task);
     result.procedureId = id;
   } catch (e) {
     result.compileError = String((e as Error).message || e);
