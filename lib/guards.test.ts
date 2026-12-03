@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { captchaSign, isSpaceKey, isSubmitKey, needsApproval, redactDeep, redactText, truncateSnapshot } from "./guards";
+import { APPROVAL_WINDOW, approvalCovers, pageKey, captchaSign, countAction, isSpaceKey, isSubmitKey, needsApproval, redactDeep, redactText, truncateSnapshot, uncountAction, useApproval, type Approval } from "./guards";
 
 test("needsApproval matches risky names", () => {
   for (const n of ["Submit application", "Send", "Pay now", "Sign in", "Delete account", "Remove item", "Confirm", "Place order", "Purchase", "Transfer funds", "Lodge complaint", "File a claim", "SUBMIT", "aria: send-message"]) {
@@ -50,4 +50,55 @@ test("isSubmitKey covers Enter, chords ending in Enter, and Space", () => {
   }
   assert.equal(isSpaceKey("Space"), true);
   assert.equal(isSpaceKey("Enter"), false);
+});
+
+test("approvalCovers: the approved action must name the element", () => {
+  assert.equal(approvalCovers("Click the 'Submit order' button", "Submit order"), true);
+  assert.equal(approvalCovers("Press Submit order", "Submit order | submit"), true);
+  assert.equal(approvalCovers("Submit the pizza order form", "Submit order"), true); // the risky word matches
+  assert.equal(approvalCovers("Click Place order", "Delete account"), false);
+  assert.equal(approvalCovers("Click Send", "Pay now"), false);
+});
+
+test("an approval lets exactly one guarded action through", () => {
+  let approval: Approval | undefined = { action: "Click 'Submit order'", counted: 0 };
+  const first = useApproval(approval, "Submit order");
+  assert.equal(first.allowed, true);
+  approval = first.approval;
+  assert.equal(approval, undefined, "used up by the first guarded action");
+  assert.equal(useApproval(approval, "Submit order").allowed, false, "a second guarded action needs a new approval");
+});
+
+test("an approval for one thing does not cover another", () => {
+  const approval: Approval = { action: "Click Place order", counted: 0 };
+  const r = useApproval(approval, "Delete account");
+  assert.equal(r.allowed, false);
+  assert.equal(r.approval, approval, "a mismatch does not use it up");
+});
+
+test("typing, checking, selecting and snapshots do not use up the window; clicks do", () => {
+  const approval: Approval = { action: "Click Submit order", counted: 0 };
+  for (const tool of ["browser_type", "browser_type", "browser_check", "browser_select", "browser_snapshot", "browser_type"]) {
+    assert.ok(countAction(approval, tool), tool);
+  }
+  assert.equal(approval.counted, 0);
+  for (let i = 0; i < APPROVAL_WINDOW; i++) assert.ok(countAction(approval, "browser_click"), `click ${i + 1}`);
+  assert.equal(countAction(approval, "browser_click"), undefined, "the next counted action is past the window");
+  assert.equal(useApproval(approval, "Submit order").allowed, false, "an expired approval allows nothing");
+});
+
+test("a refused action is given back to the window", () => {
+  const approval: Approval = { action: "Click Submit order", counted: 0 };
+  countAction(approval, "browser_click");
+  uncountAction(approval, "browser_click");
+  uncountAction(approval, "browser_type"); // never counted
+  assert.equal(approval.counted, 0);
+});
+
+test("an approval only counts on the page it was given on", () => {
+  const page = pageKey("https://httpbin.org/forms/post?x=1#top");
+  assert.equal(page, "https://httpbin.org/forms/post");
+  const approval: Approval = { action: "Click 'Submit order'", counted: 0, page };
+  assert.equal(useApproval(approval, "Submit payment", "https://shop.example.com/checkout").allowed, false, "another page needs its own approval");
+  assert.equal(useApproval(approval, "Submit order", pageKey("https://httpbin.org/forms/post")).allowed, true);
 });

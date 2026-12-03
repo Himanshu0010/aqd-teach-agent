@@ -3,6 +3,7 @@
 // Secrets come from SECRET_<NAME> in the environment (never from the command line). Approvals and questions are asked on stdin.
 import { createInterface } from "node:readline/promises";
 import { getProcedure } from "../lib/procedures";
+import { stopRun } from "../lib/runs";
 import { answer, approve, driveRun } from "./drive";
 
 process.env.FLUE_DB ??= ":memory:";
@@ -28,6 +29,23 @@ if (!detail) {
 console.log(`${detail.task.title}\ninputs: ${detail.task.inputs.map((i) => `${i.name}${i.source === "secret" ? " (secret, from SECRET_" + i.name.toUpperCase() + ")" : ""}`).join(", ") || "none"}\n`);
 
 const rl = createInterface({ input: process.stdin, output: process.stdout });
+
+// Ctrl-C stops the run (aborts the agent, closes the browser, releases the Steel session) before exiting. A second Ctrl-C quits at once.
+let runId: string | undefined;
+let interrupted = false;
+const stopAndExit = async () => {
+  await stopRun(runId!).catch((e) => console.error(String((e as Error).message || e)));
+  process.exit(130);
+};
+const interrupt = () => {
+  if (interrupted) process.exit(130);
+  interrupted = true;
+  console.log("\nInterrupted: stopping the run and releasing the Steel session (Ctrl-C again to quit now)...");
+  if (runId) void stopAndExit(); // otherwise onStarted does it as soon as the run exists
+};
+process.on("SIGINT", interrupt);
+rl.on("SIGINT", interrupt); // readline swallows Ctrl-C while it waits for an answer
+
 let view;
 try {
   view = await driveRun({ procedureId, inputs, secrets: {}, autoApprove: flags.includes("--auto-approve") }, async (v) => {
@@ -39,6 +57,11 @@ try {
       const a = await rl.question(`\n${v.waiting.question}\n  your answer${v.waiting.takeOver ? " (press Enter when you are done)" : ""}: `);
       await answer(v.id, a.trim() || "Done, I finished that in the browser.");
     }
+  }, {
+    onStarted: (id) => {
+      runId = id;
+      if (interrupted) void stopAndExit();
+    },
   });
 } catch (e) {
   console.error(String((e as Error).message || e));

@@ -26,7 +26,6 @@ export function controlTools(run: Run | undefined) {
       const action = redact(run, data.action);
       const reason = redact(run, data.reason);
       if (run.autoApprove) {
-        run.approvedAtAction = run.actions;
         addEvent(run, { kind: "approval", tool: "request_approval", text: `Auto-approved: ${action}`, detail: reason });
         return { output: "approved" };
       }

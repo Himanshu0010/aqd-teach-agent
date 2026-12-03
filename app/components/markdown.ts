@@ -8,7 +8,8 @@ export type Inline =
   | { type: "token"; name: string };
 
 export type ListItem = { inline: Inline[]; sub?: List };
-export type List = { ordered: boolean; items: ListItem[] };
+/** `start` is the number of the first item of an ordered list (the markup's `start` attribute); absent means 1. */
+export type List = { ordered: boolean; items: ListItem[]; start?: number };
 
 export type Block =
   | { type: "heading"; level: 1 | 2 | 3 | 4; inline: Inline[] }
@@ -97,14 +98,15 @@ export function parseMarkdown(src: string): Block[] {
       const indent = m[1].length;
       const ordered = m[2] !== undefined;
       const item: ListItem = { inline: parseInline(m[3]) };
+      const start = ordered ? Number(m[2]) : undefined;
       if (list && lastItem && indent >= baseIndent + 2) {
-        lastItem.sub ??= { ordered, items: [] };
+        lastItem.sub ??= { ordered, items: [], ...(start !== undefined && start !== 1 ? { start } : {}) };
         lastItem.sub.items.push(item);
       } else if (list && list.ordered === ordered) {
         list.items.push(item);
         lastItem = item;
       } else {
-        const block = { type: "list" as const, ordered, items: [item] };
+        const block = { type: "list" as const, ordered, items: [item], ...(start !== undefined && start !== 1 ? { start } : {}) };
         blocks.push(block);
         list = block;
         lastItem = item;

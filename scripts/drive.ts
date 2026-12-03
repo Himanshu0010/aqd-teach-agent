@@ -16,9 +16,10 @@ export type Responder = (view: RunView) => Promise<void> | void;
 export async function driveRun(
   start: Parameters<typeof startRun>[0],
   respond: Responder,
-  { timeoutMs = 14 * 60_000 }: { timeoutMs?: number } = {},
+  { timeoutMs = 14 * 60_000, onStarted }: { timeoutMs?: number; onStarted?: (runId: string) => void } = {},
 ): Promise<RunView> {
   const first = await startRun(start);
+  onStarted?.(first.id);
   console.log(`run ${first.id}  model ${first.model}`);
   console.log(`watch it: ${first.viewerUrl}\n`);
   let printed = 0;

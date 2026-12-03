@@ -13,8 +13,12 @@ export default function Home() {
   const [selected, setSelected] = useState<string>("new");
 
   const refresh = useCallback(async () => {
-    const list = await fetch("/api/procedures").then((r) => r.json());
-    setProcedures(Array.isArray(list) ? list : []);
+    try {
+      const list = await fetch("/api/procedures").then((r) => r.json());
+      setProcedures(Array.isArray(list) ? list : []);
+    } catch {
+      // keep the list we have; the next refresh retries
+    }
   }, []);
 
   useEffect(() => {
@@ -48,6 +52,7 @@ export default function Home() {
                   <span className="t">
                     {p.title}
                     {p.legacy && <span className="badge muted">legacy</span>}
+                    {p.error && <span className="badge bad" title={p.error}>unreadable</span>}
                   </span>
                   <span className="m">{p.createdAt ? new Date(p.createdAt).toLocaleString() : ""}</span>
                 </button>

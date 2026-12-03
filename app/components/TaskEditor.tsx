@@ -2,6 +2,7 @@
 
 import { useState } from "react";
 import type { TaughtTask } from "@/lib/task-schema";
+import { tokenIssues } from "./tokens";
 
 export const NAME_RE = /^[a-z][a-z0-9_]{0,39}$/;
 const SOURCES = [
@@ -54,7 +55,7 @@ const toTask = (d: Draft): TaughtTask => ({
 function problems(d: Draft): string[] {
   const out: string[] = [];
   if (!d.title.trim()) out.push("Give the task a title.");
-  if (d.start_url.trim() && !/^https?:\/\//i.test(d.start_url.trim())) out.push("The start URL must begin with http:// or https://.");
+  if (!/^https?:\/\/\S+$/i.test(d.start_url.trim())) out.push("The start URL must be a full address beginning with http:// or https://.");
   if (!d.instructions.trim()) out.push("The instructions are empty.");
   const seen = new Set<string>();
   d.inputs.forEach((i, n) => {
@@ -82,6 +83,7 @@ export default function TaskEditor({
   const [d, setD] = useState<Draft>(() => toDraft(task));
   const [tried, setTried] = useState(false);
   const found = problems(d);
+  const dangling = tokenIssues(d.instructions, d.inputs.map((i) => i.name));
   const set = <K extends keyof Draft>(k: K, v: Draft[K]) => setD((p) => ({ ...p, [k]: v }));
   const setInput = (n: number, patch: Partial<Draft["inputs"][number]>) =>
     setD((p) => ({ ...p, inputs: p.inputs.map((i, j) => (j === n ? { ...i, ...patch } : i)) }));
@@ -187,6 +189,22 @@ export default function TaskEditor({
         {area("questions", "Questions for the reviewer", "Open points to settle in the instructions. Delete a line once it is settled.")}
       </div>
 
+      {(dangling.unknown.length > 0 || dangling.unused.length > 0) && (
+        <div className="notice warn" role="status">
+          {dangling.unknown.length > 0 && (
+            <div>
+              The instructions use {dangling.unknown.map((t) => `{{${t}}}`).join(", ")}, but no input has {dangling.unknown.length === 1 ? "that name" : "those names"}. The agent would
+              see the braces as text.
+            </div>
+          )}
+          {dangling.unused.length > 0 && (
+            <div>
+              {dangling.unused.length === 1 ? "This input is" : "These inputs are"} never used in the instructions: {dangling.unused.join(", ")}.
+            </div>
+          )}
+          <div className="hint">You can still save.</div>
+        </div>
+      )}
       {tried && found.length > 0 && (
         <div className="notice bad" role="alert">
           {found.map((p, i) => (
