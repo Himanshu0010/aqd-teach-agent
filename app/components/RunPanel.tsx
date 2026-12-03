@@ -31,6 +31,9 @@ const clock = (ms: number) => {
   return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")}`;
 };
 
+/** Identifies one request for a person: the log only grows when the model asks something new, so a repeat ask has a new key. */
+const waitKey = (run: RunView) => (run.waiting ? `${run.waiting.kind}:${run.events.length}` : "");
+
 const storageKey = (procedureId: string) => `aqd-run:${procedureId}`;
 const remember = (procedureId: string, id?: string) => {
   try {
@@ -59,6 +62,8 @@ export default function RunPanel({ procedureId, task }: { procedureId: string; t
   const [now, setNow] = useState(() => Date.now());
   const [reply, setReply] = useState("");
   const [sending, setSending] = useState(false);
+  // The request the person already answered. The buttons stay off until the polled run moves on (a new request or another status).
+  const [answered, setAnswered] = useState<string>();
   const logEnd = useRef<HTMLDivElement>(null);
 
   const active = !!run && !FINISHED.includes(run.status);
@@ -67,6 +72,7 @@ export default function RunPanel({ procedureId, task }: { procedureId: string; t
   useEffect(() => {
     setRun(undefined);
     setError(undefined);
+    setAnswered(undefined);
     setValues({});
     let id: string | null = null;
     try {
@@ -91,7 +97,10 @@ export default function RunPanel({ procedureId, task }: { procedureId: string; t
     const poll = async () => {
       try {
         const r = await fetch(`/api/runs/${runId}`);
-        if (r.ok && !stopped) setRun(await r.json());
+        if (r.ok && !stopped) {
+          setRun(await r.json());
+          setError(undefined); // a poll that works means the last failed action is no longer news
+        }
         else if (r.status === 404 && !stopped) {
           setError("The server no longer knows this run (it may have restarted).");
           setRun(undefined);
@@ -139,32 +148,42 @@ export default function RunPanel({ procedureId, task }: { procedureId: string; t
   }, [task.inputs, values, procedureId, autoApprove]);
 
   async function decide(ok: boolean) {
-    if (!run) return;
+    if (!run || sending || answered === waitKey(run)) return;
     setSending(true);
     const r = await post(`/api/runs/${run.id}/approve`, { ok });
     setSending(false);
-    if (!r.ok) setError(String(r.data.error ?? "Could not send the decision."));
+    if (r.ok) {
+      setError(undefined);
+      setAnswered(waitKey(run));
+    } else setError(String(r.data.error ?? "Could not send the decision."));
   }
 
   async function send(text: string) {
-    if (!run || !text.trim()) return;
+    if (!run || !text.trim() || sending || answered === waitKey(run)) return;
     setSending(true);
     const r = await post(`/api/runs/${run.id}/answer`, { text });
     setSending(false);
-    if (r.ok) setReply("");
-    else setError(String(r.data.error ?? "Could not send the answer."));
+    if (r.ok) {
+      setReply("");
+      setError(undefined);
+      setAnswered(waitKey(run));
+    } else setError(String(r.data.error ?? "Could not send the answer."));
   }
 
   async function stop() {
     if (!run) return;
     const r = await post(`/api/runs/${run.id}/stop`);
-    if (r.ok) setRun(r.data as unknown as RunView);
+    if (r.ok) {
+      setRun(r.data as unknown as RunView);
+      setError(undefined);
+    }
   }
 
   function again() {
     remember(procedureId);
     setRun(undefined);
     setError(undefined);
+    setAnswered(undefined);
   }
 
   // ---- before a run ----
@@ -209,6 +228,7 @@ export default function RunPanel({ procedureId, task }: { procedureId: string; t
 
   // ---- a run on screen ----
   const waiting = run.waiting;
+  const busy = sending || (!!waiting && answered === waitKey(run));
   const takeOver = waiting?.kind === "person" && waiting.takeOver && !!run.controlUrl;
   const liveUrl = takeOver ? run.controlUrl! : run.viewerUrl;
   const elapsed = clock((run.endedAt ?? now) - run.startedAt);
@@ -244,10 +264,10 @@ export default function RunPanel({ procedureId, task }: { procedureId: string; t
           </p>
           <p className="target">{waiting.reason}</p>
           <div className="row" style={{ marginBottom: 0 }}>
-            <button className="btn" onClick={() => decide(true)} disabled={sending}>
+            <button className="btn" onClick={() => decide(true)} disabled={busy}>
               Approve
             </button>
-            <button className="btn secondary" onClick={() => decide(false)} disabled={sending}>
+            <button className="btn secondary" onClick={() => decide(false)} disabled={busy}>
               Decline
             </button>
           </div>
@@ -267,11 +287,11 @@ export default function RunPanel({ procedureId, task }: { procedureId: string; t
             onKeyDown={(e) => e.key === "Enter" && send(reply)}
           />
           <div className="row" style={{ marginBottom: 0 }}>
-            <button className="btn" onClick={() => send(reply)} disabled={sending || !reply.trim()}>
+            <button className="btn" onClick={() => send(reply)} disabled={busy || !reply.trim()}>
               Send answer
             </button>
             {waiting.takeOver && (
-              <button className="btn secondary" onClick={() => send("Done, I finished that in the browser.")} disabled={sending}>
+              <button className="btn secondary" onClick={() => send("Done, I finished that in the browser.")} disabled={busy}>
                 I&apos;ve done it — continue
               </button>
             )}

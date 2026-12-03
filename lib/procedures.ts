@@ -1,9 +1,11 @@
 // A taught procedure lives in runs/<id>/: task.json (the instructions) and instructions.md (the same, readable).
 // Older sessions have procedure.json (a rigid step list); those are converted on read and flagged `legacy`.
-import { readFile, readdir, writeFile } from "node:fs/promises";
+import { readFile, readdir, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
 import * as v from "valibot";
 import { compileTask } from "./compile";
+import { legacyStepText } from "./legacy";
+export { CompileInputError } from "./compile";
 import { RUNS_DIR, isSafeId } from "./store";
 import { TaughtTask } from "./task-schema";
 import type { ProcedureDetail, ProcedureSummary, RecordedStep } from "./types";
@@ -59,7 +61,7 @@ type LegacyProcedure = {
   goal: string;
   start_url: string;
   inputs: TaughtTask["inputs"];
-  steps: { instruction: string; requires_approval?: boolean; approval_reason?: string }[];
+  steps: { instruction: string; value?: string; requires_approval?: boolean; approval_reason?: string }[];
   done_when: string[];
   stop_and_ask_if: string[];
   questions: string[];
@@ -71,7 +73,7 @@ function fromLegacy(p: LegacyProcedure): TaughtTask {
     goal: p.goal,
     start_url: p.start_url,
     inputs: p.inputs ?? [],
-    instructions: p.steps.map((s, i) => `${i + 1}. ${s.instruction}`).join("\n"),
+    instructions: p.steps.map((s, i) => `${i + 1}. ${legacyStepText(s)}`).join("\n"),
     approval_before: p.steps
       .filter((s) => s.requires_approval)
       .map((s) => (s.approval_reason ? `${s.instruction} (${s.approval_reason})` : s.instruction)),
@@ -81,26 +83,51 @@ function fromLegacy(p: LegacyProcedure): TaughtTask {
   };
 }
 
-export async function getProcedure(id: string): Promise<ProcedureDetail | undefined> {
+/** What is on disk for one session: a readable procedure, or the reason it cannot be read. undefined when there is nothing there. */
+export type Inspected = { detail: ProcedureDetail; error?: undefined } | { detail?: undefined; error: string; createdAt: number };
+
+export async function inspectProcedure(id: string): Promise<Inspected | undefined> {
   if (!isSafeId(id)) return undefined;
   const dir = path.join(RUNS_DIR, id);
+  const session = await readJson<{ startedAt?: number }>(path.join(dir, "session.json"));
   let task: TaughtTask | undefined;
   let legacy = false;
-  const saved = await readJson<unknown>(path.join(dir, "task.json"));
+  let problem: string | undefined;
+  const raw = await readFile(path.join(dir, "task.json"), "utf8").catch(() => undefined);
+  let saved: unknown;
+  if (raw !== undefined) {
+    try {
+      saved = JSON.parse(raw);
+    } catch {
+      problem = "task.json is not valid JSON";
+    }
+  }
   if (saved !== undefined) {
     const parsed = v.safeParse(TaughtTask, saved);
-    if (!parsed.success) return undefined;
-    task = parsed.output;
-  } else {
-    const old = await readJson<LegacyProcedure>(path.join(dir, "procedure.json"));
-    if (!old) return undefined;
-    task = fromLegacy(old);
-    legacy = true;
+    if (parsed.success) task = parsed.output;
+    else problem = `task.json is not valid (${parsed.issues.slice(0, 3).map((i) => `${v.getDotPath(i) ?? "root"}: ${i.message}`).join("; ")})`;
   }
-  const session = await readJson<{ startedAt?: number }>(path.join(dir, "session.json"));
+  if (!task) {
+    // No task.json, or an unreadable one: the old procedure.json is the fallback.
+    const old = await readJson<LegacyProcedure>(path.join(dir, "procedure.json"));
+    if (old && Array.isArray(old.steps)) {
+      task = fromLegacy(old);
+      legacy = true;
+      if (problem) console.warn(`[procedures] ${id}: ${problem}; showing the legacy procedure.json instead`);
+    }
+  }
+  if (!task) {
+    if (!problem) return undefined;
+    console.warn(`[procedures] ${id}: ${problem}`);
+    return { error: `${problem}. Rebuild it from the recording (npm run recompile -- ${id}) or fix the file.`, createdAt: session?.startedAt ?? 0 };
+  }
   const narration = await readFile(path.join(dir, "narration.txt"), "utf8").catch(() => "");
   const steps = await readJson<unknown[]>(path.join(dir, "steps.json"));
-  return { id, task, narration, createdAt: session?.startedAt ?? 0, legacy, recordedSteps: Array.isArray(steps) ? steps.length : 0 };
+  return { detail: { id, task, narration, createdAt: session?.startedAt ?? 0, legacy, recordedSteps: Array.isArray(steps) ? steps.length : 0 } };
+}
+
+export async function getProcedure(id: string): Promise<ProcedureDetail | undefined> {
+  return (await inspectProcedure(id))?.detail;
 }
 
 export async function listProcedures(): Promise<ProcedureSummary[]> {
@@ -108,18 +135,27 @@ export async function listProcedures(): Promise<ProcedureSummary[]> {
   const list: ProcedureSummary[] = [];
   for (const e of entries) {
     if (!e.isDirectory() || e.name.startsWith("run-")) continue;
-    const d = await getProcedure(e.name);
-    if (d) list.push({ id: d.id, title: d.task.title, goal: d.task.goal, createdAt: d.createdAt, legacy: d.legacy });
+    const r = await inspectProcedure(e.name);
+    if (!r) continue;
+    if (r.detail) list.push({ id: r.detail.id, title: r.detail.task.title, goal: r.detail.task.goal, createdAt: r.detail.createdAt, legacy: r.detail.legacy });
+    else list.push({ id: e.name, title: `Unreadable session ${e.name.slice(0, 8)}`, goal: "", createdAt: r.createdAt, legacy: false, error: r.error });
   }
   return list.sort((a, b) => b.createdAt - a.createdAt);
 }
+
+/** The caller asked about a session that is not there. Routes answer 404. */
+export class ProcedureNotFoundError extends Error {}
+/** The session exists but cannot be rebuilt (no recording). Routes answer 409. */
+export class ProcedureConflictError extends Error {}
 
 /** Rebuild the instructions from the saved demo (steps.json, narration.txt, session.json). Overwrites task.json; procedure.json is left alone. */
 export async function recompile(id: string): Promise<ProcedureDetail> {
   if (!isSafeId(id)) throw new Error("Bad procedure id");
   const dir = path.join(RUNS_DIR, id);
+  const exists = await stat(dir).then((s) => s.isDirectory(), () => false);
+  if (!exists) throw new ProcedureNotFoundError("No such session.");
   const steps = await readJson<RecordedStep[]>(path.join(dir, "steps.json"));
-  if (!steps) throw new Error("This session has no recorded steps (steps.json) to rebuild from.");
+  if (!Array.isArray(steps)) throw new ProcedureConflictError("This session has no recorded steps (steps.json) to rebuild from.");
   const session = await readJson<{ startedAt?: number }>(path.join(dir, "session.json"));
   const narration = await readFile(path.join(dir, "narration.txt"), "utf8").catch(() => "");
   const task = await compileTask({ steps, startedAt: session?.startedAt ?? steps[0]?.ts ?? Date.now(), narration });

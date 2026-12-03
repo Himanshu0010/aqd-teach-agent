@@ -8,14 +8,13 @@
 import { defineTool } from "@flue/runtime";
 import type { Locator, Page } from "playwright-core";
 import * as v from "valibot";
-import { captchaSign, isSpaceKey, isSubmitKey, needsApproval, truncateSnapshot } from "./guards";
+import { APPROVAL_WINDOW, captchaSign, countAction, isSpaceKey, isSubmitKey, needsApproval, truncateSnapshot, uncountAction, useApproval } from "./guards";
 import { GONE_MESSAGE } from "./run-prompt";
 import { addEvent, assertInCharge, redact, redactAll } from "./run-state";
 import type { Run } from "./runs";
 
 export const MAX_ACTIONS = 120;
-/** A request_approval that was approved covers the next few actions (the click, and a confirm step after it). `run.actions` is already counted when the guard runs. */
-export const APPROVAL_WINDOW = 3;
+export { APPROVAL_WINDOW };
 
 const Why = v.pipe(v.string(), v.minLength(1), v.maxLength(300), v.description("One short sentence saying why you do this; the person watching sees it live."));
 const Ref = v.pipe(v.string(), v.minLength(1), v.description("The ref of the element from the latest browser_snapshot, like e12 (without the brackets)."));
@@ -102,15 +101,21 @@ export async function labelOf(loc: Locator): Promise<Label> {
   }, undefined, { timeout: 5000 });
 }
 
-/** Refuse a click or submit that looks risky unless the run is auto-approved or a person just approved. */
+/**
+ * Refuse a click or submit that looks risky unless the run is auto-approved or a person approved exactly this. An approval names the
+ * action it covers, lasts for the next few actions (see countAction), and is used up by the first guarded action.
+ */
 function guard(run: Run, label: Label, what: string, includeForm: boolean) {
   if (run.autoApprove) return;
-  if (run.approvedAtAction !== undefined && run.actions - run.approvedAtAction <= APPROVAL_WINDOW) return;
   const hit = needsApproval(label.own) ? label.own : includeForm && needsApproval(label.form) ? label.form : "";
   if (!hit) return;
+  const decision = useApproval(run.approval, hit);
+  run.approval = decision.approval;
+  if (decision.allowed) return;
+  const covered = run.approval ? ` The approval you have is for "${run.approval.action.slice(0, 120)}", which does not name this.` : "";
   throw new Refusal(
-    `Refused: ${what} looks like an action that submits, pays, sends, signs, deletes or confirms ("${hit.slice(0, 80)}"). ` +
-      "Call request_approval first, saying exactly what will happen, and end your turn. After the person approves you can do it.",
+    `Refused: ${what} looks like an action that submits, pays, sends, signs, deletes or confirms ("${hit.slice(0, 80)}").${covered} ` +
+      "Call request_approval first, saying exactly what will happen (name the button), and end your turn. After the person approves you can do it.",
   );
 }
 
@@ -180,6 +185,7 @@ async function doAct<D extends { why: string }>(run: Run | undefined, name: stri
       throw new Error(`Action limit reached (${MAX_ACTIONS} actions). Do not act any more: call finish_run now and say how far you got.`);
     }
     run.actions++;
+    run.approval = countAction(run.approval, name);
     const before = run.page;
     try {
       const page = livePage(run);
@@ -195,7 +201,10 @@ async function doAct<D extends { why: string }>(run: Run | undefined, name: stri
         }),
       };
     } catch (e) {
-      if (e instanceof Refusal) run.actions--; // a refusal is not an action
+      if (e instanceof Refusal) {
+        run.actions--; // a refusal is not an action
+        uncountAction(run.approval, name);
+      }
       const message = redact(run, explain(e));
       addEvent(run, { kind: "action", tool: name, text: data.why, ok: false, detail: message });
       throw new Error(message);

@@ -31,6 +31,14 @@ export default function ProcedureView({ id, onChanged }: { id: string; onChanged
     load().catch((e) => setError(String(e.message ?? e)));
   }, [load]);
 
+  const notifyChanged = () => {
+    try {
+      onChanged?.();
+    } catch {
+      // the sidebar refreshes on its own next time
+    }
+  };
+
   async function save(task: TaughtTask) {
     setSaving(true);
     setSaveError(undefined);
@@ -44,10 +52,11 @@ export default function ProcedureView({ id, onChanged }: { id: string; onChanged
       if (!r.ok || body.error) {
         setSaveError(body.error ?? `Save failed (${r.status})`);
       } else {
-        await load();
+        // The PUT answered with the saved ProcedureDetail: use it as is. A refresh of the sidebar that fails is not a failed save.
+        setDetail(body as ProcedureDetail);
         setVersion((n) => n + 1);
         setEditing(false);
-        onChanged?.();
+        notifyChanged();
       }
     } catch (e) {
       setSaveError(String((e as Error).message ?? e));
@@ -67,10 +76,10 @@ export default function ProcedureView({ id, onChanged }: { id: string; onChanged
       if (d.error) {
         setRebuildError(d.error);
       } else {
-        await load();
+        setDetail(d as ProcedureDetail); // recompile answers with the new ProcedureDetail
         setVersion((n) => n + 1);
         setEditing(false);
-        onChanged?.();
+        notifyChanged();
       }
     } catch (e) {
       setRebuildError(String((e as Error).message ?? e));

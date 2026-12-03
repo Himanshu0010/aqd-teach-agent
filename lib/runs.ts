@@ -11,6 +11,7 @@ import { mkdir, readFile, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { RUNNER_MODEL } from "../agents/runner";
 import { trackTabs } from "./browser-tools";
+import type { Approval } from "./guards";
 import { ensureFlue, registeredAgent } from "./flue";
 import { getProcedure } from "./procedures";
 import { addEvent, clearWaiting, isFinished, redactAll } from "./run-state";
@@ -38,9 +39,10 @@ export type Run = RunView & {
   context: BrowserContext;
   page: Page;
   agent: ReturnType<typeof init>;
-  /** Actions taken (not snapshots) and the action count when the last approval was granted. */
+  /** Actions taken (not snapshots). */
   actions: number;
-  approvedAtAction?: number;
+  /** What a person last approved; lets one guarded action through (see lib/guards.ts). */
+  approval?: Approval;
   nudges: number;
   /** Which dispatched submission is being watched; an older one settling is ignored. */
   gen: number;
@@ -101,7 +103,7 @@ export async function getRunView(id: string): Promise<RunView | undefined> {
   }
 }
 
-const sleepless = <T>(p: Promise<T>) => p.catch(() => undefined);
+const sleepless = <T>(p: Promise<T> | undefined) => Promise.resolve(p).catch(() => undefined);
 
 // ---- start ----------------------------------------------------------------------------------------------------------------
 
@@ -150,57 +152,64 @@ export async function startRun({
     // an older or hand-made procedure without a recording
   }
 
-  // A fresh browser, the same way teaching starts one.
+  // A fresh browser, the same way teaching starts one. Until the run is in the store (where finalize owns cleanup), every failure
+  // closes the browser and releases the Steel session.
   const steel = getSteel();
   const session = await steel.sessions.create({ timeout: 14 * 60_000, dimensions: { width: 1280, height: 800 } });
-  let browser: Browser;
+  let browser: Browser | undefined;
+  let created: Run | undefined;
   try {
     browser = await chromium.connectOverCDP(session.websocketUrl);
+    const viewer = new URL(session.debugUrl);
+    viewer.searchParams.set("interactive", "false");
+
+    const context = browser.contexts()[0];
+    const page = context.pages()[0] ?? (await context.newPage());
+    const r = {
+      id: session.id,
+      procedureId,
+      status: "starting",
+      model: RUNNER_MODEL,
+      viewerUrl: viewer.toString(),
+      events: [],
+      startedAt: Date.now(),
+      task,
+      trail,
+      inputs: runInputs,
+      secrets: runSecrets,
+      autoApprove,
+      debugUrl: session.debugUrl,
+      browser,
+      context,
+      page,
+      actions: 0,
+      nudges: 0,
+      gen: 0,
+    } as unknown as Run;
+    created = r;
+    store.runs.set(r.id, r);
+    trackTabs(r);
+    r.timer = setInterval(() => tick(r), 1000);
+    r.timer.unref?.();
   } catch (e) {
+    if (created?.timer) clearInterval(created.timer);
+    store.runs.delete(session.id);
+    await sleepless(browser?.close());
     await sleepless(steel.sessions.release(session.id));
     throw e;
   }
 
-  const viewer = new URL(session.debugUrl);
-  viewer.searchParams.set("interactive", "false");
-
-  const context = browser.contexts()[0];
-  const page = context.pages()[0] ?? (await context.newPage());
-  const run = {
-    id: session.id,
-    procedureId,
-    status: "starting",
-    model: RUNNER_MODEL,
-    viewerUrl: viewer.toString(),
-    events: [],
-    startedAt: Date.now(),
-    task,
-    trail,
-    inputs: runInputs,
-    secrets: runSecrets,
-    autoApprove,
-    debugUrl: session.debugUrl,
-    browser,
-    context,
-    page,
-    actions: 0,
-    nudges: 0,
-    gen: 0,
-  } as unknown as Run;
-  store.runs.set(run.id, run);
-  trackTabs(run);
-  run.timer = setInterval(() => tick(run), 1000);
-  run.timer.unref?.();
-
+  const run = created as Run;
   try {
-    await page.goto(task.start_url, { waitUntil: "domcontentloaded", timeout: 30_000 }).catch((e: unknown) => {
+    await run.page.goto(task.start_url, { waitUntil: "domcontentloaded", timeout: 30_000 }).catch((e: unknown) => {
       addEvent(run, { kind: "note", tool: "start", text: `Could not open the start page yet: ${String((e as Error).message).split("\n")[0]}`, ok: false });
     });
     await ensureFlue();
     run.agent = init(registeredAgent("teach-runner"), { id: run.id });
     addEvent(run, { kind: "note", tool: "start", text: `Started on ${task.start_url} with ${run.model}${autoApprove ? " (auto-approve on)" : ""}.` });
     const receipt = await run.agent.dispatch({ message: "Start the task." });
-    run.status = "running";
+    // The model may already have asked for approval (status waiting_*) by the time dispatch resolves; do not overwrite that.
+    if (run.status === "starting") run.status = "running";
     watch(run, receipt);
   } catch (e) {
     await finalize(run, "error", { error: errorText(e) });
@@ -265,7 +274,7 @@ export async function approve(runId: string, ok: boolean): Promise<boolean> {
   if (!run || run.finalizing || run.waiting?.kind !== "approval") return false;
   const { action } = run.waiting;
   clearWaiting(run); // synchronously, so a second click cannot decide twice
-  run.approvedAtAction = ok ? run.actions : undefined;
+  run.approval = ok ? { action, counted: 0 } : undefined;
   addEvent(run, { kind: "approval", tool: "approve", text: `${ok ? "Approved" : "Declined"}: ${action}` });
   await sendSignal(
     run,
@@ -338,6 +347,8 @@ export function finalize(run: Run, status: RunStatus, extra: { summary?: string;
     }
     await sleepless(run.browser?.close());
     await sleepless(getSteel().sessions.release(run.id));
+    // A tool call still in flight fails fast now that the browser is gone; let it end before the secrets are cleared.
+    await Promise.race([sleepless(run.queue), new Promise((r) => setTimeout(r, 2000))]);
     if (run.finalUrl) run.finalUrl = run.finalUrl.slice(0, 500);
 
     run.waiting = undefined;
@@ -347,10 +358,19 @@ export function finalize(run: Run, status: RunStatus, extra: { summary?: string;
     run.summary = extra.summary ?? summaryOf(run) ?? run.summary;
     if (extra.error) run.error = extra.error;
     if (status === "error" && extra.error) addEvent(run, { kind: "error", tool: "runner", text: extra.error, ok: false });
-    else addEvent(run, { kind: "note", tool: "runner", text: `Run ${status}.`, ok: status === "succeeded" });
+    // A run the person stopped is not a failure: a neutral note, not a red line.
+    else addEvent(run, { kind: "note", tool: "runner", text: `Run ${status}.`, ok: status !== "failed" && status !== "error" });
     run.status = status;
     // toView redacts every string, including a summary the model wrote or a URL that carries a secret.
-    await writeFile(path.join(dir, "run.json"), JSON.stringify(toView(run), null, 2)).catch(() => {});
+    const view = toView(run);
+    await writeFile(path.join(dir, "run.json"), JSON.stringify(view, null, 2)).catch(() => {});
+    // Secrets and inputs are not needed any more. Keep the redacted text in the run, so a later read from memory is still clean.
+    run.summary = view.summary;
+    run.finalUrl = view.finalUrl;
+    run.error = view.error;
+    run.events = view.events;
+    run.secrets = {};
+    run.inputs = {};
   })());
 }
 

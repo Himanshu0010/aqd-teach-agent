@@ -23,16 +23,18 @@ function inline(nodes: Inline[]): ReactNode[] {
 }
 
 function list(l: List, key?: number): ReactNode {
-  const Tag = l.ordered ? "ol" : "ul";
-  return (
-    <Tag key={key}>
-      {l.items.map((it, i) => (
-        <li key={i}>
-          {inline(it.inline)}
-          {it.sub && list(it.sub)}
-        </li>
-      ))}
-    </Tag>
+  const items = l.items.map((it, i) => (
+    <li key={i}>
+      {inline(it.inline)}
+      {it.sub && list(it.sub)}
+    </li>
+  ));
+  return l.ordered ? (
+    <ol key={key} start={l.start}>
+      {items}
+    </ol>
+  ) : (
+    <ul key={key}>{items}</ul>
   );
 }
 

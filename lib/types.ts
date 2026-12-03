@@ -15,7 +15,8 @@ export type RecordedStep = {
   key?: string;
 };
 
-export type ProcedureSummary = { id: string; title: string; goal: string; createdAt: number; legacy: boolean };
+/** `error` is set when the session is on disk but its task.json cannot be read (and there is no legacy file to fall back to). */
+export type ProcedureSummary = { id: string; title: string; goal: string; createdAt: number; legacy: boolean; error?: string };
 export type ProcedureDetail = { id: string; task: TaughtTask; narration: string; createdAt: number; legacy: boolean; recordedSteps: number };
 
 export type TeachStopResult = {
