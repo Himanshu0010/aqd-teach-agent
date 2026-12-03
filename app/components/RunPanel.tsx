@@ -1,16 +1,327 @@
 "use client";
 
+import { useCallback, useEffect, useRef, useState } from "react";
 import type { TaughtTask } from "@/lib/task-schema";
+import { FINISHED, type RunStatus, type RunView } from "@/lib/types";
+import "./run-panel.css";
 
-// Placeholder: the LLM runner and its run panel arrive in the next PR. Keep this prop signature.
+const LABEL: Record<RunStatus, string> = {
+  starting: "Starting",
+  running: "Running",
+  waiting_approval: "Needs your OK",
+  waiting_person: "Needs you",
+  succeeded: "Succeeded",
+  failed: "Failed",
+  stopped: "Stopped",
+  error: "Error",
+};
+const TONE: Record<RunStatus, string> = {
+  starting: "muted",
+  running: "ok",
+  waiting_approval: "approve",
+  waiting_person: "approve",
+  succeeded: "ok",
+  failed: "bad",
+  stopped: "muted",
+  error: "bad",
+};
+
+const clock = (ms: number) => {
+  const s = Math.max(0, Math.floor(ms / 1000));
+  return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")}`;
+};
+
+const storageKey = (procedureId: string) => `aqd-run:${procedureId}`;
+const remember = (procedureId: string, id?: string) => {
+  try {
+    if (id) sessionStorage.setItem(storageKey(procedureId), id);
+    else sessionStorage.removeItem(storageKey(procedureId));
+  } catch {
+    // storage can be blocked; the panel works without it
+  }
+};
+
+async function post(url: string, body?: unknown): Promise<{ ok: boolean; data: Record<string, unknown> }> {
+  try {
+    const r = await fetch(url, { method: "POST", headers: { "content-type": "application/json" }, body: body === undefined ? undefined : JSON.stringify(body) });
+    return { ok: r.ok, data: await r.json().catch(() => ({})) };
+  } catch (e) {
+    return { ok: false, data: { error: String(e) } };
+  }
+}
+
 export default function RunPanel({ procedureId, task }: { procedureId: string; task: TaughtTask }) {
+  const [values, setValues] = useState<Record<string, string>>({});
+  const [autoApprove, setAutoApprove] = useState(false);
+  const [run, setRun] = useState<RunView>();
+  const [starting, setStarting] = useState(false);
+  const [error, setError] = useState<string>();
+  const [now, setNow] = useState(() => Date.now());
+  const [reply, setReply] = useState("");
+  const [sending, setSending] = useState(false);
+  const logEnd = useRef<HTMLDivElement>(null);
+
+  const active = !!run && !FINISHED.includes(run.status);
+
+  // A new procedure: forget the run on screen, and pick up one that was started before a page reload.
+  useEffect(() => {
+    setRun(undefined);
+    setError(undefined);
+    setValues({});
+    let id: string | null = null;
+    try {
+      id = sessionStorage.getItem(storageKey(procedureId));
+    } catch {}
+    if (!id) return;
+    let cancelled = false;
+    fetch(`/api/runs/${id}`)
+      .then((r) => (r.ok ? r.json() : undefined))
+      .then((v) => !cancelled && v && setRun(v))
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [procedureId]);
+
+  // Poll while the run is active; tick the clock.
+  const runId = run?.id;
+  useEffect(() => {
+    if (!runId || !active) return;
+    let stopped = false;
+    const poll = async () => {
+      try {
+        const r = await fetch(`/api/runs/${runId}`);
+        if (r.ok && !stopped) setRun(await r.json());
+        else if (r.status === 404 && !stopped) {
+          setError("The server no longer knows this run (it may have restarted).");
+          setRun(undefined);
+          remember(procedureId);
+        }
+      } catch {
+        // a missed poll is fine; the next one retries
+      }
+    };
+    const t = setInterval(() => {
+      setNow(Date.now());
+      void poll();
+    }, 1000);
+    return () => {
+      stopped = true;
+      clearInterval(t);
+    };
+  }, [runId, active, procedureId]);
+
+  useEffect(() => {
+    logEnd.current?.scrollIntoView?.({ block: "nearest" });
+  }, [run?.events.length]);
+
+  const ready = task.inputs.every((i) => i.source === "secret" || (values[i.name] ?? "").trim());
+
+  const start = useCallback(async () => {
+    setStarting(true);
+    setError(undefined);
+    const inputs: Record<string, string> = {};
+    const secrets: Record<string, string> = {};
+    for (const i of task.inputs) {
+      const value = values[i.name] ?? "";
+      if (i.source === "secret") {
+        if (value) secrets[i.name] = value;
+      } else inputs[i.name] = value;
+    }
+    const r = await post("/api/runs", { procedureId, inputs, secrets, autoApprove });
+    setStarting(false);
+    if (!r.ok) return setError(String(r.data.error ?? "Could not start the run."));
+    setValues((v) => Object.fromEntries(Object.entries(v).filter(([k]) => task.inputs.find((i) => i.name === k)?.source !== "secret")));
+    const view = r.data as unknown as RunView;
+    remember(procedureId, view.id);
+    setNow(Date.now());
+    setRun(view);
+  }, [task.inputs, values, procedureId, autoApprove]);
+
+  async function decide(ok: boolean) {
+    if (!run) return;
+    setSending(true);
+    const r = await post(`/api/runs/${run.id}/approve`, { ok });
+    setSending(false);
+    if (!r.ok) setError(String(r.data.error ?? "Could not send the decision."));
+  }
+
+  async function send(text: string) {
+    if (!run || !text.trim()) return;
+    setSending(true);
+    const r = await post(`/api/runs/${run.id}/answer`, { text });
+    setSending(false);
+    if (r.ok) setReply("");
+    else setError(String(r.data.error ?? "Could not send the answer."));
+  }
+
+  async function stop() {
+    if (!run) return;
+    const r = await post(`/api/runs/${run.id}/stop`);
+    if (r.ok) setRun(r.data as unknown as RunView);
+  }
+
+  function again() {
+    remember(procedureId);
+    setRun(undefined);
+    setError(undefined);
+  }
+
+  // ---- before a run ----
+  if (!run) {
+    return (
+      <div className="card run-panel" data-procedure={procedureId}>
+        <h3>Run it with AI</h3>
+        <p className="hint" style={{ margin: "0 0 12px" }}>
+          An AI follows these instructions in a fresh browser and asks you before anything that submits, pays or sends.
+        </p>
+        {error && <p className="notice bad">{error}</p>}
+        {task.inputs.map((i) => (
+          <div className="field" key={i.name}>
+            <label htmlFor={`run-${i.name}`}>{i.name}</label>
+            <input
+              id={`run-${i.name}`}
+              className="input"
+              type={i.source === "secret" ? "password" : "text"}
+              autoComplete={i.source === "secret" ? "new-password" : "off"}
+              placeholder={i.source === "secret" ? "" : i.example}
+              value={values[i.name] ?? ""}
+              onChange={(e) => setValues((v) => ({ ...v, [i.name]: e.target.value }))}
+            />
+            <span className="hint">
+              {i.description}
+              {i.source === "secret" ? " Used for this run only, never shown to the AI or saved." : ""}
+            </span>
+          </div>
+        ))}
+        <label className="check">
+          <input type="checkbox" checked={autoApprove} onChange={(e) => setAutoApprove(e.target.checked)} />
+          <span>
+            Auto-approve: do not ask me before submitting, paying or sending. <span className="hint">Only for tasks you trust.</span>
+          </span>
+        </label>
+        <button className="btn block" onClick={start} disabled={starting || !ready}>
+          {starting ? "Starting a browser… (a few seconds)" : "Run with AI"}
+        </button>
+      </div>
+    );
+  }
+
+  // ---- a run on screen ----
+  const waiting = run.waiting;
+  const takeOver = waiting?.kind === "person" && waiting.takeOver && !!run.controlUrl;
+  const liveUrl = takeOver ? run.controlUrl! : run.viewerUrl;
+  const elapsed = clock((run.endedAt ?? now) - run.startedAt);
+
   return (
-    <div className="card" style={{ position: "sticky", top: 16 }} data-procedure={procedureId}>
-      <h3>Run it</h3>
-      <p className="hint" style={{ margin: 0 }}>
-        Run it &mdash; the LLM runner arrives in the next PR. It will follow these instructions in a fresh browser
-        {task.inputs.length ? `, asking for ${task.inputs.map((i) => i.name).join(", ")}` : ""}.
-      </p>
+    <div className="card run-panel" data-procedure={procedureId}>
+      <div className="row">
+        <h3 style={{ margin: 0 }} className="grow">
+          AI run <span className={`badge ${TONE[run.status]}`}>{LABEL[run.status]}</span>
+        </h3>
+        <span className="meta">
+          {run.model} · {elapsed}
+        </span>
+      </div>
+
+      {error && <p className="notice bad">{error}</p>}
+
+      {active && (
+        <div className="live">
+          {takeOver && <div className="control-banner">You have control. Do what is asked, then tell the AI below.</div>}
+          <div className="viewer">
+            <iframe key={liveUrl} src={liveUrl} title="Live browser" allow="clipboard-read; clipboard-write" />
+          </div>
+        </div>
+      )}
+
+      {waiting?.kind === "approval" && (
+        <div className="approval">
+          <p>
+            <strong>Approve this?</strong>
+            <br />
+            {waiting.action}
+          </p>
+          <p className="target">{waiting.reason}</p>
+          <div className="row" style={{ marginBottom: 0 }}>
+            <button className="btn" onClick={() => decide(true)} disabled={sending}>
+              Approve
+            </button>
+            <button className="btn secondary" onClick={() => decide(false)} disabled={sending}>
+              Decline
+            </button>
+          </div>
+        </div>
+      )}
+
+      {waiting?.kind === "person" && (
+        <div className="ask">
+          <p>
+            <strong>The AI asks:</strong> {waiting.question}
+          </p>
+          <input
+            className="input"
+            value={reply}
+            placeholder="Your answer"
+            onChange={(e) => setReply(e.target.value)}
+            onKeyDown={(e) => e.key === "Enter" && send(reply)}
+          />
+          <div className="row" style={{ marginBottom: 0 }}>
+            <button className="btn" onClick={() => send(reply)} disabled={sending || !reply.trim()}>
+              Send answer
+            </button>
+            {waiting.takeOver && (
+              <button className="btn secondary" onClick={() => send("Done, I finished that in the browser.")} disabled={sending}>
+                I&apos;ve done it — continue
+              </button>
+            )}
+          </div>
+        </div>
+      )}
+
+      {!active && (
+        <div style={{ marginTop: 12 }}>
+          {run.error && run.status === "error" && <p className="notice bad">{run.error}</p>}
+          {run.summary && <p className="summary" style={{ margin: "0 0 10px" }}>{run.summary}</p>}
+          {run.finalUrl && (
+            <p className="target final-url" style={{ margin: "0 0 10px" }}>
+              Ended on {run.finalUrl}
+            </p>
+          )}
+          {run.hasScreenshot && (
+            // eslint-disable-next-line @next/next/no-img-element
+            <img className="screenshot" src={`/api/runs/${run.id}/screenshot`} alt="The browser when the run ended" />
+          )}
+        </div>
+      )}
+
+      <div className="log-box">
+        <ul className="log">
+          {run.events.map((e) => (
+            <li key={e.n}>
+              <span className="n">{e.n}</span>
+              <span className={e.ok ? undefined : "bad"}>
+                <span className="kind">{e.kind}</span>
+                {e.text}
+              </span>
+              {e.detail && <span className="detail">{e.detail}</span>}
+            </li>
+          ))}
+        </ul>
+        <div ref={logEnd} />
+      </div>
+
+      <div className="row" style={{ marginTop: 12, marginBottom: 0 }}>
+        {active ? (
+          <button className="btn danger" onClick={stop}>
+            Stop
+          </button>
+        ) : (
+          <button className="btn secondary" onClick={again}>
+            Run again
+          </button>
+        )}
+      </div>
     </div>
   );
 }

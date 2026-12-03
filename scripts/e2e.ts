@@ -1,8 +1,10 @@
 // Full loop on Steel's practice site, no person needed:
-//   teach (simulated person in the live browser) -> compile the demo into instructions with the Flue compiler.
+//   teach (simulated person in the live browser) -> compile the demo into instructions with the Flue compiler
+//   -> run those instructions with the LLM runner in a fresh browser (approvals and questions answered by this script).
 import { startTeaching } from "../lib/teach";
 import { compileTask } from "../lib/compile";
 import { saveTask, toMarkdown } from "../lib/procedures";
+import { answer, approve, driveRun } from "./drive";
 
 // A script is its own process: keep Flue's state in memory so it never contends with a running server for runs/flue.db.
 process.env.FLUE_DB ??= ":memory:";
@@ -34,7 +36,31 @@ const task = await compileTask({ steps, startedAt, narration });
 await saveTask(t.id, task);
 console.log(`\n${toMarkdown(task)}`);
 
-// The next PR adds the LLM run of these instructions in a fresh browser.
-const ok = task.instructions.trim().length > 0 && task.inputs.some((i) => i.source === "secret");
-console.log(ok ? "e2e ok: instructions compiled, password is a secret input" : "e2e FAILED: instructions empty or no secret input");
+const secret = task.inputs.find((i) => i.source === "secret");
+const user = task.inputs.find((i) => i.source !== "secret");
+if (!task.instructions.trim() || !secret || !user) {
+  console.log("e2e FAILED: instructions empty, or the compiler found no secret input and one ordinary input");
+  process.exit(1);
+}
+
+// Now the LLM follows the instructions in a fresh browser. autoApprove is off: this script plays the person.
+console.log("\n--- LLM run ---");
+const view = await driveRun(
+  { procedureId: t.id, inputs: { [user.name]: USER }, secrets: { [secret.name]: PASS }, autoApprove: false },
+  async (v) => {
+    if (v.waiting?.kind === "approval") {
+      console.log(`[script as the person] approving: ${v.waiting.action}`);
+      await approve(v.id, true);
+    } else if (v.waiting?.kind === "person") {
+      console.log(`[script as the person] asked: ${v.waiting.question} -> "Done"`);
+      await answer(v.id, "Done");
+    }
+  },
+);
+
+console.log(`\nrun ${view.status}${view.error ? `: ${view.error}` : ""}\nsummary: ${view.summary ?? "(none)"}\nfinal url: ${view.finalUrl ?? "?"}  screenshot: ${view.hasScreenshot ? `runs/run-${view.id}/final.png` : "none"}`);
+const leaked = JSON.stringify(view).includes(PASS);
+if (leaked) console.log("e2e FAILED: the password appears in the run view");
+const ok = view.status === "succeeded" && !leaked && !!view.summary;
+console.log(ok ? "e2e ok: the LLM followed the instructions and finished succeeded" : "e2e FAILED");
 process.exit(ok ? 0 : 1);

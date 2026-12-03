@@ -1,0 +1,56 @@
+// Small pure helpers the browser tools lean on. Kept free of imports so they are easy to unit-test (lib/guards.test.ts).
+
+/** Element names that submit, pay, send, sign, delete or cannot be undone. Matched case-insensitively. */
+export const APPROVAL_NAME = /submit|send|pay|sign|delete|remove|confirm|place order|purchase|transfer|lodge|file\b/i;
+
+/** True when an element with this accessible name or text needs a person's OK before it is clicked. */
+export function needsApproval(label: string | undefined | null): boolean {
+  return !!label && APPROVAL_NAME.test(label);
+}
+
+/** Replace every secret (length >= 3) in `text` with "••••", also when it appears URL-encoded. */
+export function redactText(secrets: Iterable<string>, text: string): string {
+  let out = text;
+  // Longest first, so a secret that contains another one is replaced as a whole.
+  const list = [...new Set([...secrets].filter((s) => s.length >= 3))].sort((a, b) => b.length - a.length);
+  for (const s of list) {
+    out = out.split(s).join("••••");
+    const enc = encodeURIComponent(s);
+    if (enc !== s) out = out.split(enc).join("••••");
+  }
+  return out;
+}
+
+/** Redact every string inside a JSON-like value. */
+export function redactDeep<T>(secrets: Iterable<string>, value: T): T {
+  const list = [...secrets];
+  if (!list.length) return value;
+  const walk = (x: unknown): unknown => {
+    if (typeof x === "string") return redactText(list, x);
+    if (Array.isArray(x)) return x.map(walk);
+    if (x && typeof x === "object") return Object.fromEntries(Object.entries(x).map(([k, val]) => [k, walk(val)]));
+    return x;
+  };
+  return walk(value) as T;
+}
+
+export const SNAPSHOT_LIMIT = 25_000;
+
+/** Cut a snapshot to about `limit` characters (on a line boundary) and say so. */
+export function truncateSnapshot(snapshot: string, limit = SNAPSHOT_LIMIT): string {
+  if (snapshot.length <= limit) return snapshot;
+  const cut = snapshot.slice(0, limit);
+  const nl = cut.lastIndexOf("\n");
+  const kept = nl > limit * 0.8 ? cut.slice(0, nl) : cut;
+  return `${kept}\n[snapshot cut: showing ${kept.length} of ${snapshot.length} characters. Scroll or use the page's own navigation to reach the rest.]`;
+}
+
+/** Why a page looks like a CAPTCHA or bot check, or undefined. Looks at the URL, the frame URLs and the snapshot text. */
+export function captchaSign(url: string, frameUrls: string[], snapshot: string): string | undefined {
+  if (/\/sorry\//i.test(url)) return "the URL contains /sorry/";
+  if (frameUrls.some((u) => /recaptcha|hcaptcha|turnstile|challenges\.cloudflare\.com/i.test(u))) return "a CAPTCHA frame is on the page";
+  if (/unusual traffic|i'?m not a robot|verify (that )?you('| a)re (a )?human|are you a robot|press & hold|captcha/i.test(snapshot)) {
+    return "the page text mentions a bot check";
+  }
+  return undefined;
+}
