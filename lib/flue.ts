@@ -8,10 +8,11 @@ import type { Agent } from "@flue/runtime";
 import path from "node:path";
 import { mkdir } from "node:fs/promises";
 import { Compiler } from "../agents/compiler";
+import { Runner } from "../agents/runner";
 import { RUNS_DIR } from "./store";
 
-/** Every agent the runtime serves. The LLM runner is added here in the next PR. */
-export const AGENTS: Agent[] = [Compiler];
+/** Every agent the runtime serves: the instruction compiler and the LLM runner. */
+export const AGENTS: Agent[] = [Compiler, Runner];
 
 type FlueState = { boot?: Promise<unknown>; agents?: Map<string, Agent> };
 const g = globalThis as typeof globalThis & { __aqdFlue?: FlueState };

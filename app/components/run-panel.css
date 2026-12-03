@@ -1,0 +1,23 @@
+/* Styles for RunPanel only. Colours come from the variables in globals.css. */
+.run-panel { position: sticky; top: 16px; }
+.run-panel .row { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; margin: 0 0 10px; }
+.run-panel .row .grow { flex: 1 1 auto; }
+.run-panel .meta { color: var(--muted); font-size: 13px; }
+.run-panel .live { position: relative; }
+.run-panel .live .viewer { margin-top: 0; }
+.run-panel .control-banner {
+  background: var(--accent); color: #fff; font-weight: 700; font-size: 14px; text-align: center;
+  padding: 6px 10px; border-radius: var(--radius) var(--radius) 0 0;
+}
+@media (prefers-color-scheme: dark) { .run-panel .control-banner { color: #0f1f18; } }
+.run-panel .control-banner + .viewer { border-radius: 0 0 var(--radius) var(--radius); border-top: 0; }
+.run-panel .log-box { max-height: 260px; overflow-y: auto; margin-top: 12px; padding-right: 4px; }
+.run-panel .log .bad { color: var(--bad); }
+.run-panel .log .detail { grid-column: 2; color: var(--muted); font-size: 13px; overflow-wrap: anywhere; }
+.run-panel .log .kind { font-size: 11px; font-weight: 700; text-transform: uppercase; letter-spacing: .04em; color: var(--muted); margin-right: 6px; }
+.run-panel .ask { border: 1px solid var(--accent); background: var(--accent-soft); border-radius: 8px; padding: 12px; margin: 12px 0; }
+.run-panel .ask p { margin: 0 0 10px; }
+.run-panel .ask .input { margin-bottom: 8px; }
+.run-panel .summary { white-space: pre-wrap; overflow-wrap: anywhere; }
+.run-panel .field .input[type="password"] { letter-spacing: .08em; }
+.run-panel .final-url { overflow-wrap: anywhere; }

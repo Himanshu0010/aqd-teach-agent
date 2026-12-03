@@ -1,0 +1,373 @@
+// The run manager: starts an LLM run of a taught task in a fresh Steel browser, keeps it in memory, and finalizes it.
+//
+//   startRun ─► Steel session + Playwright ─► Flue "teach-runner" instance (id = run id) ─► the model calls browser tools
+//   The model ends a turn by calling finish_run, request_approval or ask_person. A turn that settles is handled in onSettled().
+//   approve() / answer() dispatch the person's decision to the instance as a signal; stopRun() aborts it.
+//
+// A run lives in `store.runs` (memory, so a server restart loses live runs; finished ones are read back from runs/run-<id>/run.json).
+import { chromium, type Browser, type BrowserContext, type Page } from "playwright-core";
+import { init, type AgentReply, type DispatchReceipt, type ToolDefinition } from "@flue/runtime";
+import { mkdir, readFile, writeFile } from "node:fs/promises";
+import path from "node:path";
+import { RUNNER_MODEL } from "../agents/runner";
+import { trackTabs } from "./browser-tools";
+import { ensureFlue, registeredAgent } from "./flue";
+import { getProcedure } from "./procedures";
+import { addEvent, clearWaiting, isFinished, redactAll } from "./run-state";
+import { getSteel } from "./steel";
+import { RUNS_DIR, isSafeId, store } from "./store";
+import type { TaughtTask } from "./task-schema";
+import { formatTrail } from "./trail";
+import type { RecordedStep, RunStatus, RunView } from "./types";
+import { FINISHED } from "./types";
+
+export const HARD_LIMIT_MS = 13.5 * 60_000; // Steel's free plan ends a session at 15 minutes; the session is created with 14
+export const PERSON_WAIT_LIMIT_MS = 10 * 60_000;
+const MAX_NUDGES = 2;
+
+/** A run: the public RunView fields plus private state that is never serialised (see toView). */
+export type Run = RunView & {
+  task: TaughtTask;
+  trail: string;
+  inputs: Record<string, string>;
+  secrets: Record<string, string>;
+  autoApprove: boolean;
+  /** Steel's interactive live-view link; becomes controlUrl while a person takes over. */
+  debugUrl: string;
+  browser: Browser;
+  context: BrowserContext;
+  page: Page;
+  agent: ReturnType<typeof init>;
+  /** Actions taken (not snapshots) and the action count when the last approval was granted. */
+  actions: number;
+  approvedAtAction?: number;
+  nudges: number;
+  /** Which dispatched submission is being watched; an older one settling is ignored. */
+  gen: number;
+  /** Set by the finish_run tool; the run is finalized when the turn settles. */
+  result?: { outcome: "succeeded" | "failed"; summary: string; evidence: string };
+  waitingSince?: number;
+  /** Set once finalizing starts; makes finalize idempotent and shuts the tools. */
+  finalizing?: Promise<void>;
+  timer?: ReturnType<typeof setInterval>;
+  /** Browser actions of this run run one at a time (see serial() in lib/browser-tools.ts). */
+  queue?: Promise<void>;
+  /** Cached for the agent: the tool set and the system prompt are built once per run. */
+  tools?: ToolDefinition[];
+  prompt?: string;
+};
+
+/**
+ * Only the RunView fields. Secrets, inputs, the page and the browser are never serialised, and every string in the view is
+ * redacted here, so no path (the GET route, run.json, a summary the model wrote, a URL with a secret in it) can bypass redaction.
+ */
+export function toView(run: Run): RunView {
+  return redactAll(run, rawView(run));
+}
+
+function rawView(run: Run): RunView {
+  return {
+    id: run.id,
+    procedureId: run.procedureId,
+    status: run.status,
+    model: run.model,
+    viewerUrl: run.viewerUrl,
+    controlUrl: run.controlUrl,
+    events: run.events.map((e) => ({ ...e })),
+    waiting: run.waiting ? { ...run.waiting } : undefined,
+    summary: run.summary,
+    startedAt: run.startedAt,
+    endedAt: run.endedAt,
+    finalUrl: run.finalUrl,
+    hasScreenshot: run.hasScreenshot,
+    error: run.error,
+  };
+}
+
+/** A problem with what the caller asked for (unknown procedure, missing input): the route answers 400. */
+export class RunInputError extends Error {}
+
+export const runDir = (id: string) => path.join(RUNS_DIR, `run-${id}`);
+
+/** The run, from memory while the server knows it, else from runs/run-<id>/run.json (finished runs only). */
+export async function getRunView(id: string): Promise<RunView | undefined> {
+  if (!isSafeId(id)) return undefined;
+  const live = store.runs.get(id);
+  if (live) return toView(live);
+  try {
+    return JSON.parse(await readFile(path.join(runDir(id), "run.json"), "utf8")) as RunView;
+  } catch {
+    return undefined;
+  }
+}
+
+const sleepless = <T>(p: Promise<T>) => p.catch(() => undefined);
+
+// ---- start ----------------------------------------------------------------------------------------------------------------
+
+export async function startRun({
+  procedureId,
+  inputs = {},
+  secrets = {},
+  autoApprove = false,
+}: {
+  procedureId: string;
+  inputs?: Record<string, string>;
+  secrets?: Record<string, string>;
+  autoApprove?: boolean;
+}): Promise<RunView> {
+  const detail = await getProcedure(procedureId);
+  if (!detail) throw new RunInputError("Procedure not found.");
+  const task = detail.task;
+
+  // Every input needs a value. Secrets may come from the request or from SECRET_<NAME> in the environment.
+  const runInputs: Record<string, string> = {};
+  const runSecrets: Record<string, string> = {};
+  const missing: string[] = [];
+  for (const i of task.inputs) {
+    if (i.source === "secret") {
+      const value = secrets[i.name] || process.env[`SECRET_${i.name.toUpperCase()}`];
+      if (value) runSecrets[i.name] = value;
+      else missing.push(`${i.name} (secret: send it in "secrets" or set SECRET_${i.name.toUpperCase()})`);
+    } else {
+      const value = inputs[i.name];
+      if (typeof value === "string" && value.trim()) runInputs[i.name] = value;
+      else missing.push(i.name);
+    }
+  }
+  if (missing.length) throw new RunInputError(`Missing input${missing.length === 1 ? "" : "s"}: ${missing.join(", ")}.`);
+
+  pruneFinished();
+
+  // The trail of the demonstration, as hints for the model.
+  const dir = path.join(RUNS_DIR, procedureId);
+  let trail = "";
+  try {
+    const steps = JSON.parse(await readFile(path.join(dir, "steps.json"), "utf8")) as RecordedStep[];
+    const session = JSON.parse(await readFile(path.join(dir, "session.json"), "utf8").catch(() => "{}")) as { startedAt?: number };
+    trail = formatTrail(steps, session.startedAt ?? steps[0]?.ts ?? 0);
+  } catch {
+    // an older or hand-made procedure without a recording
+  }
+
+  // A fresh browser, the same way teaching starts one.
+  const steel = getSteel();
+  const session = await steel.sessions.create({ timeout: 14 * 60_000, dimensions: { width: 1280, height: 800 } });
+  let browser: Browser;
+  try {
+    browser = await chromium.connectOverCDP(session.websocketUrl);
+  } catch (e) {
+    await sleepless(steel.sessions.release(session.id));
+    throw e;
+  }
+
+  const viewer = new URL(session.debugUrl);
+  viewer.searchParams.set("interactive", "false");
+
+  const context = browser.contexts()[0];
+  const page = context.pages()[0] ?? (await context.newPage());
+  const run = {
+    id: session.id,
+    procedureId,
+    status: "starting",
+    model: RUNNER_MODEL,
+    viewerUrl: viewer.toString(),
+    events: [],
+    startedAt: Date.now(),
+    task,
+    trail,
+    inputs: runInputs,
+    secrets: runSecrets,
+    autoApprove,
+    debugUrl: session.debugUrl,
+    browser,
+    context,
+    page,
+    actions: 0,
+    nudges: 0,
+    gen: 0,
+  } as unknown as Run;
+  store.runs.set(run.id, run);
+  trackTabs(run);
+  run.timer = setInterval(() => tick(run), 1000);
+  run.timer.unref?.();
+
+  try {
+    await page.goto(task.start_url, { waitUntil: "domcontentloaded", timeout: 30_000 }).catch((e: unknown) => {
+      addEvent(run, { kind: "note", tool: "start", text: `Could not open the start page yet: ${String((e as Error).message).split("\n")[0]}`, ok: false });
+    });
+    await ensureFlue();
+    run.agent = init(registeredAgent("teach-runner"), { id: run.id });
+    addEvent(run, { kind: "note", tool: "start", text: `Started on ${task.start_url} with ${run.model}${autoApprove ? " (auto-approve on)" : ""}.` });
+    const receipt = await run.agent.dispatch({ message: "Start the task." });
+    run.status = "running";
+    watch(run, receipt);
+  } catch (e) {
+    await finalize(run, "error", { error: errorText(e) });
+    throw e;
+  }
+  return toView(run);
+}
+
+// ---- the turn loop --------------------------------------------------------------------------------------------------------
+
+/** Follow one dispatched submission in the background; never awaited by an HTTP request. */
+function watch(run: Run, receipt: DispatchReceipt) {
+  const gen = ++run.gen;
+  run.agent.read(receipt).then(
+    (reply) => onSettled(run, gen, reply),
+    (e: unknown) => {
+      if (gen !== run.gen || run.finalizing) return; // an abort or a newer submission
+      void finalize(run, "error", { error: errorText(e) });
+    },
+  );
+}
+
+/** A submission settled: the model ended its turn. Decide what that means. */
+async function onSettled(run: Run, gen: number, reply: AgentReply) {
+  if (gen !== run.gen || run.finalizing) return; // answered or stopped meanwhile; the newer submission is the one that counts
+  try {
+    if (run.result) return void (await finalize(run, run.result.outcome, { summary: summaryOf(run) }));
+    if (run.waiting) return; // waiting for a person: approve() / answer() continue it
+    if (run.nudges >= MAX_NUDGES) {
+      const said = reply.text.trim();
+      addEvent(run, { kind: "error", tool: "runner", text: "The model stopped without finishing.", ok: false, detail: said.slice(0, 500) });
+      return void (await finalize(run, "failed", { summary: said || "The model stopped without calling finish_run." }));
+    }
+    run.nudges++;
+    addEvent(run, { kind: "note", tool: "runner", text: `Nudged the model to continue (${run.nudges}/${MAX_NUDGES}).` });
+    const receipt = await run.agent.dispatch({
+      message: {
+        kind: "signal",
+        type: "nudge",
+        body: "You ended your turn without calling finish_run, request_approval or ask_person. Continue, or call one of them.",
+      },
+    });
+    watch(run, receipt);
+  } catch (e) {
+    await finalize(run, "error", { error: errorText(e) });
+  }
+}
+
+const summaryOf = (run: Run) => (run.result ? `${run.result.summary}${run.result.evidence ? `\n\nEvidence: ${run.result.evidence}` : ""}` : undefined);
+
+const errorText = (e: unknown) => {
+  const err = e as Error & { cause?: unknown };
+  const cause = err?.cause instanceof Error ? ` (${err.cause.message})` : "";
+  return `${err?.message ?? String(e)}${cause}`.slice(0, 600);
+};
+
+// ---- the person answers ----------------------------------------------------------------------------------------------------
+
+/** Approve or decline the pending request. False when the run is not waiting for approval (the route answers 409). */
+export async function approve(runId: string, ok: boolean): Promise<boolean> {
+  const run = store.runs.get(runId);
+  if (!run || run.finalizing || run.waiting?.kind !== "approval") return false;
+  const { action } = run.waiting;
+  clearWaiting(run); // synchronously, so a second click cannot decide twice
+  run.approvedAtAction = ok ? run.actions : undefined;
+  addEvent(run, { kind: "approval", tool: "approve", text: `${ok ? "Approved" : "Declined"}: ${action}` });
+  await sendSignal(
+    run,
+    "approval_decision",
+    ok
+      ? `The person approved: ${action}. You may do it now.`
+      : `The person declined: ${action}. Do not do it. Take a different route if the goal allows it, ask_person if unsure, or call finish_run with outcome "failed" if the task cannot be done without it.`,
+    { decision: ok ? "approved" : "declined" },
+  );
+  return true;
+}
+
+/** Give the person's answer to the model. False when the run is not waiting for a person. */
+export async function answer(runId: string, text: string): Promise<boolean> {
+  const run = store.runs.get(runId);
+  if (!run || run.finalizing || run.waiting?.kind !== "person") return false;
+  const { takeOver } = run.waiting;
+  clearWaiting(run);
+  addEvent(run, { kind: "person", tool: "answer", text: `The person answered: ${text}` });
+  await sendSignal(
+    run,
+    "person_reply",
+    `The person replied: ${text}${takeOver ? "\n(They had control of the browser; it may have changed. Take a new browser_snapshot before acting.)" : ""}`,
+    {},
+  );
+  return true;
+}
+
+async function sendSignal(run: Run, type: string, body: string, attributes: Record<string, string>) {
+  try {
+    const receipt = await run.agent.dispatch({ message: { kind: "signal", type, body, attributes } });
+    watch(run, receipt);
+  } catch (e) {
+    await finalize(run, "error", { error: errorText(e) });
+  }
+}
+
+// ---- stop and finalize ------------------------------------------------------------------------------------------------------
+
+/** Stop a run now. Returns the final view, or undefined when the run is unknown. */
+export async function stopRun(runId: string): Promise<RunView | undefined> {
+  const run = store.runs.get(runId);
+  if (!run) return getRunView(runId);
+  if (!run.finalizing) {
+    await sleepless(run.agent?.abort());
+    await finalize(run, "stopped", { summary: "Stopped by the person." });
+  } else await run.finalizing;
+  return toView(run);
+}
+
+/**
+ * Finish a run, once: screenshot, final URL, close the browser and release the Steel session, then set the status and write run.json.
+ * The status changes last, so a poller never sees "finished" before the screenshot exists.
+ */
+export function finalize(run: Run, status: RunStatus, extra: { summary?: string; error?: string } = {}): Promise<void> {
+  return (run.finalizing ??= (async () => {
+    if (run.timer) clearInterval(run.timer);
+    const dir = runDir(run.id);
+    await mkdir(dir, { recursive: true }).catch(() => {});
+    // The page the person last looked at: the current tab, or the newest open one.
+    const page = run.page && !run.page.isClosed() ? run.page : run.context?.pages().filter((p) => !p.isClosed()).at(-1);
+    if (page) {
+      run.finalUrl = page.url();
+      try {
+        await page.screenshot({ path: path.join(dir, "final.png"), timeout: 10_000 });
+        run.hasScreenshot = true;
+      } catch {
+        // the browser may already be gone (time limit, crash); the run still ends cleanly
+      }
+    }
+    await sleepless(run.browser?.close());
+    await sleepless(getSteel().sessions.release(run.id));
+    if (run.finalUrl) run.finalUrl = run.finalUrl.slice(0, 500);
+
+    run.waiting = undefined;
+    run.waitingSince = undefined;
+    run.controlUrl = undefined;
+    run.endedAt = Date.now();
+    run.summary = extra.summary ?? summaryOf(run) ?? run.summary;
+    if (extra.error) run.error = extra.error;
+    if (status === "error" && extra.error) addEvent(run, { kind: "error", tool: "runner", text: extra.error, ok: false });
+    else addEvent(run, { kind: "note", tool: "runner", text: `Run ${status}.`, ok: status === "succeeded" });
+    run.status = status;
+    // toView redacts every string, including a summary the model wrote or a URL that carries a secret.
+    await writeFile(path.join(dir, "run.json"), JSON.stringify(toView(run), null, 2)).catch(() => {});
+  })());
+}
+
+/** Once a second: the hard time limit, and the longest a run may wait for a person. */
+function tick(run: Run) {
+  if (run.finalizing || isFinished(run)) return;
+  const now = Date.now();
+  const stop = (error: string) => {
+    void sleepless(run.agent?.abort());
+    void finalize(run, "error", { error });
+  };
+  if (now - run.startedAt > HARD_LIMIT_MS) stop("time limit");
+  else if (run.waitingSince && now - run.waitingSince > PERSON_WAIT_LIMIT_MS) stop("Waited more than 10 minutes for a person.");
+}
+
+/** Keep memory small: forget runs that ended more than an hour ago (their run.json stays on disk). */
+function pruneFinished() {
+  for (const [id, r] of store.runs) if (FINISHED.includes(r.status) && r.endedAt && Date.now() - r.endedAt > 60 * 60_000) store.runs.delete(id);
+}
+

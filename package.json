@@ -13,7 +13,9 @@
     "typecheck": "next typegen && tsc --noEmit",
     "smoke": "tsx --env-file=.env scripts/smoke-test.ts",
     "e2e": "tsx --env-file=.env scripts/e2e.ts",
-    "recompile": "tsx --env-file=.env scripts/recompile.ts"
+    "recompile": "tsx --env-file=.env scripts/recompile.ts",
+    "run": "tsx --env-file=.env scripts/run.ts",
+    "test": "tsx --test lib/*.test.ts"
   },
   "dependencies": {
     "@flue/runtime": "2.3.0",
