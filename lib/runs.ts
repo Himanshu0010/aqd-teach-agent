@@ -13,7 +13,7 @@ import { RUNNER_MODEL } from "../agents/runner";
 import { trackTabs } from "./browser-tools";
 import { ensureFlue, registeredAgent } from "./flue";
 import { getProcedure } from "./procedures";
-import { addEvent, clearWaiting, isFinished } from "./run-state";
+import { addEvent, clearWaiting, isFinished, redactAll } from "./run-state";
 import { getSteel } from "./steel";
 import { RUNS_DIR, isSafeId, store } from "./store";
 import type { TaughtTask } from "./task-schema";
@@ -57,8 +57,15 @@ export type Run = RunView & {
   prompt?: string;
 };
 
-/** Only the RunView fields. Secrets, inputs, the page and the browser are never serialised. */
+/**
+ * Only the RunView fields. Secrets, inputs, the page and the browser are never serialised, and every string in the view is
+ * redacted here, so no path (the GET route, run.json, a summary the model wrote, a URL with a secret in it) can bypass redaction.
+ */
 export function toView(run: Run): RunView {
+  return redactAll(run, rawView(run));
+}
+
+function rawView(run: Run): RunView {
   return {
     id: run.id,
     procedureId: run.procedureId,
@@ -342,16 +349,9 @@ export function finalize(run: Run, status: RunStatus, extra: { summary?: string;
     if (status === "error" && extra.error) addEvent(run, { kind: "error", tool: "runner", text: extra.error, ok: false });
     else addEvent(run, { kind: "note", tool: "runner", text: `Run ${status}.`, ok: status === "succeeded" });
     run.status = status;
-    // The view holds no secrets by construction; redact once more in case the model repeated one in a summary.
-    await writeFile(path.join(dir, "run.json"), JSON.stringify(redactView(run), null, 2)).catch(() => {});
+    // toView redacts every string, including a summary the model wrote or a URL that carries a secret.
+    await writeFile(path.join(dir, "run.json"), JSON.stringify(toView(run), null, 2)).catch(() => {});
   })());
-}
-
-function redactView(run: Run): RunView {
-  const text = JSON.stringify(toView(run));
-  let out = text;
-  for (const s of Object.values(run.secrets)) if (s.length >= 3) out = out.split(JSON.stringify(s).slice(1, -1)).join("••••");
-  return JSON.parse(out) as RunView;
 }
 
 /** Once a second: the hard time limit, and the longest a run may wait for a person. */

@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { captchaSign, needsApproval, redactDeep, redactText, truncateSnapshot } from "./guards";
+import { captchaSign, isSpaceKey, isSubmitKey, needsApproval, redactDeep, redactText, truncateSnapshot } from "./guards";
 
 test("needsApproval matches risky names", () => {
   for (const n of ["Submit application", "Send", "Pay now", "Sign in", "Delete account", "Remove item", "Confirm", "Place order", "Purchase", "Transfer funds", "Lodge complaint", "File a claim", "SUBMIT", "aria: send-message"]) {
@@ -39,4 +39,15 @@ test("captchaSign spots bot checks", () => {
   assert.ok(captchaSign("https://a.com", [], "- text: Our systems have detected unusual traffic"));
   assert.ok(captchaSign("https://a.com", [], "- checkbox \"I'm not a robot\""));
   assert.equal(captchaSign("https://a.com", [], "- heading Welcome"), undefined);
+});
+
+test("isSubmitKey covers Enter, chords ending in Enter, and Space", () => {
+  for (const k of ["Enter", "enter", "NumpadEnter", "Control+Enter", "Meta+Enter", "Shift+Enter", "Control+Shift+NumpadEnter", "Space", " ", "Shift+Space"]) {
+    assert.equal(isSubmitKey(k), true, k);
+  }
+  for (const k of ["Tab", "Escape", "ArrowDown", "Control+A", "Shift+Tab", "a", "+", "Control++", "Enterprise"]) {
+    assert.equal(isSubmitKey(k), false, k);
+  }
+  assert.equal(isSpaceKey("Space"), true);
+  assert.equal(isSpaceKey("Enter"), false);
 });

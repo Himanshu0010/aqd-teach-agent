@@ -54,3 +54,19 @@ export function captchaSign(url: string, frameUrls: string[], snapshot: string):
   }
   return undefined;
 }
+
+/**
+ * True when pressing this key (or chord, like "Control+Enter" or "Meta+Enter") can submit a form, send a message or activate
+ * the focused button: its last segment is Enter, NumpadEnter or Space.
+ */
+export function isSubmitKey(key: string): boolean {
+  if (key === " ") return true;
+  const last = key.replace(/^.*\+(?=.)/, "").trim();
+  return /^(numpad)?enter$/i.test(last) || /^space(bar)?$/i.test(last) || last === " ";
+}
+
+/** True for a plain Space press (not Enter): in a text field it only types a space, so it is not guarded there. */
+export function isSpaceKey(key: string): boolean {
+  const last = key.replace(/^.*\+(?=.)/, "");
+  return last === " " || /^space(bar)?$/i.test(last.trim());
+}

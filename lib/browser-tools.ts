@@ -8,7 +8,7 @@
 import { defineTool } from "@flue/runtime";
 import type { Locator, Page } from "playwright-core";
 import * as v from "valibot";
-import { captchaSign, needsApproval, truncateSnapshot } from "./guards";
+import { captchaSign, isSpaceKey, isSubmitKey, needsApproval, truncateSnapshot } from "./guards";
 import { GONE_MESSAGE } from "./run-prompt";
 import { addEvent, assertInCharge, redact, redactAll } from "./run-state";
 import type { Run } from "./runs";
@@ -63,7 +63,7 @@ async function listTabs(run: Run) {
 
 // ---- reading an element --------------------------------------------------------------------------------------------------
 
-type Label = { own: string; form: string };
+type Label = { own: string; form: string; /** A text field or editable area: Space only types a space there. */ editable: boolean };
 
 /**
  * Runs in the page (Playwright serialises it with toString()). It must not declare named inner functions: tsx/esbuild wraps those in a
@@ -95,7 +95,10 @@ export async function labelOf(loc: Locator): Promise<Label> {
     const f = el.form ?? el.closest("form");
     const b = f?.querySelector<HTMLElement & { value?: string }>('button:not([type="button"]):not([type="reset"]), input[type="submit"], input[type="image"]');
     const form = b ? (b.getAttribute("aria-label") || b.value || b.innerText || b.textContent || "").replace(/\s+/g, " ").trim().slice(0, 200) : "";
-    return { own, form };
+    const tag = el.tagName.toLowerCase();
+    const editable =
+      tag === "textarea" || el.isContentEditable || (tag === "input" && !["button", "submit", "reset", "image", "checkbox", "radio", "file", "color", "range"].includes((el.type ?? "").toLowerCase()));
+    return { own, form, editable };
   }, undefined, { timeout: 5000 });
 }
 
@@ -116,6 +119,15 @@ const cleanRef = (ref: string) => {
   if (!/^[a-z]*\d+[a-z0-9]*$/i.test(r)) throw new Error(`"${ref}" is not a ref. Use a ref like e12 from the latest browser_snapshot.`);
   return r;
 };
+
+/** The focused element of the page or of any of its frames, if there is one. */
+async function focusedLocator(page: Page): Promise<Locator | undefined> {
+  for (const frame of page.frames()) {
+    const loc = frame.locator(":focus").first();
+    if ((await loc.count().catch(() => 0)) > 0) return loc;
+  }
+  return undefined;
+}
 
 const byRef = (page: Page, ref: string) => page.getByRef(cleanRef(ref));
 
@@ -307,12 +319,17 @@ export function browserTools(run: Run | undefined) {
   const PressInput = v.object({ key: v.pipe(v.string(), v.description('A key or chord, like "Enter", "Escape", "Tab", "ArrowDown", "Control+A".')), why: Why });
   const press = defineTool({
     name: "browser_press",
-    description: "Press a key on the focused element. Enter on a form that submits is refused until approved.",
+    description: "Press a key on the focused element. Enter (also in a chord like Control+Enter) or Space on something that submits, sends, pays or deletes is refused until approved.",
     input: PressInput,
     run: act(run, "browser_press", async (d: v.InferOutput<typeof PressInput>, { run, page }) => {
-      if (/^(numpad)?enter$/i.test(d.key)) {
-        const focused = page.locator(":focus").first();
-        if ((await focused.count()) > 0) guard(run, await labelOf(focused), "pressing Enter here", true);
+      if (isSubmitKey(d.key)) {
+        // Enter (also in a chord like Control+Enter) and Space can submit, send or activate the focused element. Look in every frame:
+        // page.locator(":focus") does not enter iframes.
+        const focused = await focusedLocator(page);
+        if (focused) {
+          const label = await labelOf(focused);
+          if (!(isSpaceKey(d.key) && label.editable)) guard(run, label, `pressing ${d.key} here`, true);
+        }
       }
       await page.keyboard.press(d.key);
       return `Pressed ${d.key}.`;
