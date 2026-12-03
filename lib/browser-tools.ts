@@ -8,7 +8,7 @@
 import { defineTool } from "@flue/runtime";
 import type { Locator, Page } from "playwright-core";
 import * as v from "valibot";
-import { APPROVAL_WINDOW, captchaSign, countAction, isSpaceKey, isSubmitKey, needsApproval, truncateSnapshot, uncountAction, useApproval } from "./guards";
+import { APPROVAL_WINDOW, captchaSign, pageKey, countAction, isSpaceKey, isSubmitKey, needsApproval, truncateSnapshot, uncountAction, useApproval } from "./guards";
 import { GONE_MESSAGE } from "./run-prompt";
 import { addEvent, assertInCharge, redact, redactAll } from "./run-state";
 import type { Run } from "./runs";
@@ -109,10 +109,12 @@ function guard(run: Run, label: Label, what: string, includeForm: boolean) {
   if (run.autoApprove) return;
   const hit = needsApproval(label.own) ? label.own : includeForm && needsApproval(label.form) ? label.form : "";
   if (!hit) return;
-  const decision = useApproval(run.approval, hit);
+  const decision = useApproval(run.approval, hit, pageKey(run.page.url()));
   run.approval = decision.approval;
   if (decision.allowed) return;
-  const covered = run.approval ? ` The approval you have is for "${run.approval.action.slice(0, 120)}", which does not name this.` : "";
+  const covered = run.approval
+    ? ` The approval you have is for "${run.approval.action.slice(0, 120)}"${run.approval.page ? ` on ${run.approval.page}` : ""}, which does not cover this.`
+    : "";
   throw new Refusal(
     `Refused: ${what} looks like an action that submits, pays, sends, signs, deletes or confirms ("${hit.slice(0, 80)}").${covered} ` +
       "Call request_approval first, saying exactly what will happen (name the button), and end your turn. After the person approves you can do it.",

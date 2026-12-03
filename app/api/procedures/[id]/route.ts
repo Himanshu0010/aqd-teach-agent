@@ -67,7 +67,9 @@ async function readCapped(req: Request, max: number): Promise<string | undefined
 // Save an edited task. Writes task.json, so an edited legacy procedure is no longer legacy afterwards.
 export async function PUT(req: Request, ctx: RouteContext<"/api/procedures/[id]">) {
   const { id } = await ctx.params;
-  if (!isSafeId(id) || !(await getProcedure(id))) return Response.json({ error: "Procedure not found" }, { status: 404 });
+  const found = isSafeId(id) ? await inspectProcedure(id) : undefined;
+  if (!found) return Response.json({ error: "Procedure not found" }, { status: 404 });
+  // An unreadable task.json can be overwritten by a valid edit; anything else about the session is fine to save over.
   const declared = Number(req.headers.get("content-length") ?? 0);
   if (declared > MAX_BODY_BYTES) return Response.json({ error: `Body too large (the limit is ${MAX_BODY_BYTES / 1024} KB).` }, { status: 413 });
   const text = await readCapped(req, MAX_BODY_BYTES);

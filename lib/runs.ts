@@ -11,9 +11,9 @@ import { mkdir, readFile, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { RUNNER_MODEL } from "../agents/runner";
 import { trackTabs } from "./browser-tools";
-import type { Approval } from "./guards";
+import { pageKey, type Approval } from "./guards";
 import { ensureFlue, registeredAgent } from "./flue";
-import { getProcedure } from "./procedures";
+import { inspectProcedure } from "./procedures";
 import { addEvent, clearWaiting, isFinished, redactAll } from "./run-state";
 import { getSteel } from "./steel";
 import { RUNS_DIR, isSafeId, store } from "./store";
@@ -118,8 +118,10 @@ export async function startRun({
   secrets?: Record<string, string>;
   autoApprove?: boolean;
 }): Promise<RunView> {
-  const detail = await getProcedure(procedureId);
-  if (!detail) throw new RunInputError("Procedure not found.");
+  const found = await inspectProcedure(procedureId);
+  if (!found) throw new RunInputError("Procedure not found.");
+  if (!found.detail) throw new RunInputError(found.error);
+  const detail = found.detail;
   const task = detail.task;
 
   // Every input needs a value. Secrets may come from the request or from SECRET_<NAME> in the environment.
@@ -274,7 +276,7 @@ export async function approve(runId: string, ok: boolean): Promise<boolean> {
   if (!run || run.finalizing || run.waiting?.kind !== "approval") return false;
   const { action } = run.waiting;
   clearWaiting(run); // synchronously, so a second click cannot decide twice
-  run.approval = ok ? { action, counted: 0 } : undefined;
+  run.approval = ok ? { action, counted: 0, page: pageKey(run.page.url()) } : undefined;
   addEvent(run, { kind: "approval", tool: "approve", text: `${ok ? "Approved" : "Declined"}: ${action}` });
   await sendSignal(
     run,

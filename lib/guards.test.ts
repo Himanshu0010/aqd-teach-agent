@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { APPROVAL_WINDOW, approvalCovers, captchaSign, countAction, isSpaceKey, isSubmitKey, needsApproval, redactDeep, redactText, truncateSnapshot, uncountAction, useApproval, type Approval } from "./guards";
+import { APPROVAL_WINDOW, approvalCovers, pageKey, captchaSign, countAction, isSpaceKey, isSubmitKey, needsApproval, redactDeep, redactText, truncateSnapshot, uncountAction, useApproval, type Approval } from "./guards";
 
 test("needsApproval matches risky names", () => {
   for (const n of ["Submit application", "Send", "Pay now", "Sign in", "Delete account", "Remove item", "Confirm", "Place order", "Purchase", "Transfer funds", "Lodge complaint", "File a claim", "SUBMIT", "aria: send-message"]) {
@@ -93,4 +93,12 @@ test("a refused action is given back to the window", () => {
   uncountAction(approval, "browser_click");
   uncountAction(approval, "browser_type"); // never counted
   assert.equal(approval.counted, 0);
+});
+
+test("an approval only counts on the page it was given on", () => {
+  const page = pageKey("https://httpbin.org/forms/post?x=1#top");
+  assert.equal(page, "https://httpbin.org/forms/post");
+  const approval: Approval = { action: "Click 'Submit order'", counted: 0, page };
+  assert.equal(useApproval(approval, "Submit payment", "https://shop.example.com/checkout").allowed, false, "another page needs its own approval");
+  assert.equal(useApproval(approval, "Submit order", pageKey("https://httpbin.org/forms/post")).allowed, true);
 });

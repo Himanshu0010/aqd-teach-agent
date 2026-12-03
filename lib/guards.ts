@@ -8,8 +8,21 @@ export function needsApproval(label: string | undefined | null): boolean {
   return !!label && APPROVAL_NAME.test(label);
 }
 
-/** The action a person approved, and how many counted actions have happened since. It allows one guarded action. */
-export type Approval = { action: string; counted: number };
+/**
+ * The action a person approved, the page it was approved on (origin + path, see pageKey), and how many counted actions have
+ * happened since. It allows one guarded action, on that page.
+ */
+export type Approval = { action: string; counted: number; page?: string };
+
+/** The page an approval belongs to: origin + path, so query strings and fragments do not matter. */
+export function pageKey(url: string): string {
+  try {
+    const u = new URL(url);
+    return u.origin + u.pathname;
+  } catch {
+    return url;
+  }
+}
 
 /** A request_approval that was approved covers the next few counted actions (the click, and a confirm step after it). */
 export const APPROVAL_WINDOW = 3;
@@ -39,12 +52,13 @@ export function approvalCovers(approvedAction: string, label: string): boolean {
 }
 
 /**
- * Decide a guarded action (one whose element name needs approval). Allowed when a person approved something that names it and the
- * window is still open; then the approval is used up, so it covers exactly one guarded action. Returns whether it is allowed and what
- * the approval is afterwards.
+ * Decide a guarded action (one whose element name needs approval). Allowed when a person approved something that names it, on the
+ * same page (`page`, from pageKey), and the window is still open; then the approval is used up, so it covers exactly one guarded
+ * action. Returns whether it is allowed and what the approval is afterwards.
  */
-export function useApproval(approval: Approval | undefined, label: string): { allowed: boolean; approval: Approval | undefined } {
-  if (approval && approval.counted <= APPROVAL_WINDOW && approvalCovers(approval.action, label)) return { allowed: true, approval: undefined };
+export function useApproval(approval: Approval | undefined, label: string, page?: string): { allowed: boolean; approval: Approval | undefined } {
+  const samePage = !approval?.page || !page || approval.page === page;
+  if (approval && samePage && approval.counted <= APPROVAL_WINDOW && approvalCovers(approval.action, label)) return { allowed: true, approval: undefined };
   return { allowed: false, approval };
 }
 

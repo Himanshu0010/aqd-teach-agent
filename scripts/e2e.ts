@@ -183,7 +183,7 @@ async function form() {
     { procedureId: id, inputs: values, secrets: {}, autoApprove: false },
     person((v) => {
       approvalAt ??= Date.now();
-      urlAtApproval = store.runs.get(v.id)?.page.url();
+      urlAtApproval ??= store.runs.get(v.id)?.page.url();
     }),
     { onStarted: watch },
   );
