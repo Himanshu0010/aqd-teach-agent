@@ -75,7 +75,7 @@ export default function Home() {
             }}
           />
         ) : (
-          <ProcedureView key={selected} id={selected} />
+          <ProcedureView key={selected} id={selected} onChanged={refresh} />
         )}
       </main>
     </div>
