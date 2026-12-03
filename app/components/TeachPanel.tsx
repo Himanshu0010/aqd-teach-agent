@@ -6,7 +6,7 @@ import type { TeachStopResult } from "@/lib/types";
 type Phase = "idle" | "starting" | "recording" | "compiling" | "failed";
 
 export default function TeachPanel({ onCompiled }: { onCompiled: (id: string) => void }) {
-  const [url, setUrl] = useState("https://steel.dev/practice/login");
+  const [url, setUrl] = useState("");
   const [phase, setPhase] = useState<Phase>("idle");
   const [viewerUrl, setViewerUrl] = useState<string>();
   const [hasMic, setHasMic] = useState(false);
@@ -16,6 +16,9 @@ export default function TeachPanel({ onCompiled }: { onCompiled: (id: string) =>
   const recorder = useRef<MediaRecorder>(undefined);
   const chunks = useRef<Blob[]>([]);
   const mic = useRef<MediaStream>(undefined);
+
+  const urlOk = /^https?:\/\/\S+$/i.test(url.trim());
+  const locked = phase === "recording" || phase === "starting";
 
   async function start() {
     setPhase("starting");
@@ -93,7 +96,7 @@ export default function TeachPanel({ onCompiled }: { onCompiled: (id: string) =>
           value={url}
           onChange={(e) => setUrl(e.target.value)}
           placeholder="https://portal.example.ae/login"
-          disabled={phase === "recording" || phase === "starting"}
+          disabled={locked}
           aria-label="Start URL"
         />
         {phase === "recording" ? (
@@ -101,7 +104,7 @@ export default function TeachPanel({ onCompiled }: { onCompiled: (id: string) =>
             Stop
           </button>
         ) : (
-          <button className="btn" onClick={start} disabled={phase === "starting" || phase === "compiling"}>
+          <button className="btn" onClick={start} disabled={!urlOk || phase === "starting" || phase === "compiling"}>
             Start teaching
           </button>
         )}
@@ -116,6 +119,21 @@ export default function TeachPanel({ onCompiled }: { onCompiled: (id: string) =>
           {phase === "compiling" && "Turning your demo into a procedure… (about 15 seconds)"}
         </span>
       </div>
+
+      {phase !== "recording" && (
+        <p className="hint" style={{ margin: "-4px 0 12px", fontSize: 13 }}>
+          Enter the page where your task starts (http or https).{" "}
+          <button
+            type="button"
+            className="link"
+            onClick={() => setUrl("https://steel.dev/practice/login")}
+            disabled={locked || phase === "compiling"}
+            style={{ background: "none", border: 0, padding: 0, color: "var(--accent)", textDecoration: "underline", cursor: "pointer", font: "inherit" }}
+          >
+            Use Steel&rsquo;s practice login
+          </button>
+        </p>
+      )}
 
       {message && <p className="notice bad">{message}</p>}
       {result && !result.procedureId && (

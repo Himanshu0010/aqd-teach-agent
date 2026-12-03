@@ -1,0 +1,47 @@
+/* Procedure view: rendered instructions, questions callout and the edit form. Uses the variables from globals.css. */
+
+.pv-head { display: flex; gap: 12px; align-items: flex-start; justify-content: space-between; flex-wrap: wrap; }
+.pv-actions { display: flex; gap: 8px; flex-wrap: wrap; }
+.pv-actions .btn { padding: 6px 12px; font-size: 14px; }
+
+.pv-questions {
+  border: 1px solid var(--warn); background: var(--warn-soft); color: var(--fg);
+  border-radius: var(--radius); padding: 14px 16px; margin-top: 16px;
+}
+.pv-questions h3 { margin: 0 0 4px; font-size: 15px; color: var(--warn); }
+.pv-questions .hint { margin: 0 0 8px; font-size: 13px; color: var(--muted); }
+.pv-questions ul { margin: 0; padding-left: 20px; display: grid; gap: 4px; font-weight: 600; }
+
+.pv-md { overflow-wrap: anywhere; }
+.pv-md > :first-child { margin-top: 0; }
+.pv-md > :last-child { margin-bottom: 0; }
+.pv-md p { margin: 0 0 10px; }
+.pv-md h3, .pv-md h4, .pv-md h5, .pv-md h6 { margin: 16px 0 6px; font-size: 15px; }
+.pv-md ol, .pv-md ul { margin: 0 0 10px; padding-left: 24px; display: grid; gap: 6px; }
+.pv-md li::marker { color: var(--muted); }
+.pv-md li > ul, .pv-md li > ol { margin: 6px 0 0; }
+.pv-md code {
+  font-family: ui-monospace, "SF Mono", Menlo, monospace; font-size: .9em;
+  background: var(--bg); border: 1px solid var(--line); border-radius: 5px; padding: 0 5px;
+}
+
+.pv-token {
+  display: inline-block; font-family: ui-monospace, "SF Mono", Menlo, monospace; font-size: .85em; font-weight: 600;
+  background: var(--accent-soft); color: var(--accent); border-radius: 99px; padding: 0 8px; line-height: 1.6;
+}
+
+.pv-edit .card:first-child { margin-top: 12px; }
+.pv-area { resize: vertical; line-height: 1.45; }
+.pv-instructions {
+  resize: vertical; min-height: 280px; line-height: 1.5; tab-size: 2;
+  font-family: ui-monospace, "SF Mono", Menlo, monospace; font-size: 13px;
+}
+.pv-input-row {
+  display: grid; grid-template-columns: minmax(120px, 1.1fr) minmax(0, 1.6fr) minmax(0, 1fr) 130px auto;
+  gap: 6px; align-items: center; margin-bottom: 8px;
+}
+@media (max-width: 760px) { .pv-input-row { grid-template-columns: 1fr 1fr; } }
+.pv-input-row .btn { padding: 8px 10px; }
+.pv-invalid, .pv-input-row .input[aria-invalid="true"]:not(:placeholder-shown) { border-color: var(--bad); }
+.pv-bad { color: var(--bad); }
+.pv-edit .bar { margin-top: 16px; }
