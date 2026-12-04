@@ -46,8 +46,8 @@ export type RunView = {
   procedureId: string;
   status: RunStatus;
   model: string;
-  /** Watch-only live view. */
-  viewerUrl: string;
+  /** Watch-only view while the browser is open. */
+  viewerUrl?: string;
   /** Interactive live view while the person has control. */
   controlUrl?: string;
   /** Exposes an owner-initiated pause and eventual handoff without changing the pending task status. */

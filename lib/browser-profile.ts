@@ -5,11 +5,13 @@ import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { getSteel } from "./steel";
 import { RUNS_DIR } from "./store";
+import type { Browser } from "playwright-core";
 import type Steel from "steel-sdk";
 
 const ROOT = path.join(RUNS_DIR, ".browser-profiles");
 const REQUEST = { timeout: 10_000, maxRetries: 0 };
 const SAVE_WAIT_MS = 60_000;
+const DISCONNECT_WAIT_MS = 2_000;
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 type State = { profileId?: string; active?: { sessionId?: string; baseline?: string; pendingUntil: number } };
 type Client = Pick<Steel, "sessions" | "profiles">;
@@ -51,6 +53,40 @@ function providerError(action: string, error: unknown): BrowserProfileError {
   const status = (error as { status?: number })?.status;
   if (status === 402 || status === 403 || status === 429) return new BrowserProfileError("unavailable", `Steel could not ${action}: check the account plan, credits, and provider limits (${status}).`);
   return new BrowserProfileError("unavailable", `Steel could not ${action}. Check provider availability and account limits.`);
+}
+
+async function releaseSession(client: Client, id: string) {
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      const result = await client.sessions.release(id, REQUEST);
+      if (result.success) return;
+    } catch {
+      // Confirm the provider state before retrying a request that may have succeeded.
+    }
+    const current = await client.sessions.retrieve(id, REQUEST).catch(() => undefined);
+    if (current?.status === "released") return;
+    if (current?.status !== "live") break;
+  }
+  throw new BrowserProfileError("uncertain", "Steel did not confirm browser release. Retry later; the sign-in profile remains protected.");
+}
+
+/** Ask Steel to release and save the session. Playwright only closes its CDP transport. */
+export async function closeBrowserSession(release: () => Promise<void>, browser?: Pick<Browser, "close">) {
+  try {
+    await release();
+  } finally {
+    if (browser) {
+      let timeout: ReturnType<typeof setTimeout> | undefined;
+      try {
+        await Promise.race([
+          Promise.resolve().then(() => browser.close()).catch(() => {}),
+          new Promise<void>((resolve) => { timeout = setTimeout(resolve, DISCONNECT_WAIT_MS); }),
+        ]);
+      } finally {
+        clearTimeout(timeout);
+      }
+    }
+  }
 }
 async function waitForSave(client: Client, profileId: string, baseline?: string) {
   const deadline = Date.now() + SAVE_WAIT_MS;
@@ -99,7 +135,7 @@ export async function createBrowserSession(options: {
   const timeout = options.timeoutMs ?? 14 * 60_000;
   if (options.ownerId === undefined) {
     const session = await client.sessions.create({ timeout, dimensions: { width: 1280, height: 800 }, ...(options.profileId ? { profileId: options.profileId } : {}), ...(options.saveLogin ? { persistProfile: true } : {}) });
-    return { session, release: async () => { const result = await client.sessions.release(session.id); if (!result.success) throw new Error("Steel did not release the browser session."); } };
+    return { session, release: () => releaseSession(client, session.id) };
   }
   if (!Number.isInteger(timeout) || timeout < 15_000 || timeout > 14 * 60_000) throw new Error("Browser timeout must be between 15 seconds and 14 minutes.");
   if (options.profileId || options.saveLogin !== undefined) throw new Error("Owned sessions must use the server-managed browser profile.");
@@ -134,29 +170,19 @@ export async function createBrowserSession(options: {
     }
     if (!created.profileId || (state.profileId && state.profileId !== created.profileId)) {
       // A missing or unexpected ID cannot satisfy the owner isolation contract.
-      await client.sessions.release(created.id, REQUEST).catch(() => {});
+      await releaseSession(client, created.id).catch(() => {});
       throw new BrowserProfileError("uncertain", "Steel did not confirm the expected browser profile. The session may not have saved login state.");
     }
     state.profileId = created.profileId;
     state.active = { sessionId: created.id, baseline, pendingUntil: Date.now() + timeout + 120_000 };
     try { await writeState(dir, state); }
-    catch (e) { await client.sessions.release(created.id, REQUEST).catch(() => {}); throw e; }
+    catch (e) { await releaseSession(client, created.id).catch(() => {}); throw e; }
     return created;
   });
   return { session, release: async () => transaction(dir, async () => {
     const state = await readState(dir);
     if (state.active?.sessionId !== session.id) throw new BrowserProfileError("uncertain", "Browser profile ownership changed; administrator recovery is required.");
-    try {
-      const result = await client.sessions.release(session.id, REQUEST);
-      if (!result.success) throw new Error("Release unsuccessful");
-    } catch {
-      // A timeout or already-ended session may still be safely reconciled, but never
-      // infer success from a transport error alone.
-      let current;
-      try { current = await client.sessions.retrieve(session.id, REQUEST); }
-      catch { throw new BrowserProfileError("uncertain", "Steel did not confirm browser release. Retry later; the profile remains locked."); }
-      if (current.status !== "released") throw new BrowserProfileError("uncertain", "Steel did not confirm browser release. Retry later; the profile remains locked.");
-    }
+    await releaseSession(client, session.id);
     await waitForSave(client, state.profileId!, state.active.baseline);
     delete state.active;
     await writeState(dir, state);

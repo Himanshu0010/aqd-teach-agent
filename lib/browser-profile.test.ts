@@ -120,3 +120,20 @@ test("an unconfirmed live release blocks a second session", async () => {
   fake.client.sessions.release = release;
   await session.release();
 });
+
+test("a transient release error retries a live session and saves its profile", async () => {
+  const fake = fakeSteel();
+  const session = await createBrowserSession({ ownerId: "release-retry" }, fake.client);
+  const release = fake.client.sessions.release;
+  let attempts = 0;
+  fake.client.sessions.release = (async (id: string) => {
+    if (++attempts === 1) throw new Error("temporary transport error");
+    return release.call(fake.client.sessions, id);
+  }) as typeof release;
+  await session.release();
+  assert.equal(attempts, 2);
+  assert.equal(fake.sessions.get(session.session.id)?.status, "released");
+  const resumed = await createBrowserSession({ ownerId: "release-retry" }, fake.client);
+  assert.equal(resumed.session.profileId, session.session.profileId);
+  await resumed.release();
+});
