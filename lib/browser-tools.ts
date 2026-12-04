@@ -10,9 +10,9 @@ import type { Locator, Page } from "playwright-core";
 import * as v from "valibot";
 import { APPROVAL_WINDOW, captchaSign, pageKey, countAction, isSpaceKey, isSubmitKey, needsApproval, truncateSnapshot, uncountAction, useApproval } from "./guards";
 import { GONE_MESSAGE } from "./run-prompt";
-import { addEvent, assertInCharge, redact, redactAll } from "./run-state";
-import { explicitlyAuthorizedRecipient, isEmailSendButton, matchesEmailRecipient } from "./email-authorization";
-import { readEmailComposer } from "./email-composer";
+import { addEvent, assertInCharge, redact, redactAll, setWaiting } from "./run-state";
+import { isEmailSendButton } from "./email-authorization";
+import { emailDraftDigest, readEmailComposer } from "./email-composer";
 import type { Run } from "./runs";
 
 export const MAX_ACTIONS = 120;
@@ -123,23 +123,32 @@ function guard(run: Run, label: Label, what: string, includeForm: boolean) {
   );
 }
 
-async function authorizeEmailClick(run: Run, page: Page, loc: Locator, label: Label) {
-  if (run.whatsappEmailAttempted || !isEmailSendButton(label.own)) return false;
-  const recipient = explicitlyAuthorizedRecipient(run.whatsappIntent);
-  if (!recipient) return false;
-  run.whatsappEmailChecked = true;
-  const origin = new URL(page.url()).origin;
-  const start = new URL(run.task.start_url).origin;
-  if (origin !== start) {
-    const taught = run.trail.match(/https?:\/\/[^\s"<>]+/gi) ?? [];
-    if (!taught.some((url) => URL.canParse(url) && new URL(url).origin === origin)) return false;
-  }
+type DraftPause = { waitingForEmailApproval: true };
+
+const useEmailSendButton = "Use the Send button with browser_review_email and browser_click.";
+
+function isEmailRun(run: Run) {
+  return !!run.whatsappIntent && (!!run.whatsappIntent.emailRecipient ||
+    /\b(?:e-?mail|mailbox)\b/i.test(`${run.whatsappIntent.request} ${run.task.title} ${run.task.goal}`));
+}
+
+async function inspectDraft(run: Run, page: Page, loc: Locator): Promise<DraftPause | "approved" | undefined> {
   const composer = await readEmailComposer(loc);
-  if (!composer || !matchesEmailRecipient(composer.address, composer.display, recipient, run.skill.instructions)) return false;
-  // A failed or ambiguous click must not send a second copy on retry.
-  run.whatsappEmailAttempted = true;
-  addEvent(run, { kind: "approval", tool: "whatsapp", text: "The WhatsApp request authorized this email to the verified recipient." });
-  return true;
+  assertInCharge(run);
+  if (!composer) return undefined;
+  if (run.whatsappEmailAttempted) throw new Refusal("Send was already attempted. Verify the outcome without sending again.");
+  const draft = { to: composer.address, subject: composer.subject, body: composer.body };
+  if (draft.subject.length > 250 || draft.body.length > 2800) throw new Refusal("The complete draft is too long to review in WhatsApp. Ask the person to review it in the browser.");
+  const digest = emailDraftDigest(page.url(), composer);
+  if (run.approval?.emailDigest === digest) return "approved";
+
+  run.approval = undefined;
+  run.emailDraftDigest = digest;
+  const action = `Click Send to email ${composer.address}`;
+  const reason = "Send the exact draft shown to the user.";
+  setWaiting(run, { kind: "approval", action, reason, draft: redactAll(run, draft) });
+  addEvent(run, { kind: "approval", tool: "request_approval", text: `Waiting for approval: ${action}`, detail: reason });
+  return { waitingForEmailApproval: true };
 }
 
 const cleanRef = (ref: string) => {
@@ -187,7 +196,7 @@ type Ctx = { run: Run; page: Page };
  * Wraps one action: checks the run is in the model's hands and inside its budget, runs it, logs a RunEvent with the model's `why`,
  * redacts the result, and turns a failure into a tool error the model can read.
  */
-function act<D extends { why: string }>(run: Run | undefined, name: string, fn: (data: D, ctx: Ctx) => Promise<string>) {
+function act<D extends { why: string }>(run: Run | undefined, name: string, fn: (data: D, ctx: Ctx) => Promise<string | DraftPause>) {
   return ({ data }: { data: D }) => serial(run, () => doAct(run, name, fn, data));
 }
 
@@ -199,7 +208,7 @@ function serial<T>(run: Run | undefined, job: () => Promise<T>): Promise<T> {
   return next;
 }
 
-async function doAct<D extends { why: string }>(run: Run | undefined, name: string, fn: (data: D, ctx: Ctx) => Promise<string>, data: D) {
+async function doAct<D extends { why: string }>(run: Run | undefined, name: string, fn: (data: D, ctx: Ctx) => Promise<string | DraftPause>, data: D) {
   {
     if (!run) throw new Error(GONE_MESSAGE);
     assertInCharge(run);
@@ -213,6 +222,7 @@ async function doAct<D extends { why: string }>(run: Run | undefined, name: stri
     try {
       const page = livePage(run);
       const result = await fn(data, { run, page });
+      if (typeof result !== "string") return { output: { status: "pending_approval" }, terminate: true };
       await settle(run);
       const now = livePage(run);
       addEvent(run, { kind: "action", tool: name, text: data.why });
@@ -289,10 +299,36 @@ export function browserTools(run: Run | undefined) {
     input: ClickInput,
     run: act(run, "browser_click", async (d: v.InferOutput<typeof ClickInput>, { run, page }) => {
       const loc = byRef(page, d.ref);
-    const label = await labelOf(loc);
-    if (!(await authorizeEmailClick(run, page, loc, label))) guard(run, label, "this click", false);
+      const label = await labelOf(loc);
+      if (run.whatsappIntent && isEmailSendButton(label.own)) {
+        const review = await inspectDraft(run, page, loc);
+        if (review === "approved") {
+          run.approval = undefined;
+          run.whatsappEmailAttempted = true;
+        } else if (review) return review;
+        else if (isEmailRun(run)) throw new Refusal("I cannot read the full email draft. Leave it open and ask the person to review it in the browser.");
+        else guard(run, label, "this click", false);
+      } else {
+        guard(run, label, "this click", false);
+      }
+      assertInCharge(run);
       await loc.click({ timeout: 8000 });
       return "Clicked.";
+    }),
+  });
+
+  const reviewEmail = defineTool({
+    name: "browser_review_email",
+    description: "Pause a WhatsApp run for the user's approval of the email draft they can see in chat. Fill To, Subject and Message first, then pass the Send button ref. This tool never clicks Send.",
+    input: ClickInput,
+    run: act(run, "browser_review_email", async (d: v.InferOutput<typeof ClickInput>, { run, page }) => {
+      if (!run.whatsappIntent) throw new Refusal("Use the regular approval flow for dashboard runs.");
+      const loc = byRef(page, d.ref);
+      if (!isEmailSendButton((await labelOf(loc)).own)) throw new Refusal("Use the email composer's Send button ref.");
+      const result = await inspectDraft(run, page, loc);
+      if (result === "approved") return "This exact draft was approved. Use browser_click on Send.";
+      if (!result) throw new Refusal("I cannot read the full email draft. Leave it open and ask the person to review it in the browser.");
+      return result;
     }),
   });
 
@@ -313,9 +349,17 @@ export function browserTools(run: Run | undefined) {
       if ((d.text === undefined) === (d.input === undefined)) throw new Error("Set exactly one of `text` or `input`.");
       const value = d.input !== undefined ? resolveInput(run, d.input) : d.text!;
       const loc = byRef(page, d.ref);
-      if (d.submit) guard(run, await labelOf(loc), "pressing Enter here", true);
+        if (d.submit) {
+        const label = await labelOf(loc);
+      if (isEmailRun(run) && (isEmailSendButton(label.own) || isEmailSendButton(label.form))) throw new Refusal(useEmailSendButton);
+        guard(run, label, "pressing Enter here", true);
+      }
+    assertInCharge(run);
       await loc.fill(value, { timeout: 8000 });
-      if (d.submit) await loc.press("Enter", { timeout: 8000 });
+    if (d.submit) {
+      assertInCharge(run);
+      await loc.press("Enter", { timeout: 8000 });
+    }
       return d.input !== undefined ? `Typed the value of input "${d.input}".${d.submit ? " Pressed Enter." : ""}` : `Typed the text.${d.submit ? " Pressed Enter." : ""}`;
     }),
   });
@@ -349,15 +393,22 @@ export function browserTools(run: Run | undefined) {
     description: "Press a key on the focused element. Enter (also in a chord like Control+Enter) or Space on something that submits, sends, pays or deletes is refused until approved.",
     input: PressInput,
     run: act(run, "browser_press", async (d: v.InferOutput<typeof PressInput>, { run, page }) => {
+    if (run.whatsappIntent && /(?:^|\+)(?:control(?:ormeta)?|meta)\+(?:.*\+)?(?:numpad)?enter$|^alt\+s$/i.test(d.key)) {
+      throw new Refusal(useEmailSendButton);
+    }
       if (isSubmitKey(d.key)) {
         // Enter (also in a chord like Control+Enter) and Space can submit, send or activate the focused element. Look in every frame:
         // page.locator(":focus") does not enter iframes.
         const focused = await focusedLocator(page);
         if (focused) {
           const label = await labelOf(focused);
-          if (!(isSpaceKey(d.key) && label.editable)) guard(run, label, `pressing ${d.key} here`, true);
+        if (!(isSpaceKey(d.key) && label.editable)) {
+          if (isEmailRun(run) && (isEmailSendButton(label.own) || isEmailSendButton(label.form))) throw new Refusal(useEmailSendButton);
+          guard(run, label, `pressing ${d.key} here`, true);
+        }
         }
       }
+    assertInCharge(run);
       await page.keyboard.press(d.key);
       return `Pressed ${d.key}.`;
     }),
@@ -428,5 +479,5 @@ export function browserTools(run: Run | undefined) {
     }),
   });
 
-  return [snapshot, click, type, select, check, press, navigate, back, wait, switchTab];
+  return [snapshot, click, reviewEmail, type, select, check, press, navigate, back, wait, switchTab];
 }

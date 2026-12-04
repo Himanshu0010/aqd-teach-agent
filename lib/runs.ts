@@ -15,7 +15,7 @@ import { pageKey, type Approval } from "./guards";
 import { ensureFlue, registeredAgent } from "./flue";
 import { loadProcedureRun, ProcedureConflictError, ProcedureNotFoundError } from "./procedures";
 import { SkillConflictError, SkillValidationError } from "./skills";
-import { addEvent, clearWaiting, isFinished, redactAll } from "./run-state";
+import { addEvent, clearWaiting, isFinished, redactAll, runWaitingCheckpoint } from "./run-state";
 import { BrowserProfileError, createBrowserSession } from "./browser-profile";
 import { assignOwner } from "./ownership";
 import { RUNS_DIR, isSafeId, store } from "./store";
@@ -28,14 +28,14 @@ import type { WhatsAppIntent } from "./whatsapp/contracts";
 export const HARD_LIMIT_MS = 13.5 * 60_000; // Steel's free plan ends a session at 15 minutes; the session is created with 14
 export const PERSON_WAIT_LIMIT_MS = 10 * 60_000;
 const MAX_NUDGES = 2;
+const TAKEOVER_DRAIN_MS = 45_000;
 
 /** A run: the public RunView fields plus private state that is never serialised (see toView). */
 export type Run = RunView & {
   ownerId?: string;
   whatsappIntent?: WhatsAppIntent;
-  whatsappEmailChecked?: boolean;
-  whatsappEmailGuidanceGiven?: boolean;
   whatsappEmailAttempted?: boolean;
+  emailDraftDigest?: string;
   task: TaughtTask;
   skill: SkillDefinition;
   trail: string;
@@ -56,6 +56,8 @@ export type Run = RunView & {
   nudges: number;
   /** Which dispatched submission is being watched; an older one settling is ignored. */
   gen: number;
+  dispatching?: Promise<DispatchReceipt>;
+  settlement?: Promise<AgentReply>;
   /** Set by the finish_run tool; the run is finalized when the turn settles. */
   result?: { outcome: "succeeded" | "failed"; summary: string; evidence: string };
   waitingSince?: number;
@@ -86,8 +88,10 @@ function rawView(run: Run): RunView {
     model: run.model,
     viewerUrl: run.viewerUrl,
     controlUrl: run.controlUrl,
+    manualControl: run.manualControl,
     events: run.events.map((e) => ({ ...e })),
     waiting: run.waiting ? { ...run.waiting } : undefined,
+    waitingCheckpoint: runWaitingCheckpoint(run),
     summary: run.summary,
     startedAt: run.startedAt,
     endedAt: run.endedAt,
@@ -238,10 +242,9 @@ export async function startRun({
     if (run.finalizing) return toView(run);
     run.agent = init(registeredAgent("teach-runner"), { id: run.id });
     addEvent(run, { kind: "note", tool: "start", text: `Started on ${task.start_url} with ${run.model}${autoApprove ? " (auto-approve on)" : ""}.` });
-    const receipt = await run.agent.dispatch({ message: "Start the task." });
+    await dispatchTurn(run, { message: "Start the task." });
     // The model may already have asked for approval (status waiting_*) by the time dispatch resolves; do not overwrite that.
     if (run.status === "starting") run.status = "running";
-    watch(run, receipt);
   } catch (e) {
     await finalize(run, "error", { error: errorText(e) });
     throw e;
@@ -251,13 +254,27 @@ export async function startRun({
 
 // ---- the turn loop --------------------------------------------------------------------------------------------------------
 
-/** Follow one dispatched submission in the background; never awaited by an HTTP request. */
-function watch(run: Run, receipt: DispatchReceipt) {
+/** Track dispatch and settlement separately so a browser handoff can quiesce both. */
+async function dispatchTurn(run: Run, request: Parameters<Run["agent"]["dispatch"]>[0]) {
   const gen = ++run.gen;
-  run.agent.read(receipt).then(
-    (reply) => onSettled(run, gen, reply),
+  const dispatching = run.agent.dispatch(request);
+  run.dispatching = dispatching;
+  let receipt: DispatchReceipt;
+  try {
+    receipt = await dispatching;
+  } finally {
+    if (run.dispatching === dispatching) run.dispatching = undefined;
+  }
+  const settlement = run.agent.read(receipt);
+  run.settlement = settlement;
+  void settlement.then(
+    (reply) => {
+      if (run.settlement === settlement) run.settlement = undefined;
+      return onSettled(run, gen, reply);
+    },
     (e: unknown) => {
-      if (gen !== run.gen || run.finalizing) return; // an abort or a newer submission
+      if (run.settlement === settlement) run.settlement = undefined;
+      if (gen !== run.gen || run.manualControl || run.finalizing) return;
       void finalize(run, "error", { error: errorText(e) });
     },
   );
@@ -265,10 +282,16 @@ function watch(run: Run, receipt: DispatchReceipt) {
 
 /** A submission settled: the model ended its turn. Decide what that means. */
 async function onSettled(run: Run, gen: number, reply: AgentReply) {
-  if (gen !== run.gen || run.finalizing) return; // answered or stopped meanwhile; the newer submission is the one that counts
+  if (gen !== run.gen || run.manualControl || run.finalizing) return;
   try {
     if (run.result) return void (await finalize(run, run.result.outcome, { summary: summaryOf(run) }));
-    if (run.waiting) return; // waiting for a person: approve() / answer() continue it
+    if (run.waiting) {
+      if (run.waiting.kind === "person" && run.waiting.takeOver) {
+        await sleepless(run.queue);
+        if (gen === run.gen && !run.manualControl && !run.finalizing) run.controlUrl = run.debugUrl;
+      }
+      return;
+    }
     if (run.nudges >= MAX_NUDGES) {
       const said = reply.text.trim();
       addEvent(run, { kind: "error", tool: "runner", text: "The model stopped without finishing.", ok: false, detail: said.slice(0, 500) });
@@ -276,14 +299,13 @@ async function onSettled(run: Run, gen: number, reply: AgentReply) {
     }
     run.nudges++;
     addEvent(run, { kind: "note", tool: "runner", text: `Nudged the model to continue (${run.nudges}/${MAX_NUDGES}).` });
-    const receipt = await run.agent.dispatch({
+    await dispatchTurn(run, {
       message: {
         kind: "signal",
         type: "nudge",
         body: "You ended your turn without calling finish_run, request_approval or ask_person. Continue, or call one of them.",
       },
     });
-    watch(run, receipt);
   } catch (e) {
     await finalize(run, "error", { error: errorText(e) });
   }
@@ -300,13 +322,20 @@ const errorText = (e: unknown) => {
 // ---- the person answers ----------------------------------------------------------------------------------------------------
 
 /** Approve or decline the pending request. False when the run is not waiting for approval (the route answers 409). */
-export async function approve(runId: string, ok: boolean): Promise<boolean> {
+export async function approve(runId: string, ok: boolean, checkpoint?: string): Promise<boolean> {
   const run = store.runs.get(runId);
-  if (!run || run.finalizing || run.waiting?.kind !== "approval") return false;
-  const { action } = run.waiting;
+  if (!run || run.manualControl || run.finalizing || run.waiting?.kind !== "approval") return false;
+  const { action, draft } = run.waiting;
+  const emailDigest = draft ? run.emailDraftDigest : undefined;
+  if (draft && (!emailDigest || checkpoint === undefined)) return false;
+  if (checkpoint !== undefined && checkpoint !== runWaitingCheckpoint(run)) return false;
   clearWaiting(run); // synchronously, so a second click cannot decide twice
-  run.approval = ok ? { action, counted: 0, page: pageKey(run.page.url()) } : undefined;
+  run.approval = ok ? { action, counted: 0, page: pageKey(run.page.url()), ...(emailDigest && { emailDigest }) } : undefined;
   addEvent(run, { kind: "approval", tool: "approve", text: `${ok ? "Approved" : "Declined"}: ${action}` });
+  if (!ok && draft) {
+    await finalize(run, "stopped", { summary: "Draft declined. No email was sent." });
+    return true;
+  }
   await sendSignal(
     run,
     "approval_decision",
@@ -319,9 +348,10 @@ export async function approve(runId: string, ok: boolean): Promise<boolean> {
 }
 
 /** Give the person's answer to the model. False when the run is not waiting for a person. */
-export async function answer(runId: string, text: string): Promise<boolean> {
+export async function answer(runId: string, text: string, checkpoint?: string): Promise<boolean> {
   const run = store.runs.get(runId);
-  if (!run || run.finalizing || run.waiting?.kind !== "person") return false;
+  if (!run || run.manualControl || run.finalizing || run.waiting?.kind !== "person") return false;
+  if (checkpoint !== undefined && checkpoint !== runWaitingCheckpoint(run)) return false;
   const { takeOver } = run.waiting;
   clearWaiting(run);
   addEvent(run, { kind: "person", tool: "answer", text: `The person answered: ${text}` });
@@ -336,11 +366,72 @@ export async function answer(runId: string, text: string): Promise<boolean> {
 
 async function sendSignal(run: Run, type: string, body: string, attributes: Record<string, string>) {
   try {
-    const receipt = await run.agent.dispatch({ message: { kind: "signal", type, body, attributes } });
-    watch(run, receipt);
+    await dispatchTurn(run, { message: { kind: "signal", type, body, attributes } });
   } catch (e) {
-    await finalize(run, "error", { error: errorText(e) });
+    if (!run.manualControl && !run.finalizing) await finalize(run, "error", { error: errorText(e) });
   }
+}
+
+/** Pause new tools before draining the current turn and granting access to the browser. */
+export async function takeOverRun(runId: string): Promise<RunView | undefined> {
+  const run = store.runs.get(runId);
+  if (!run?.agent || run.status === "starting" || run.finalizing || run.result || isFinished(run)) return undefined;
+  if (run.manualControl || run.controlUrl) return toView(run);
+  run.manualControl = "pausing";
+  run.gen++;
+  run.approval = undefined;
+  if (run.waiting?.kind === "approval") clearWaiting(run);
+
+  let timeout: ReturnType<typeof setTimeout> | undefined;
+  try {
+    await Promise.race([
+      (async () => {
+        await sleepless(run.dispatching);
+        const settlement = run.settlement;
+        if (settlement) {
+          await run.agent.abort();
+          await sleepless(settlement);
+        }
+        await sleepless(run.queue);
+      })(),
+      new Promise<never>((_, reject) => {
+        timeout = setTimeout(() => reject(new Error("Couldn't pause the agent in time to hand over the browser.")), TAKEOVER_DRAIN_MS);
+      }),
+    ]);
+    if (run.finalizing || isFinished(run)) return undefined;
+    run.manualControl = "active";
+    run.controlUrl = run.debugUrl;
+    addEvent(run, { kind: "person", tool: "takeover", text: "You took control of the browser." });
+    return toView(run);
+  } catch {
+    void sleepless(run.agent.abort());
+    void finalize(run, "error", { error: "Couldn't safely pause the agent. The browser is closing." });
+    return undefined;
+  } finally {
+    clearTimeout(timeout);
+  }
+}
+
+/** Yield the interactive preview and have the agent re-read the page before taking another action. */
+export async function resumeRun(runId: string): Promise<RunView | undefined> {
+  const run = store.runs.get(runId);
+  if (!run?.agent || run.finalizing || isFinished(run) || !run.controlUrl || run.manualControl === "pausing") return undefined;
+  const preserveQuestion = run.waiting?.kind === "person" && !run.waiting.takeOver;
+  run.manualControl = undefined;
+  run.controlUrl = undefined;
+  run.approval = undefined;
+  addEvent(run, { kind: "person", tool: "resume", text: "You returned control to the agent." });
+  if (preserveQuestion) return toView(run);
+
+  clearWaiting(run);
+  run.nudges = 0;
+  await sendSignal(
+    run,
+    "browser_resumed",
+    "The person returned control of the live browser. Take a fresh browser_snapshot before acting. Use the current page to tell what they changed or finished. Do not duplicate completed actions. Ask for a new approval if a guarded action remains.",
+    {},
+  );
+  return toView(run);
 }
 
 // ---- stop and finalize ------------------------------------------------------------------------------------------------------
@@ -350,7 +441,8 @@ export async function stopRun(runId: string): Promise<RunView | undefined> {
   const run = store.runs.get(runId);
   if (!run) return getRunView(runId);
   if (!run.finalizing) {
-    await sleepless(run.agent?.abort());
+    run.gen++;
+    void sleepless(run.agent?.abort());
     await finalize(run, "stopped", { summary: "Stopped by the person." });
   } else await run.finalizing;
   return toView(run);
@@ -363,6 +455,8 @@ export async function stopRun(runId: string): Promise<RunView | undefined> {
 export function finalize(run: Run, status: RunStatus, extra: { summary?: string; error?: string } = {}): Promise<void> {
   return (run.finalizing ??= (async () => {
     if (run.timer) clearInterval(run.timer);
+    run.controlUrl = undefined;
+    run.manualControl = undefined;
     const dir = runDir(run.id);
     await mkdir(dir, { recursive: true }).catch(() => {});
     // The page the person last looked at: the current tab, or the newest open one.

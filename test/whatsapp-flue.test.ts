@@ -42,7 +42,7 @@ test("Flue executes the WhatsApp conversation tool and returns composed fields",
     assert.deepEqual(result, {
       kind: "start", skillId: "clerk-email-skill",
       inputs: { subject: "Checking receipt of application 42", question: "Could you confirm that application 42 was received?" },
-      intent: { request, authorizeEmail: { recipient: "the clerk" } },
+      intent: { request, emailRecipient: "the clerk" },
     });
   } finally {
     await rm(directory, { recursive: true, force: true });

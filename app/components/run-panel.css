@@ -7,12 +7,10 @@
 .run-panel .meta { color: var(--muted); font-size: 13px; }
 .run-panel .live { position: relative; }
 .run-panel .live .viewer { margin-top: 0; }
-.run-panel .control-banner {
-  background: var(--accent); color: var(--accent-ink); font-weight: 700; font-size: 14px; text-align: center;
-  padding: 6px 10px; border-radius: var(--radius) var(--radius) 0 0;
-}
-@media (prefers-color-scheme: dark) { .run-panel .control-banner { color: #0f1f18; } }
-.run-panel .control-banner + .viewer { border-radius: 0 0 var(--radius) var(--radius); border-top: 0; }
+.run-panel .browser-toolbar { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 8px; margin-bottom: 8px; font-size: 14px; color: var(--muted); }
+.run-panel .draft-details { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 6px 12px; margin: 12px 0; }
+.run-panel .draft-details dt { font-weight: 700; }
+.run-panel .draft-details dd { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; }
 .run-panel .log-box { max-height: 260px; overflow-y: auto; margin-top: 12px; padding-right: 4px; }
 .run-panel .log-heading { margin: 16px 0 0; font-size: .95rem; }
 .run-panel .log .bad { color: var(--bad); }

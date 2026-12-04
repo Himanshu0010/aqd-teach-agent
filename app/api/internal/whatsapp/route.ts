@@ -13,9 +13,9 @@ const message = v.pipe(v.string(), v.trim(), v.minLength(1), v.maxLength(6000));
 const checkpoint = v.pipe(v.string(), v.regex(/^\d{1,10}$/));
 const inputs = v.record(v.pipe(v.string(), v.regex(/^[a-z][a-z0-9_]{0,39}$/)), message);
 const requestText = v.pipe(v.string(), v.trim(), v.minLength(1), v.maxLength(8000));
-const intent = v.object({ request: requestText, authorizeEmail: v.optional(v.object({ recipient: v.pipe(v.string(), v.trim(), v.minLength(1), v.maxLength(200)) })) });
+const intent = v.object({ request: requestText, emailRecipient: v.optional(v.pipe(v.string(), v.trim(), v.minLength(1), v.maxLength(200))) });
 const wait = v.variant("kind", [
-  v.object({ kind: v.literal("approval"), action: message, reason: v.string() }),
+  v.object({ kind: v.literal("approval"), action: message, reason: v.string(), draft: v.optional(v.object({ to: v.string(), subject: v.string(), body: v.string() })) }),
   v.object({ kind: v.literal("person"), question: message, takeOver: v.boolean() }),
 ]);
 const context = v.object({

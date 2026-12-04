@@ -5,7 +5,6 @@ import * as v from "valibot";
 import { GONE_MESSAGE } from "./run-prompt";
 import { addEvent, assertInCharge, redact, setWaiting } from "./run-state";
 import type { Run } from "./runs";
-import { explicitlyAuthorizedRecipient } from "./email-authorization";
 
 export function controlTools(run: Run | undefined) {
   const gone = async () => {
@@ -26,11 +25,10 @@ export function controlTools(run: Run | undefined) {
       assertInCharge(run);
       const action = redact(run, data.action);
       const reason = redact(run, data.reason);
-      const recipient = explicitlyAuthorizedRecipient(run.whatsappIntent);
-      if (recipient && !run.whatsappEmailChecked && !run.whatsappEmailGuidanceGiven && /\b(?:send|e-?mail)\b/i.test(action)
+      if (run.whatsappIntent && /\b(?:send|e-?mail)\b/i.test(action)
+        && (/\b(?:e-?mail|mailbox)\b/i.test(action + " " + run.whatsappIntent.request) || run.whatsappIntent.emailRecipient)
         && !/\b(?:payment|pay|delete|submit application|transfer)\b/i.test(action)) {
-        run.whatsappEmailGuidanceGiven = true;
-        return { output: `The WhatsApp request already authorizes one message to ${recipient}. Complete the email composer, then click its Send button with browser_click. The browser will verify the recipient before sending. Request approval for any other guarded action.` };
+        throw new Error("For email, fill the composer and use browser_review_email with the Send button. If the draft cannot be read, ask the person to review it in the browser.");
       }
       if (run.autoApprove) {
         addEvent(run, { kind: "approval", tool: "request_approval", text: `Auto-approved: ${action}`, detail: reason });
@@ -56,7 +54,6 @@ export function controlTools(run: Run | undefined) {
       assertInCharge(run);
       const question = redact(run, data.question);
       setWaiting(run, { kind: "person", question, takeOver: data.take_over });
-      if (data.take_over) run.controlUrl = run.debugUrl;
       addEvent(run, { kind: "person", tool: "ask_person", text: question, detail: data.take_over ? "the person takes over the browser" : undefined });
       return { output: { status: "waiting_for_person" }, terminate: true };
     },

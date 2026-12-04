@@ -2,7 +2,7 @@
 // so the browser tools, the control tools and the run manager can all import it without cycles.
 import { redactDeep, redactText } from "./guards";
 import type { Run } from "./runs";
-import type { RunEvent, RunWaiting } from "./types";
+import type { RunEvent, RunView, RunWaiting } from "./types";
 import { FINISHED } from "./types";
 
 /** Every secret value of the run, for redaction. */
@@ -28,9 +28,16 @@ export function addEvent(run: Run, e: { kind: RunEvent["kind"]; tool: string; te
 
 export const isFinished = (run: Run) => FINISHED.includes(run.status);
 
+export function runWaitingCheckpoint({ waiting, events }: Pick<RunView, "waiting" | "events">): string | undefined {
+  if (!waiting) return undefined;
+  const tool = waiting.kind === "approval" ? "request_approval" : "ask_person";
+  return String(events.findLast((event) => event.tool === tool)?.n ?? events.length);
+}
+
 /** The tools only work while the model is in charge: not while a person is asked, not after the run ended. */
 export function assertInCharge(run: Run) {
   if (run.finalizing || isFinished(run) || run.result) throw new Error(`This run has ended (${run.result?.outcome ?? run.status}). Stop.`);
+  if (run.manualControl) throw new Error("The person is taking control of the browser. End your turn and wait to resume.");
   if (run.waiting) {
     throw new Error(
       run.waiting.kind === "approval"
@@ -49,6 +56,7 @@ export function setWaiting(run: Run, waiting: RunWaiting) {
 export function clearWaiting(run: Run) {
   run.waiting = undefined;
   run.waitingSince = undefined;
+  run.emailDraftDigest = undefined;
   run.controlUrl = undefined;
   run.status = "running";
 }

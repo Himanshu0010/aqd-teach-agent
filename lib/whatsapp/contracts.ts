@@ -6,6 +6,8 @@ export type IncomingMessage = {
   target: MessageTarget;
   phone: string;
   text: string;
+  /** WhatsApp message timestamp in epoch seconds, when provided by the transport. */
+  timestamp?: number;
   /** WhatsApp message ID of the quoted message, when present. */
   quotedId?: string;
 };
@@ -28,7 +30,7 @@ export type SkillSelection = {
   clarification?: string;
 };
 
-export type WhatsAppIntent = { request: string; authorizeEmail?: { recipient: string } };
+export type WhatsAppIntent = { request: string; emailRecipient?: string };
 export type ChatContext = {
   message: string;
   history: { role: "user" | "assistant"; text: string }[];
