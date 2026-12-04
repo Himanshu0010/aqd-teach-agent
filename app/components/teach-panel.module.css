@@ -96,6 +96,11 @@
   font-weight: 650;
 }
 
+.optional {
+  color: var(--muted);
+  font-weight: 400;
+}
+
 .urlRow {
   display: flex;
   gap: 8px;
@@ -244,12 +249,18 @@
 .recording span {
   width: 8px;
   height: 8px;
+  border: 1px solid currentColor;
   border-radius: 50%;
+}
+
+.recordingActive span {
+  border-color: var(--bad);
   background: var(--bad);
 }
 
 .viewerBar {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
   gap: 12px;
@@ -271,6 +282,27 @@
   flex-shrink: 0;
   font-weight: 600;
   text-underline-offset: 3px;
+}
+
+.addressForm {
+  display: flex;
+  flex: 1 1 250px;
+  align-items: center;
+  min-width: 0;
+  gap: 8px;
+}
+
+.addressForm label {
+  font-weight: 650;
+}
+
+.addressForm input {
+  flex: 1;
+  min-width: 0;
+}
+
+.addressForm [aria-invalid="true"] {
+  border-color: var(--bad);
 }
 
 .viewer {

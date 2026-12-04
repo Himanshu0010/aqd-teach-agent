@@ -181,7 +181,7 @@ function Workspace({ user, onSignedOut }: { user: User; onSignedOut: () => void 
     if (compiled) setSelected((current) => current === "teaching" ? id : current);
   }, [refresh]);
 
-  const newTeachingLabel = teachingActive ? "Continue teaching" : "New teaching";
+  const newTeachingLabel = teachingActive ? "Return to browser" : "Open browser";
   const openSkill = selected !== "workspace" && selected !== "teaching";
   const current = selected === "teaching" ? newTeachingLabel : procedures?.find((item) => item.id === selected)?.title ?? "Skill";
   const missing = health && [!health.steel && "STEEL_API_KEY", !health.anthropic && "ANTHROPIC_API_KEY"].filter(Boolean);

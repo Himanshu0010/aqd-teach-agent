@@ -22,6 +22,16 @@ function recorder() {
   return { handlers, emitted, HTMLInputElement };
 }
 
+test("an existing field value is not recorded when teaching starts", () => {
+  const r = recorder();
+  const prepared = new r.HTMLInputElement();
+  prepared.name = "reference";
+  prepared.value = "entered before teaching";
+  r.handlers.focusout({ target: prepared });
+  r.handlers.submit({ target: prepared });
+  assert.deepEqual(r.emitted, []);
+});
+
 test("recorder redacts common credentials while preserving ordinary text", () => {
   const r = recorder();
   for (const [attrs, value] of [
