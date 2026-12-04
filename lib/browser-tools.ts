@@ -111,8 +111,9 @@ function guard(run: Run, label: Label, what: string, includeForm: boolean) {
   if (run.autoApprove) return;
   const hit = needsApproval(label.own) ? label.own : includeForm && needsApproval(label.form) ? label.form : "";
   if (!hit) return;
-  const decision = useApproval(run.approval, hit, pageKey(run.page.url()));
-  run.approval = decision.approval;
+  const approval = run.approval?.emailDigest ? undefined : run.approval;
+  const decision = useApproval(approval, hit, pageKey(run.page.url()));
+  if (approval) run.approval = decision.approval;
   if (decision.allowed) return;
   const covered = run.approval
     ? ` The approval you have is for "${run.approval.action.slice(0, 120)}"${run.approval.page ? ` on ${run.approval.page}` : ""}, which does not cover this.`
@@ -124,31 +125,42 @@ function guard(run: Run, label: Label, what: string, includeForm: boolean) {
 }
 
 type DraftPause = { waitingForEmailApproval: true };
+type DraftApproval = { emailDigest: string };
 
 const useEmailSendButton = "Use the Send button with browser_review_email and browser_click.";
+const fullDraftUnavailable = "I cannot read the full email draft. Leave it open and ask the person to review it in the browser.";
+const namedEmailSend = /(?:^|\|)\s*send (?:an? )?e-?mail\b/i;
 
-function isEmailRun(run: Run) {
-  return !!run.whatsappIntent && (!!run.whatsappIntent.emailRecipient ||
-    /\b(?:e-?mail|mailbox)\b/i.test(`${run.whatsappIntent.request} ${run.task.title} ${run.task.goal}`));
-}
-
-async function inspectDraft(run: Run, page: Page, loc: Locator): Promise<DraftPause | "approved" | undefined> {
+async function inspectDraft(run: Run, page: Page, loc: Locator, label: string): Promise<DraftPause | DraftApproval | undefined> {
   const composer = await readEmailComposer(loc);
   assertInCharge(run);
-  if (!composer) return undefined;
-  if (run.whatsappEmailAttempted) throw new Refusal("Send was already attempted. Verify the outcome without sending again.");
-  const draft = { to: composer.address, subject: composer.subject, body: composer.body };
+  if (!composer && !namedEmailSend.test(label)) return undefined;
+  const email = composer?.draft;
+  if (!email) throw new Refusal(fullDraftUnavailable);
+  const digest = emailDraftDigest(page.url(), email);
+  if (run.whatsappEmailAttempts?.has(digest)) throw new Refusal("Send was already attempted for this draft. Verify the outcome without sending it again.");
+  const draft = { to: email.address, subject: email.subject, body: email.body };
   if (draft.subject.length > 250 || draft.body.length > 2800) throw new Refusal("The complete draft is too long to review in WhatsApp. Ask the person to review it in the browser.");
-  const digest = emailDraftDigest(page.url(), composer);
-  if (run.approval?.emailDigest === digest) return "approved";
+  const visibleDraft = redactAll(run, draft);
+  if (visibleDraft.to !== draft.to || visibleDraft.subject !== draft.subject || visibleDraft.body !== draft.body) {
+    throw new Refusal("The draft contains protected information. Ask the person to review it in the browser.");
+  }
+  if (run.approval?.emailDigest === digest) return { emailDigest: digest };
 
   run.approval = undefined;
   run.emailDraftDigest = digest;
-  const action = `Click Send to email ${composer.address}`;
+  const action = `Click Send to email ${email.address}`;
   const reason = "Send the exact draft shown to the user.";
-  setWaiting(run, { kind: "approval", action, reason, draft: redactAll(run, draft) });
+  setWaiting(run, { kind: "approval", action, reason, draft });
   addEvent(run, { kind: "approval", tool: "request_approval", text: `Waiting for approval: ${action}`, detail: reason });
   return { waitingForEmailApproval: true };
+}
+
+async function guardKeyboardActivation(run: Run, loc: Locator, label: Label, key: string) {
+  if (run.whatsappIntent && (
+    namedEmailSend.test(label.own) || namedEmailSend.test(label.form) || await readEmailComposer(loc)
+  )) throw new Refusal(useEmailSendButton);
+  guard(run, label, `pressing ${key} here`, true);
 }
 
 const cleanRef = (ref: string) => {
@@ -159,7 +171,8 @@ const cleanRef = (ref: string) => {
 
 /** The focused element of the page or of any of its frames, if there is one. */
 async function focusedLocator(page: Page): Promise<Locator | undefined> {
-  for (const frame of page.frames()) {
+  // A focused iframe is itself focused in its parent. Inspect its contents first.
+  for (const frame of page.frames().reverse()) {
     const loc = frame.locator(":focus").first();
     if ((await loc.count().catch(() => 0)) > 0) return loc;
   }
@@ -300,13 +313,13 @@ export function browserTools(run: Run | undefined) {
     run: act(run, "browser_click", async (d: v.InferOutput<typeof ClickInput>, { run, page }) => {
       const loc = byRef(page, d.ref);
       const label = await labelOf(loc);
-      if (run.whatsappIntent && isEmailSendButton(label.own)) {
-        const review = await inspectDraft(run, page, loc);
-        if (review === "approved") {
+      if (run.whatsappIntent && (isEmailSendButton(label.own) || namedEmailSend.test(label.own))) {
+        const review = await inspectDraft(run, page, loc, label.own);
+        if (review && "emailDigest" in review) {
+          assertInCharge(run);
           run.approval = undefined;
-          run.whatsappEmailAttempted = true;
+          (run.whatsappEmailAttempts ??= new Set()).add(review.emailDigest);
         } else if (review) return review;
-        else if (isEmailRun(run)) throw new Refusal("I cannot read the full email draft. Leave it open and ask the person to review it in the browser.");
         else guard(run, label, "this click", false);
       } else {
         guard(run, label, "this click", false);
@@ -324,10 +337,11 @@ export function browserTools(run: Run | undefined) {
     run: act(run, "browser_review_email", async (d: v.InferOutput<typeof ClickInput>, { run, page }) => {
       if (!run.whatsappIntent) throw new Refusal("Use the regular approval flow for dashboard runs.");
       const loc = byRef(page, d.ref);
-      if (!isEmailSendButton((await labelOf(loc)).own)) throw new Refusal("Use the email composer's Send button ref.");
-      const result = await inspectDraft(run, page, loc);
-      if (result === "approved") return "This exact draft was approved. Use browser_click on Send.";
-      if (!result) throw new Refusal("I cannot read the full email draft. Leave it open and ask the person to review it in the browser.");
+      const { own } = await labelOf(loc);
+      if (!isEmailSendButton(own) && !namedEmailSend.test(own)) throw new Refusal("Use the email composer's Send button ref.");
+      const result = await inspectDraft(run, page, loc, own);
+      if (!result) throw new Refusal(fullDraftUnavailable);
+      if ("emailDigest" in result) return "This exact draft was approved. Use browser_click on Send.";
       return result;
     }),
   });
@@ -349,12 +363,11 @@ export function browserTools(run: Run | undefined) {
       if ((d.text === undefined) === (d.input === undefined)) throw new Error("Set exactly one of `text` or `input`.");
       const value = d.input !== undefined ? resolveInput(run, d.input) : d.text!;
       const loc = byRef(page, d.ref);
-        if (d.submit) {
+      if (d.submit) {
         const label = await labelOf(loc);
-      if (isEmailRun(run) && (isEmailSendButton(label.own) || isEmailSendButton(label.form))) throw new Refusal(useEmailSendButton);
-        guard(run, label, "pressing Enter here", true);
+        await guardKeyboardActivation(run, loc, label, "Enter");
       }
-    assertInCharge(run);
+      assertInCharge(run);
       await loc.fill(value, { timeout: 8000 });
     if (d.submit) {
       assertInCharge(run);
@@ -402,10 +415,7 @@ export function browserTools(run: Run | undefined) {
         const focused = await focusedLocator(page);
         if (focused) {
           const label = await labelOf(focused);
-        if (!(isSpaceKey(d.key) && label.editable)) {
-          if (isEmailRun(run) && (isEmailSendButton(label.own) || isEmailSendButton(label.form))) throw new Refusal(useEmailSendButton);
-          guard(run, label, `pressing ${d.key} here`, true);
-        }
+          if (!(isSpaceKey(d.key) && label.editable)) await guardKeyboardActivation(run, focused, label, d.key);
         }
       }
     assertInCharge(run);

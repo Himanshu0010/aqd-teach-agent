@@ -34,7 +34,7 @@ const TAKEOVER_DRAIN_MS = 45_000;
 export type Run = RunView & {
   ownerId?: string;
   whatsappIntent?: WhatsAppIntent;
-  whatsappEmailAttempted?: boolean;
+  whatsappEmailAttempts?: Set<string>;
   emailDraftDigest?: string;
   task: TaughtTask;
   skill: SkillDefinition;

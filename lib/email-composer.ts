@@ -7,8 +7,9 @@ export function emailDraftDigest(url: string, draft: Pick<Composer, "address" | 
   return createHash("sha256").update(JSON.stringify([url, draft.address, draft.subject, draft.body])).digest("hex");
 }
 
-export async function readEmailComposer(button: Locator): Promise<Composer | undefined> {
-  return button.evaluate((node) => {
+/** undefined for unrelated controls, or an empty result when a composer cannot be reviewed in full. */
+export async function readEmailComposer(control: Locator): Promise<{ draft?: Composer } | undefined> {
+  return control.evaluate((node) => {
     const emailRE = /[a-z0-9.!#$%&'*+/=?^_`{|}~-]+@[a-z0-9.-]+\.[a-z]{2,}/gi;
     // Playwright serializes this callback. Array elements avoid transpiler-generated function-name helpers.
     const [visible, name, value] = [
@@ -29,14 +30,15 @@ export async function readEmailComposer(button: Locator): Promise<Composer | und
     for (let level = 0; container && level < 14; level++, container = container.parentElement) {
       if (container === document.body || container === document.documentElement) break;
       const fields = Array.from(container.querySelectorAll<HTMLElement>("input, textarea, [contenteditable='true'], [role='textbox']")).filter(visible);
-      const subjectField = fields.find((el) => subject.test(name(el)) && value(el).trim());
+      const subjectField = fields.find((el) => subject.test(name(el)));
       if (!subjectField) continue;
       const bodyField = fields.find((el) => (el.tagName === "TEXTAREA" || el.isContentEditable || message.test(name(el)))
-        && !subject.test(name(el)) && !recipients.test(name(el)) && value(el).trim());
+        && !subject.test(name(el)) && !recipients.test(name(el)) && !copies.test(name(el)));
       if (!bodyField) continue;
 
       const to = fields.filter((el) => recipients.test(name(el)) && !copies.test(name(el)));
-      if (!to.length || fields.some((el) => copies.test(name(el)) && value(el).trim())) return undefined;
+      if (!to.length) continue;
+      if (!value(subjectField).trim() || !value(bodyField).trim() || fields.some((el) => copies.test(name(el)) && value(el).trim())) return {};
       const details = to.map((el) => value(el));
       for (const el of container.querySelectorAll<HTMLElement>(emailTokens)) {
         if (!visible(el) || el.closest("[contenteditable='true']")) continue;
@@ -45,10 +47,9 @@ export async function readEmailComposer(button: Locator): Promise<Composer | und
         }
       }
       const addresses = [...new Set(details.flatMap((text) => (text.match(emailRE) ?? []).map((address) => address.toLowerCase())))];
-      if (addresses.length !== 1 || container.querySelector("input[type=file]") &&
-        Array.from(container.querySelectorAll<HTMLInputElement>("input[type=file]")).some((input) => input.files?.length)) return undefined;
-      return { address: addresses[0], subject: value(subjectField), body: value(bodyField) };
+      if (addresses.length !== 1 || Array.from(container.querySelectorAll<HTMLInputElement>("input[type=file]")).some((input) => input.files?.length)) return {};
+      return { draft: { address: addresses[0], subject: value(subjectField), body: value(bodyField) } };
     }
     return undefined;
-  }, undefined, { timeout: 3500 }).catch(() => undefined);
+  }, undefined, { timeout: 3500 });
 }
