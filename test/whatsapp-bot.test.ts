@@ -45,7 +45,7 @@ async function fixture() {
     if (text === "The reference is PK_001") {
       return { kind: "start", skillId: task.id, inputs: { order_number: "PK_001" }, intent: { request: pending!.request } };
     }
-    if (text.startsWith("approve")) return { kind: "control", action: "approve" };
+    if (text === "Go ahead and submit the order") return { kind: "control", action: "approve" };
     if (text === "It’s going to the North office") return { kind: "control", action: "answer", text: "North office" };
     if (text === "I’m done in the browser") return { kind: "control", action: "answer", text };
     return { kind: "start", skillId: text === "Open the portal for me" ? "locked" : task.id, inputs: { extra: "ignore" }, intent: { request: text } };
@@ -140,13 +140,14 @@ test("natural routing and approval checkpoints keep a running request tied to it
     f.state.run = { ...baseRun, status: "waiting_approval", checkpoint: "approval-1", waiting: { kind: "approval", action: "Submit form", reason: "This sends the order." } };
     await until(() => f.log.some((row) => row.text.includes("Approval needed")));
     const approval = f.log.find((row) => row.text.includes("Approval needed"))!;
-    const code = approval.text.match(/approve ([A-F0-9]{6})/)?.[1];
-    assert.ok(code);
-    await bot.handle(message("approve", "early", first));
-    await bot.handle(message("approve " + code, "wrong-owner", second));
+    assert.match(approval.text, /Submit form[\s\S]*This sends the order/);
+    await bot.handle(message("Go ahead and submit the order", "stale-quote", first, "older-approval"));
+    await bot.handle(message("Go ahead and submit the order", "wrong-owner", second));
     assert.equal(f.controls.length, 0);
-    await bot.handle(message("approve", "decision", first, approval.id));
+    await bot.handle(message("Go ahead and submit the order", "decision", first));
     assert.deepEqual(f.controls, [{ phone: first, runId: baseRun.id, control: { action: "approve", checkpoint: "approval-1" } }]);
+    assert.equal(f.conversations.at(-1)?.context.run?.approvalPrompt, approval.text);
+    assert.equal(f.conversations.at(-1)?.context.run?.quotesPrompt, false);
 
     f.state.run = { ...baseRun, status: "waiting_person", checkpoint: "person-1", waiting: { kind: "person", question: "Enter your password", takeOver: true } };
     await until(() => f.log.some((row) => row.text.includes("help is needed in the browser")));
@@ -267,6 +268,13 @@ test("shows the actual email draft and accepts WhatsApp choices only for the del
     waiting: { kind: "approval", action: "Send email", reason: "Check the draft", draft: { ...draft, body } },
   });
   try {
+    f.decide((_, { message: text }) => {
+      if (text === "Email the clerk about case 123") return { kind: "start", skillId: task.id, inputs: {}, intent: { request: text } };
+      if (text === "Maybe, when is the deadline?") return { kind: "reply", text: "What deadline should I check?", clarification: true };
+      if (text === "Add the case ID to the subject and send it") return { kind: "control", action: "revise", text: "Add the case ID to the subject" };
+      if (text === "Keep it as a draft, please") return { kind: "control", action: "decline" };
+      return { kind: "control", action: "approve" };
+    });
     const bot = f.makeBot();
     await bot.handle(message("Email the clerk about case 123", "draft-request"));
     await until(() => f.calls.length === 1);
@@ -276,22 +284,23 @@ test("shows the actual email draft and accepts WhatsApp choices only for the del
     assert.equal(f.controls.length, 0);
 
     f.state.connected = true;
-    await until(() => f.log.some(({ text }) => text.includes("I drafted this email.")));
-    const prompt = f.log.find(({ text }) => text.includes("I drafted this email."))!;
+    await until(() => f.log.some(({ text }) => text.includes("To: clerk@example.com")));
+    const prompt = f.log.find(({ text }) => text.includes("To: clerk@example.com"))!;
     assert.match(prompt.text, /To: clerk@example\.com\nSubject: Filing received\?/);
     assert.ok(prompt.text.includes(draft.body));
-    assert.match(prompt.text, /\*YES\* to send or \*NO\* to keep it unsent/);
-    assert.match(prompt.text, /1 — Approve and send/);
+    assert.match(prompt.text, /1 — Proceed\n2 — Decline/);
     await bot.handle(message("yes", "stale", first, "previous-prompt"));
     assert.equal(f.controls.length, 0);
     await bot.handle({ ...message("yes", "provider-delayed"), timestamp: Math.floor(Date.now() / 1000) - 60 });
     assert.equal(f.controls.length, 0);
-    await bot.handle(message("YES", "yes", first, prompt.id));
-    assert.deepEqual(f.controls[0].control, { action: "approve", checkpoint: "draft-1" });
+    await bot.handle(message("Maybe, when is the deadline?", "question", first, prompt.id));
+    assert.equal(f.controls.length, 0);
+    await bot.handle(message("Add the case ID to the subject and send it", "revise", first, prompt.id));
+    assert.deepEqual(f.controls[0].control, { action: "revise", checkpoint: "draft-1", text: "Add the case ID to the subject" });
 
     f.state.run = waiting("draft-2", "Clarification in the updated draft.");
     await until(() => f.log.some(({ text }) => text.includes("Clarification in the updated draft.")));
-    await bot.handle(message("2", "no"));
+    await bot.handle(message("Keep it as a draft, please", "no"));
     assert.deepEqual(f.controls[1].control, { action: "decline", checkpoint: "draft-2" });
     assert.equal(f.log.at(-1)?.text, "I won’t send this draft.");
 
@@ -302,10 +311,12 @@ test("shows the actual email draft and accepts WhatsApp choices only for the del
     assert.equal(f.log.at(-1)?.text, "I’ll send the email.");
 
     f.state.run = waiting("draft-4", "x".repeat(3600));
-    await until(() => f.log.some(({ text }) => text.includes("review the full draft")));
+    assert.equal(f.conversations.at(-1)?.context.message, "1 approve to send");
+    assert.equal(f.conversations.at(-1)?.context.run?.promptDelivered, true);
+    await until(() => f.log.some(({ text }) => text.includes("review the full action")));
     await bot.handle(message("yes", "truncated-preview"));
     assert.equal(f.controls.length, 3);
-    assert.match(f.log.at(-1)?.text || "", /review the full draft/);
+    assert.match(f.log.at(-1)?.text || "", /review the full action/);
   } finally {
     await f.close();
   }

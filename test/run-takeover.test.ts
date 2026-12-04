@@ -9,7 +9,7 @@ import type { Run } from "../lib/runs";
 
 const dir = await mkdtemp(path.join(tmpdir(), "aqd-run-control-"));
 process.env.AQD_RUNS_DIR = dir;
-const { approve, resumeRun, takeOverRun, toView } = await import("../lib/runs");
+const { approve, resumeRun, reviseApproval, takeOverRun, toView } = await import("../lib/runs");
 const { store } = await import("../lib/store");
 after(() => rm(dir, { recursive: true, force: true }));
 
@@ -57,6 +57,24 @@ test("email draft decisions require the current checkpoint and declining ends th
     assert.equal(run.approval, undefined);
     assert.ok(released);
     assert.deepEqual(dispatched, []);
+  } finally {
+    store.runs.delete(run.id);
+  }
+});
+
+test("requesting changes closes the old approval and resumes preparation", async () => {
+  const { run, dispatched } = testRun("revise-proposal");
+  run.status = "waiting_approval";
+  run.waiting = { kind: "approval", action: "Book room 1", reason: "Book it at 10 AM" };
+  try {
+    const checkpoint = toView(run).waitingCheckpoint;
+    assert.ok(checkpoint);
+    assert.equal(await reviseApproval(run.id, "Book room 2 instead", "stale"), false);
+    assert.equal(await reviseApproval(run.id, "Book room 2 instead", checkpoint), true);
+    assert.equal(await approve(run.id, true, checkpoint), false);
+    assert.equal(run.waiting, undefined);
+    assert.equal(run.approval, undefined);
+    assert.match(JSON.stringify(dispatched), /approval_revision.*Book room 2.*Ask for fresh approval/);
   } finally {
     store.runs.delete(run.id);
   }

@@ -26,7 +26,8 @@ const context = v.object({
     title: v.string(),
     status: v.picklist(["starting", "running", "waiting_approval", "waiting_person", "succeeded", "failed", "stopped", "error"]),
     waiting: v.optional(wait),
-    approvalCode: v.optional(v.string()),
+    promptDelivered: v.optional(v.boolean()),
+    approvalPrompt: v.optional(v.pipe(v.string(), v.maxLength(3500))),
     quotesPrompt: v.optional(v.boolean()),
     dashboardUrl: v.optional(v.string()),
   })),
@@ -42,6 +43,7 @@ const body = v.variant("op", [
   v.object({ op: v.literal("controlRun"), phone, runId: id, control: v.union([
     v.object({ action: v.picklist(["approve", "decline"]), checkpoint }),
     v.object({ action: v.literal("answer"), checkpoint, text: message }),
+    v.object({ action: v.literal("revise"), checkpoint, text: message }),
     v.object({ action: v.literal("stop") }),
   ]) }),
 ]);

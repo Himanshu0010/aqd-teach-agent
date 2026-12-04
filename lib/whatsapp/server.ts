@@ -5,7 +5,7 @@ import { findUserByPhone } from "../auth";
 import { BrowserProfileError } from "../browser-profile";
 import { isOwner } from "../ownership";
 import { getProcedure, listProcedures } from "../procedures";
-import { answer, approve, getRunView, RunInputError, startRun, stopRun } from "../runs";
+import { answer, approve, getRunView, reviseApproval, RunInputError, startRun, stopRun } from "../runs";
 import { runWaitingCheckpoint } from "../run-state";
 import { replaceFile } from "../skills";
 import { RUNS_DIR } from "../store";
@@ -142,6 +142,7 @@ export const whatsappServer: WhatsAppBackend = {
       if (run.waiting?.kind !== "person" || run.waiting.takeOver) return false;
       return answer(runId, control.text, control.checkpoint);
     }
+    if (control.action === "revise") return reviseApproval(runId, control.text, control.checkpoint);
     return approve(runId, control.action === "approve", control.checkpoint);
   },
 };

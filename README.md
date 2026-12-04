@@ -63,7 +63,7 @@ For a self-hosted deployment, run `npm run build` and `npm start` from the appli
 
 Run `npm run whatsapp` alongside the app on the same host. Give both processes the same random `AQD_WHATSAPP_RPC_TOKEN` and persistent `AQD_RUNS_DIR`. Set `AQD_PUBLIC_URL` to the dashboard’s HTTPS address for browser handoffs. Pair a dedicated bot account in **WhatsApp → Linked devices → Link a device** using the QR image at `$AQD_RUNS_DIR/.whatsapp/qr.png`. Keep the QR image and WhatsApp authentication database private.
 
-Each tester can describe a task in WhatsApp. The agent chooses one of their saved skills, asks when a required fact is missing, and continues from conversational replies. It drafts the email in the browser, shows the full draft in chat, and waits for **YES / 1** to send or **NO / 2** to leave it unsent. Open **WhatsApp runs → Watch browser** in the signed-in dashboard and use **Take over** and **Resume agent** to switch control. Changing a draft during takeover requires a new approval.
+Each tester can describe a task in WhatsApp. The agent chooses one of their saved skills, asks when a required fact is missing, and continues from conversational replies. Routine actions can run directly. When an action needs approval, the agent shows the proposed action and its details, including the full draft for an email. The agent understands replies in the user's own words, and changed proposals require fresh approval. Open **WhatsApp runs → Watch browser** in the signed-in dashboard and use **Take over** and **Resume agent** to switch control.
 
 Set `AQD_WHATSAPP_DATABASE_URL` on the worker to store conversation history and pending state in PostgreSQL. On startup, the worker imports any existing chat JSON files into the database.
 
