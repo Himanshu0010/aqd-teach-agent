@@ -1,7 +1,7 @@
 // Small pure helpers the browser tools lean on. Kept free of imports so they are easy to unit-test (lib/guards.test.ts).
 
 /** Element names that submit, pay, send, sign, delete or cannot be undone. Matched case-insensitively. */
-export const APPROVAL_NAME = /submit|send|pay|sign|delete|remove|confirm|place order|purchase|transfer|lodge|file\b/i;
+export const APPROVAL_NAME = /\b(?:(?:re-?)?submit|(?:re-?)?send|pay|(?:e-?)?sign|delete|remove|confirm|place order|purchase|transfer|lodge|file(?=\s+(?:a|an|the|this|new|my)\b))\b/i;
 
 /** True when an element with this accessible name or text needs a person's OK before it is clicked. */
 export function needsApproval(label: string | undefined | null): boolean {

@@ -14,22 +14,17 @@ export function controlTools(run: Run | undefined) {
   const requestApproval = defineTool({
     name: "request_approval",
     description:
-      "Ask the person to approve an action before you do it: anything listed under \"Ask for approval before\", or that submits, pays, sends, signs or deletes. " +
-      "Say exactly what will happen. Then end your turn; the answer arrives as a message. Do not use other tools while waiting.",
+      "Ask the person to approve a consequential action, or one the skill requires them to approve. Include the target, relevant details, and the external effect. " +
+      "For a completed email in a WhatsApp run, use browser_review_email to show the exact draft. End your turn and wait for the decision.",
     input: v.object({
-      action: v.pipe(v.string(), v.description('What you are about to do, like "Click the \'Submit application\' button".')),
-      reason: v.pipe(v.string(), v.description("Why it is needed and what it will cause.")),
+      action: v.pipe(v.string(), v.trim(), v.minLength(1), v.maxLength(600), v.description("The specific action, visible control, and target.")),
+      reason: v.pipe(v.string(), v.trim(), v.minLength(1), v.maxLength(700), v.description("Why it is needed, relevant details, and the effect.")),
     }),
     async run({ data }) {
       if (!run) return gone();
       assertInCharge(run);
       const action = redact(run, data.action);
       const reason = redact(run, data.reason);
-      if (run.whatsappIntent && /\b(?:send|e-?mail)\b/i.test(action)
-        && (/\b(?:e-?mail|mailbox)\b/i.test(action + " " + run.whatsappIntent.request) || run.whatsappIntent.emailRecipient)
-        && !/\b(?:payment|pay|delete|submit application|transfer)\b/i.test(action)) {
-        throw new Error("For email, fill the composer and use browser_review_email with the Send button. If the draft cannot be read, ask the person to review it in the browser.");
-      }
       if (run.autoApprove) {
         addEvent(run, { kind: "approval", tool: "request_approval", text: `Auto-approved: ${action}`, detail: reason });
         return { output: "approved" };

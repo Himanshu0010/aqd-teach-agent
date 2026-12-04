@@ -9,7 +9,7 @@ test("needsApproval matches risky names", () => {
 });
 
 test("needsApproval lets harmless names through", () => {
-  for (const n of ["Login", "Search", "Next", "Images", "Google Search", "Accept all", "Open menu", "", undefined, null]) {
+  for (const n of ["Login", "Search", "Next", "Images", "Google Search", "Accept all", "Open menu", "Open profile", "Payment history", "Download file", "", undefined, null]) {
     assert.equal(needsApproval(n), false, String(n));
   }
 });
