@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import test, { after } from "node:test";
@@ -9,7 +9,7 @@ import type { Run } from "../lib/runs";
 
 const dir = await mkdtemp(path.join(tmpdir(), "aqd-run-control-"));
 process.env.AQD_RUNS_DIR = dir;
-const { approve, resumeRun, reviseApproval, takeOverRun, toView } = await import("../lib/runs");
+const { approve, finalize, getRunView, resumeRun, reviseApproval, runDir, takeOverRun, toView } = await import("../lib/runs");
 const { store } = await import("../lib/store");
 after(() => rm(dir, { recursive: true, force: true }));
 
@@ -57,6 +57,53 @@ test("email draft decisions require the current checkpoint and declining ends th
     assert.equal(run.approval, undefined);
     assert.ok(released);
     assert.deepEqual(dispatched, []);
+  } finally {
+    store.runs.delete(run.id);
+  }
+});
+
+test("a finished run releases its Steel browser once and keeps the final screenshot", async () => {
+  const { run } = testRun("finalize-browser");
+  const calls: string[] = [];
+  run.controlUrl = run.debugUrl;
+  run.page = {
+    isClosed: () => false,
+    url: () => "https://example.invalid/done",
+    screenshot: async ({ path: filename }: { path: string }) => {
+      calls.push("screenshot");
+      await writeFile(filename, "image fixture");
+    },
+  } as unknown as Run["page"];
+  run.releaseBrowser = async () => { calls.push("provider release"); };
+  run.browser = { close: async () => { calls.push("CDP disconnect"); } } as unknown as Run["browser"];
+  try {
+    const closing = finalize(run, "succeeded", { summary: "Done" });
+    assert.equal(toView(run).viewerUrl, undefined);
+    assert.equal(toView(run).controlUrl, undefined);
+    assert.equal(finalize(run, "stopped"), closing);
+    await closing;
+    assert.deepEqual(calls, ["screenshot", "provider release", "CDP disconnect"]);
+    assert.equal(await readFile(path.join(runDir(run.id), "final.png"), "utf8"), "image fixture");
+  } finally {
+    store.runs.delete(run.id);
+  }
+  const saved = await getRunView(run.id);
+  assert.equal(saved?.status, "succeeded");
+  assert.equal(saved?.hasScreenshot, true);
+  assert.equal(saved?.viewerUrl, undefined);
+});
+
+test("a failed run releases its browser even when page inspection fails", async () => {
+  const { run } = testRun("finalize-broken-page");
+  run.context = { pages: () => { throw new Error("disconnected"); } } as unknown as Run["context"];
+  let released = false;
+  run.releaseBrowser = async () => { released = true; };
+  try {
+    await finalize(run, "failed");
+    assert.ok(released);
+    assert.equal(run.status, "failed");
+    assert.equal(run.hasScreenshot, undefined);
+    assert.equal(toView(run).viewerUrl, undefined);
   } finally {
     store.runs.delete(run.id);
   }

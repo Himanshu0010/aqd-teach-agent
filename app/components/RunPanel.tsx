@@ -267,7 +267,7 @@ export default function RunPanel({ procedureId, task, linkedRun }: { procedureId
   const waiting = run.manualControl || handoff === "takeover" ? undefined : run.waiting;
   const busy = sending || !!handoff || (!!waiting && answered === waitKey(run));
   const takeOver = !!run.controlUrl && handoff !== "resume";
-  const liveUrl = takeOver ? run.controlUrl! : run.viewerUrl;
+  const liveUrl = takeOver ? run.controlUrl : run.viewerUrl;
   const pausing = run.manualControl === "pausing" || handoff === "takeover";
   const statusLabel = takeOver ? "You have control" : pausing ? "Pausing agent" : handoff === "resume" ? "Resuming agent" : LABEL[run.status];
   const elapsed = clock((run.endedAt ?? now) - run.startedAt);
@@ -335,7 +335,7 @@ export default function RunPanel({ procedureId, task, linkedRun }: { procedureId
         </div>
       )}
 
-      {active && (
+      {active && liveUrl && (
         <div className="live">
           <div className="browser-toolbar">
             <span role="status">{takeOver ? "You control this browser." : pausing ? "Waiting for the current action to finish." : "Live browser · View only"}</span>
@@ -352,6 +352,7 @@ export default function RunPanel({ procedureId, task, linkedRun }: { procedureId
           </div>
         </div>
       )}
+      {active && !liveUrl && <p className="hint" role="status">Closing the browser…</p>}
 
       {!active && (
         <div style={{ marginTop: 12 }}>
@@ -397,7 +398,7 @@ export default function RunPanel({ procedureId, task, linkedRun }: { procedureId
 
       <div className="row" style={{ marginTop: 12, marginBottom: 0 }}>
         {active ? (
-          <button className="btn danger" onClick={stop} disabled={!!handoff}>
+          <button className="btn danger" onClick={stop} disabled={!!handoff || !liveUrl}>
             Stop
           </button>
         ) : (

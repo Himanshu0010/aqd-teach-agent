@@ -16,7 +16,7 @@ import { ensureFlue, registeredAgent } from "./flue";
 import { loadProcedureRun, ProcedureConflictError, ProcedureNotFoundError } from "./procedures";
 import { SkillConflictError, SkillValidationError } from "./skills";
 import { addEvent, clearWaiting, isFinished, redactAll, runWaitingCheckpoint } from "./run-state";
-import { BrowserProfileError, createBrowserSession } from "./browser-profile";
+import { BrowserProfileError, closeBrowserSession, createBrowserSession } from "./browser-profile";
 import { assignOwner } from "./ownership";
 import { RUNS_DIR, isSafeId, store } from "./store";
 import type { TaughtTask } from "./task-schema";
@@ -80,14 +80,15 @@ export function toView(run: Run): RunView {
 }
 
 function rawView(run: Run): RunView {
+  const browserOpen = !run.finalizing && !isFinished(run);
   return {
     id: run.id,
     source: run.source,
     procedureId: run.procedureId,
     status: run.status,
     model: run.model,
-    viewerUrl: run.viewerUrl,
-    controlUrl: run.controlUrl,
+    viewerUrl: browserOpen ? run.viewerUrl : undefined,
+    controlUrl: browserOpen ? run.controlUrl : undefined,
     manualControl: run.manualControl,
     events: run.events.map((e) => ({ ...e })),
     waiting: run.waiting ? { ...run.waiting } : undefined,
@@ -112,7 +113,12 @@ export async function getRunView(id: string): Promise<RunView | undefined> {
   const live = store.runs.get(id);
   if (live) return toView(live);
   try {
-    return JSON.parse(await readFile(path.join(runDir(id), "run.json"), "utf8")) as RunView;
+    const saved = JSON.parse(await readFile(path.join(runDir(id), "run.json"), "utf8")) as RunView;
+    if (FINISHED.includes(saved.status)) {
+      delete saved.viewerUrl;
+      delete saved.controlUrl;
+    }
+    return saved;
   } catch {
     return undefined;
   }
@@ -222,11 +228,16 @@ export async function startRun({
     trackTabs(r);
     r.timer = setInterval(() => tick(r), 1000);
     r.timer.unref?.();
+    browser.once("disconnected", () => {
+      if (r.finalizing || isFinished(r)) return;
+      void sleepless(r.agent?.abort());
+      if (r.result) void finalize(r, r.result.outcome, { summary: summaryOf(r) });
+      else void finalize(r, "error", { error: "The live browser connection ended." });
+    });
   } catch (e) {
     if (created?.timer) clearInterval(created.timer);
     store.runs.delete(session.id);
-    await sleepless(browser?.close());
-    await sleepless(release());
+    await sleepless(closeBrowserSession(release, browser));
     if (!ownerId) throw e;
     throw new Error("Could not connect to the Steel browser.");
   }
@@ -474,22 +485,23 @@ export function finalize(run: Run, status: RunStatus, extra: { summary?: string;
     if (run.timer) clearInterval(run.timer);
     run.controlUrl = undefined;
     run.manualControl = undefined;
+    run.waiting = undefined;
+    run.waitingSince = undefined;
     const dir = runDir(run.id);
     await mkdir(dir, { recursive: true }).catch(() => {});
     // The page the person last looked at: the current tab, or the newest open one.
-    const page = run.page && !run.page.isClosed() ? run.page : run.context?.pages().filter((p) => !p.isClosed()).at(-1);
-    if (page) {
-      run.finalUrl = page.url();
-      try {
+    try {
+      const page = run.page && !run.page.isClosed() ? run.page : run.context?.pages().filter((p) => !p.isClosed()).at(-1);
+      if (page) {
+        run.finalUrl = page.url();
         await page.screenshot({ path: path.join(dir, "final.png"), timeout: 10_000 });
         run.hasScreenshot = true;
-      } catch {
-        // the browser may already be gone (time limit, crash); the run still ends cleanly
       }
+    } catch {
+      // A missing page or screenshot must never prevent releasing the browser.
     }
-    await sleepless(run.browser?.close());
     try {
-      await run.releaseBrowser();
+      await closeBrowserSession(run.releaseBrowser, run.browser);
     } catch (e) {
       addEvent(run, {
         kind: "note",
@@ -499,12 +511,17 @@ export function finalize(run: Run, status: RunStatus, extra: { summary?: string;
       });
     }
     // A tool call still in flight fails fast now that the browser is gone; let it end before the secrets are cleared.
-    await Promise.race([sleepless(run.queue), new Promise((r) => setTimeout(r, 2000))]);
+    const queue = run.queue;
+    if (queue) {
+      let timeout: ReturnType<typeof setTimeout> | undefined;
+      try {
+        await Promise.race([sleepless(queue), new Promise((resolve) => { timeout = setTimeout(resolve, 2000); })]);
+      } finally {
+        clearTimeout(timeout);
+      }
+    }
     if (run.finalUrl) run.finalUrl = run.finalUrl.slice(0, 500);
 
-    run.waiting = undefined;
-    run.waitingSince = undefined;
-    run.controlUrl = undefined;
     run.endedAt = Date.now();
     run.summary = extra.summary ?? summaryOf(run) ?? run.summary;
     if (extra.error) run.error = extra.error;
