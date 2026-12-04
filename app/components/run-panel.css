@@ -8,6 +8,7 @@
 .run-panel .live { position: relative; }
 .run-panel .live .viewer { margin-top: 0; }
 .run-panel .browser-toolbar { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 8px; margin-bottom: 8px; font-size: 14px; color: var(--muted); }
+.run-panel .browser-actions { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
 .run-panel .draft-details { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 6px 12px; margin: 12px 0; }
 .run-panel .draft-details dt { font-weight: 700; }
 .run-panel .draft-details dd { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; }
