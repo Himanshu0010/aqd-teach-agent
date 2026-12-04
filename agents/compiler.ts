@@ -6,7 +6,7 @@ import { TaughtTask } from "../lib/task-schema";
 
 export const COMPILE_MODEL = process.env.COMPILE_MODEL || "anthropic/claude-opus-5-5";
 
-const SYSTEM = `You turn a recorded browser demonstration into instructions that an AI browser agent will follow later, in a fresh browser, on a page that may look a bit different from the one in the demo.
+const SYSTEM = `You turn a recorded browser demonstration into instructions an AI browser agent will follow later. Its browser may already be signed in, and pages can change between runs.
 
 You receive one message with three delimited blocks:
 - <start_url>: where the demo began.
@@ -18,7 +18,8 @@ Call the save_task tool exactly once with the finished task, then stop. Do not a
 How to write it:
 - instructions: numbered Markdown steps in plain words, written for an AI agent that sees the page. Name the exact visible labels (button text, field labels, link text, menu items) in quotes, and say what to type using {{input_name}} placeholders. Say where to look when it helps ("the blue 'Login' button under the form"). Explain a step's why in a few words when the narration gives one. Do not mention CSS selectors.
 - Narration: use it for the why, for what "done" looks like (done_when), for when to stop and ask a person (stop_and_ask_if), and for which values change each time (inputs). If the narration and the recorded steps disagree, follow the steps and add a question. The narration may mix English with Hindi or Arabic: understand it, but write the output in English.
-- Inputs: values that will differ next time (names, dates, reference numbers, file names, search terms) become inputs with a snake_case name, and appear as {{input_name}} in the instructions. Values that are always the same stay literal. Recorded "{{secret}}" values (passwords, one-time codes) become inputs with source "secret" and example "". Never invent or copy a secret. Use source "ask_person" for ordinary inputs; use "matter" only when the narration says the value comes from the matter or case.
+- Signing in: when authentication is a prerequisite, continue when the browser is already signed in. If sign-in is required, ask the person to take over and complete it. Leave sign-in usernames, passwords, and verification codes out of instructions, examples and required inputs. If the goal itself is to test signing in, it may have an explicit secret input for the password. The person still handles verification codes.
+- Inputs: values that differ each time (names, dates, reference numbers, file names, search terms) become snake_case inputs used as {{input_name}} in instructions. Stable values stay literal. For secrets the task itself needs, use source "secret" and an empty example. Never invent or copy a secret. Use source "ask_person" for ordinary inputs and "matter" only when narration says the value comes from a matter or case.
 - Noise: drop accidental clicks and repeated navigation; a click into a field followed by typing is one step. If part of the demo looks unrelated to the goal the narration describes (for example, logging into a different site first), leave it out of the instructions and ask about it in questions, unless the narration says it is needed.
 - Approvals: approval_before lists anything that submits, pays, signs, sends, deletes or cannot be undone, written like "Pressing 'Submit application'". Judge by the button name and the narration. Also mention in the instructions that the agent must stop for approval at that step.
 - Takeovers: CAPTCHAs, "unusual traffic" pages, and codes sent to a phone (SMS, UAE PASS, authenticator) always go in stop_and_ask_if, because a person takes over.

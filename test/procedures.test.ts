@@ -24,6 +24,19 @@ const write = async (id: string, files: Record<string, unknown>) => {
   for (const [name, body] of Object.entries(files)) await writeFile(path.join(dir, name), typeof body === "string" ? body : JSON.stringify(body));
 };
 
+test("a recording saved before compilation can be found and rebuilt by its owner", async () => {
+  const id = "session-uncompiled";
+  await write(id, {
+    "session.json": { startedAt: 3 },
+    "steps.json": [{ kind: "click", ts: 4, target: { role: "button", name: "Continue", css: "button" } }],
+  });
+  const recording = await inspectProcedure(id);
+  assert.ok(recording?.error);
+  assert.equal(recording.canRebuild, true);
+  assert.ok((await listProcedures((candidate) => candidate === id)).some((entry) => entry.id === id));
+  assert.ok(!(await listProcedures((candidate) => candidate !== id)).some((entry) => entry.id === id));
+});
+
 test("a valid task.json is read", async () => {
   await write("session-valid-1", { "task.json": task });
   const d = await getProcedure("session-valid-1");

@@ -1,21 +1,14 @@
 // The runner's system prompt, built once from the task. It does not change between turns (so the provider can cache it);
 // what must always hold is enforced in code (lib/browser-tools.ts), not by asking nicely here.
 import type { TaughtTask } from "./task-schema";
+import { taskSkillName } from "./skills";
 
 export const GONE_MESSAGE = "This run's browser is gone";
 
 /** Shown when the run is not in memory (for example after a server restart). Every tool throws GONE_MESSAGE. */
 export const GONE_PROMPT = `${GONE_MESSAGE}: the server restarted or the run ended, so nothing here can work any more. Do not try any tool. Reply with one short sentence saying the run was lost, and stop.`;
 
-const list = (title: string, items: string[]) => (items.length ? [`${title}:`, ...items.map((i) => `- ${i}`), ""] : []);
-
-export function buildSystemPrompt({ task, inputs, trail }: { task: TaughtTask; inputs: Record<string, string>; trail: string }): string {
-  const secretNames = task.inputs.filter((i) => i.source === "secret").map((i) => i.name);
-  // {{name}} placeholders in the instructions are filled in with the run's values; secrets stay as {{name}}.
-  const instructions = task.instructions.replace(/\{\{\s*([a-z][a-z0-9_]*)\s*\}\}/g, (m, name: string) =>
-    secretNames.includes(name) ? `{{${name}}}` : name in inputs ? inputs[name] : m,
-  );
-
+export function buildSystemPrompt({ procedureId, task, inputs, trail }: { procedureId: string; task: TaughtTask; inputs: Record<string, string>; trail: string }): string {
   return [
     "You do a browser task that a person taught you, in a real browser, on their behalf. Work carefully: what you do is real.",
     "",
@@ -24,12 +17,8 @@ export function buildSystemPrompt({ task, inputs, trail }: { task: TaughtTask; i
     `Goal: ${task.goal}`,
     `Start URL: ${task.start_url} (the browser is already open on it)`,
     "",
-    "Instructions (written from the person's demonstration; follow their intent):",
-    instructions.trim(),
+    `Before taking any browser action, call activate_skill for "${taskSkillName(procedureId)}" and follow the resulting procedure. Use the current inputs below for its placeholders.`,
     "",
-    ...list("Ask for approval before", task.approval_before),
-    ...list("Done when", task.done_when),
-    ...list("Stop and ask the person if", task.stop_and_ask_if),
     "# Inputs",
     ...(task.inputs.length
       ? task.inputs.map((i) =>
@@ -46,6 +35,7 @@ export function buildSystemPrompt({ task, inputs, trail }: { task: TaughtTask; i
     "</trail>",
     "",
     "# Rules",
+    ...task.approval_before.map((action) => `- The task settings require approval before this action: ${action}`),
     "- Loop: browser_snapshot, then one action, then browser_snapshot again. Always use refs from the latest snapshot; refs go stale after the page changes.",
     "- Type input values exactly as given. For a secret, call browser_type with input: \"<name>\", never a literal value.",
     "- Before any action listed under \"Ask for approval before\", or anything that submits, pays, sends, signs or deletes, call request_approval and end your turn. The click is refused until a person approves.",

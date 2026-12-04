@@ -3,7 +3,9 @@ import path from "node:path";
 import type { Run } from "./runs";
 import type { TeachingHandle } from "./teach";
 
-export const RUNS_DIR = path.join(process.cwd(), "runs");
+export const RUNS_DIR = process.env.AQD_RUNS_DIR
+  ? path.resolve(/* turbopackIgnore: true */ process.env.AQD_RUNS_DIR)
+  : path.join(process.cwd(), "runs");
 
 /** Ids are Steel session ids (uuid-like); refuse anything that could escape RUNS_DIR. */
 export const isSafeId = (id: string) => /^[\w-]{8,80}$/.test(id);

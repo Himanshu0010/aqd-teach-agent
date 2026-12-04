@@ -6,16 +6,18 @@
 //
 // A run lives in `store.runs` (memory, so a server restart loses live runs; finished ones are read back from runs/run-<id>/run.json).
 import { chromium, type Browser, type BrowserContext, type Page } from "playwright-core";
-import { init, type AgentReply, type DispatchReceipt, type ToolDefinition } from "@flue/runtime";
+import { init, type AgentReply, type DispatchReceipt, type SkillDefinition, type ToolDefinition } from "@flue/runtime";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { RUNNER_MODEL } from "../agents/runner";
 import { trackTabs } from "./browser-tools";
 import { pageKey, type Approval } from "./guards";
 import { ensureFlue, registeredAgent } from "./flue";
-import { inspectProcedure } from "./procedures";
+import { loadProcedureRun, ProcedureConflictError, ProcedureNotFoundError } from "./procedures";
+import { SkillConflictError, SkillValidationError } from "./skills";
 import { addEvent, clearWaiting, isFinished, redactAll } from "./run-state";
-import { getSteel } from "./steel";
+import { BrowserProfileError, createBrowserSession } from "./browser-profile";
+import { assignOwner } from "./ownership";
 import { RUNS_DIR, isSafeId, store } from "./store";
 import type { TaughtTask } from "./task-schema";
 import { formatTrail } from "./trail";
@@ -29,6 +31,7 @@ const MAX_NUDGES = 2;
 /** A run: the public RunView fields plus private state that is never serialised (see toView). */
 export type Run = RunView & {
   task: TaughtTask;
+  skill: SkillDefinition;
   trail: string;
   inputs: Record<string, string>;
   secrets: Record<string, string>;
@@ -36,6 +39,7 @@ export type Run = RunView & {
   /** Steel's interactive live-view link; becomes controlUrl while a person takes over. */
   debugUrl: string;
   browser: Browser;
+  releaseBrowser: () => Promise<void>;
   context: BrowserContext;
   page: Page;
   agent: ReturnType<typeof init>;
@@ -109,20 +113,26 @@ const sleepless = <T>(p: Promise<T> | undefined) => Promise.resolve(p).catch(() 
 
 export async function startRun({
   procedureId,
+  ownerId,
   inputs = {},
   secrets = {},
   autoApprove = false,
 }: {
   procedureId: string;
+  ownerId?: string;
   inputs?: Record<string, string>;
   secrets?: Record<string, string>;
   autoApprove?: boolean;
 }): Promise<RunView> {
-  const found = await inspectProcedure(procedureId);
-  if (!found) throw new RunInputError("Procedure not found.");
-  if (!found.detail) throw new RunInputError(found.error);
-  const detail = found.detail;
-  const task = detail.task;
+  const { task, skill } = await loadProcedureRun(procedureId).catch((error: unknown) => {
+    if (error instanceof ProcedureNotFoundError || error instanceof ProcedureConflictError || error instanceof SkillConflictError) {
+      throw new RunInputError(error.message);
+    }
+    if (error instanceof SkillValidationError) {
+      throw new RunInputError(`Open the skill editor to fix SKILL.md. ${error.message}`);
+    }
+    throw error;
+  });
 
   // Every input needs a value. Secrets may come from the request or from SECRET_<NAME> in the environment.
   const runInputs: Record<string, string> = {};
@@ -130,11 +140,12 @@ export async function startRun({
   const missing: string[] = [];
   for (const i of task.inputs) {
     if (i.source === "secret") {
-      const value = secrets[i.name] || process.env[`SECRET_${i.name.toUpperCase()}`];
+      const supplied = Object.hasOwn(secrets, i.name) ? secrets[i.name] : undefined;
+      const value = supplied || (!ownerId ? process.env[`SECRET_${i.name.toUpperCase()}`] : undefined);
       if (value) runSecrets[i.name] = value;
-      else missing.push(`${i.name} (secret: send it in "secrets" or set SECRET_${i.name.toUpperCase()})`);
+      else missing.push(`${i.name} (secret)`);
     } else {
-      const value = inputs[i.name];
+      const value = Object.hasOwn(inputs, i.name) ? inputs[i.name] : undefined;
       if (typeof value === "string" && value.trim()) runInputs[i.name] = value;
       else missing.push(i.name);
     }
@@ -156,8 +167,7 @@ export async function startRun({
 
   // A fresh browser, the same way teaching starts one. Until the run is in the store (where finalize owns cleanup), every failure
   // closes the browser and releases the Steel session.
-  const steel = getSteel();
-  const session = await steel.sessions.create({ timeout: 14 * 60_000, dimensions: { width: 1280, height: 800 } });
+  const { session, release } = await createBrowserSession({ ownerId });
   let browser: Browser | undefined;
   let created: Run | undefined;
   try {
@@ -167,6 +177,7 @@ export async function startRun({
 
     const context = browser.contexts()[0];
     const page = context.pages()[0] ?? (await context.newPage());
+    if (ownerId) await assignOwner("run", session.id, ownerId);
     const r = {
       id: session.id,
       procedureId,
@@ -176,12 +187,14 @@ export async function startRun({
       events: [],
       startedAt: Date.now(),
       task,
+      skill,
       trail,
       inputs: runInputs,
       secrets: runSecrets,
       autoApprove,
       debugUrl: session.debugUrl,
       browser,
+      releaseBrowser: release,
       context,
       page,
       actions: 0,
@@ -197,8 +210,9 @@ export async function startRun({
     if (created?.timer) clearInterval(created.timer);
     store.runs.delete(session.id);
     await sleepless(browser?.close());
-    await sleepless(steel.sessions.release(session.id));
-    throw e;
+    await sleepless(release());
+    if (!ownerId) throw e;
+    throw new Error("Could not connect to the Steel browser.");
   }
 
   const run = created as Run;
@@ -348,7 +362,16 @@ export function finalize(run: Run, status: RunStatus, extra: { summary?: string;
       }
     }
     await sleepless(run.browser?.close());
-    await sleepless(getSteel().sessions.release(run.id));
+    try {
+      await run.releaseBrowser();
+    } catch (e) {
+      addEvent(run, {
+        kind: "note",
+        tool: "browser",
+        text: e instanceof BrowserProfileError ? e.message : "Could not confirm that the browser was closed and its sign-in state saved.",
+        ok: false,
+      });
+    }
     // A tool call still in flight fails fast now that the browser is gone; let it end before the secrets are cleared.
     await Promise.race([sleepless(run.queue), new Promise((r) => setTimeout(r, 2000))]);
     if (run.finalUrl) run.finalUrl = run.finalUrl.slice(0, 500);

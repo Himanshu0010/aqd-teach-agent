@@ -1,10 +1,20 @@
 // A taught procedure lives in runs/<id>/: task.json (the instructions) and instructions.md (the same, readable).
 // Older sessions have procedure.json (a rigid step list); those are converted on read and flagged `legacy`.
-import { readFile, readdir, stat, writeFile } from "node:fs/promises";
+import { readFile, readdir, stat } from "node:fs/promises";
 import path from "node:path";
 import * as v from "valibot";
 import { compileTask } from "./compile";
 import { legacyStepText } from "./legacy";
+import {
+  generatedSkill,
+  parseTaskSkill,
+  readSkillFile,
+  replaceFile,
+  skillDocument,
+  SkillConflictError,
+  withSkillLock,
+  writeSkillFile,
+} from "./skills";
 export { CompileInputError } from "./compile";
 import { RUNS_DIR, isSafeId } from "./store";
 import { TaughtTask } from "./task-schema";
@@ -51,8 +61,20 @@ export async function saveTask(id: string, task: TaughtTask): Promise<void> {
   if (!isSafeId(id)) throw new Error("Bad procedure id");
   const valid = v.parse(TaughtTask, task);
   const dir = path.join(RUNS_DIR, id);
-  await writeFile(path.join(dir, "task.json"), JSON.stringify(valid, null, 2));
-  await writeFile(path.join(dir, "instructions.md"), toMarkdown(valid));
+  await withSkillLock(id, async () => {
+    const existing = await readSkillFile(id);
+    const previous = existing === undefined ? undefined : await getProcedure(id);
+    const isGenerated = previous && existing === generatedSkill(id, previous.task);
+    await replaceFile(path.join(dir, "instructions.md"), toMarkdown(valid));
+    if (existing === undefined || isGenerated) await writeSkillFile(id, generatedSkill(id, valid));
+    try {
+      await replaceFile(path.join(dir, "task.json"), JSON.stringify(valid, null, 2));
+    } catch (error) {
+      // Restore the existing generated file if committing its structured task failed.
+      if (isGenerated && existing !== undefined) await writeSkillFile(id, existing);
+      throw error;
+    }
+  });
 }
 
 /** The old procedure.json shape (only what the conversion reads). */
@@ -84,7 +106,7 @@ function fromLegacy(p: LegacyProcedure): TaughtTask {
 }
 
 /** What is on disk for one session: a readable procedure, or the reason it cannot be read. undefined when there is nothing there. */
-export type Inspected = { detail: ProcedureDetail; error?: undefined } | { detail?: undefined; error: string; createdAt: number };
+export type Inspected = { detail: ProcedureDetail; error?: undefined } | { detail?: undefined; error: string; createdAt: number; canRebuild: boolean };
 
 export async function inspectProcedure(id: string): Promise<Inspected | undefined> {
   if (!isSafeId(id)) return undefined;
@@ -116,13 +138,17 @@ export async function inspectProcedure(id: string): Promise<Inspected | undefine
       if (problem) console.warn(`[procedures] ${id}: ${problem}; showing the legacy procedure.json instead`);
     }
   }
+  const steps = await readJson<RecordedStep[]>(path.join(dir, "steps.json"));
   if (!task) {
-    if (!problem) return undefined;
-    console.warn(`[procedures] ${id}: ${problem}`);
-    return { error: `${problem}. Rebuild it from the recording (npm run recompile -- ${id}) or fix the file.`, createdAt: session?.startedAt ?? 0 };
+    if (!problem && !Array.isArray(steps)) return undefined;
+    const canRebuild = Array.isArray(steps) && steps.some((step) => step?.kind && step.kind !== "navigate");
+    if (problem) console.warn(`[procedures] ${id}: ${problem}`);
+    const error = problem ?? (canRebuild
+      ? "The recording was saved. Build its Flue skill to run it."
+      : "No browser actions were recorded. Start a new teaching and demonstrate the task in the live browser.");
+    return { error, createdAt: session?.startedAt ?? 0, canRebuild };
   }
   const narration = await readFile(path.join(dir, "narration.txt"), "utf8").catch(() => "");
-  const steps = await readJson<unknown[]>(path.join(dir, "steps.json"));
   return { detail: { id, task, narration, createdAt: session?.startedAt ?? 0, legacy, recordedSteps: Array.isArray(steps) ? steps.length : 0 } };
 }
 
@@ -130,15 +156,59 @@ export async function getProcedure(id: string): Promise<ProcedureDetail | undefi
   return (await inspectProcedure(id))?.detail;
 }
 
-export async function listProcedures(): Promise<ProcedureSummary[]> {
+async function withSavedProcedure<T>(id: string, operation: (detail: ProcedureDetail) => Promise<T>): Promise<T> {
+  const exists = isSafeId(id) && await stat(path.join(RUNS_DIR, id)).then((info) => info.isDirectory(), () => false);
+  if (!exists) throw new ProcedureNotFoundError("Teaching not found.");
+  return withSkillLock(id, async () => {
+    const found = await inspectProcedure(id);
+    if (!found) throw new ProcedureNotFoundError("Teaching not found.");
+    if (!found.detail) throw new ProcedureConflictError(found.error);
+    return operation(found.detail);
+  });
+}
+
+/** Legacy teachings get a skill file when it is first opened or run. */
+async function loadSkill(id: string, task: TaughtTask) {
+  const generated = generatedSkill(id, task);
+  const content = await readSkillFile(id);
+  if (content === undefined) await writeSkillFile(id, generated);
+  return skillDocument(content ?? generated, generated);
+}
+
+export async function getProcedureSkill(id: string) {
+  return withSavedProcedure(id, ({ task }) => loadSkill(id, task));
+}
+
+export async function saveProcedureSkill(id: string, content: string, revision: string) {
+  return withSavedProcedure(id, async ({ task }) => {
+    const current = await loadSkill(id, task);
+    if (current.revision !== revision) {
+      throw new SkillConflictError("The skill changed since you opened it. Reload the latest version before saving.");
+    }
+    parseTaskSkill(id, content);
+    if (content !== current.content) await writeSkillFile(id, content);
+    return skillDocument(content, generatedSkill(id, task));
+  });
+}
+
+/** Read a consistent task and skill snapshot before opening the browser. */
+export async function loadProcedureRun(id: string) {
+  return withSavedProcedure(id, async (detail) => {
+    const { content } = await loadSkill(id, detail.task);
+    return { task: detail.task, skill: parseTaskSkill(id, content) };
+  });
+}
+
+export async function listProcedures(canRead?: (id: string) => Promise<boolean> | boolean): Promise<ProcedureSummary[]> {
   const entries = await readdir(RUNS_DIR, { withFileTypes: true }).catch(() => []);
   const list: ProcedureSummary[] = [];
   for (const e of entries) {
     if (!e.isDirectory() || e.name.startsWith("run-")) continue;
+    if (canRead && !(await canRead(e.name))) continue;
     const r = await inspectProcedure(e.name);
     if (!r) continue;
     if (r.detail) list.push({ id: r.detail.id, title: r.detail.task.title, goal: r.detail.task.goal, createdAt: r.detail.createdAt, legacy: r.detail.legacy });
-    else list.push({ id: e.name, title: `Unreadable session ${e.name.slice(0, 8)}`, goal: "", createdAt: r.createdAt, legacy: false, error: r.error });
+    else list.push({ id: e.name, title: "Saved recording", goal: "", createdAt: r.createdAt, legacy: false, error: r.error });
   }
   return list.sort((a, b) => b.createdAt - a.createdAt);
 }
@@ -156,9 +226,9 @@ export async function recompile(id: string): Promise<ProcedureDetail> {
   if (!exists) throw new ProcedureNotFoundError("No such session.");
   const steps = await readJson<RecordedStep[]>(path.join(dir, "steps.json"));
   if (!Array.isArray(steps)) throw new ProcedureConflictError("This session has no recorded steps (steps.json) to rebuild from.");
-  const session = await readJson<{ startedAt?: number }>(path.join(dir, "session.json"));
+  const session = await readJson<{ startedAt?: number; startUrl?: string }>(path.join(dir, "session.json"));
   const narration = await readFile(path.join(dir, "narration.txt"), "utf8").catch(() => "");
-  const task = await compileTask({ steps, startedAt: session?.startedAt ?? steps[0]?.ts ?? Date.now(), narration });
+  const task = await compileTask({ steps, startedAt: session?.startedAt ?? steps[0]?.ts ?? Date.now(), startUrl: session?.startUrl, narration });
   await saveTask(id, task);
   const detail = await getProcedure(id);
   if (!detail) throw new Error("Saved the instructions but could not read them back.");

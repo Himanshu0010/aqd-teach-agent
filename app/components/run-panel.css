@@ -1,12 +1,14 @@
 /* Styles for RunPanel only. Colours come from the variables in globals.css. */
-.run-panel { position: sticky; top: 16px; }
+.run-panel { margin-top: 0; }
+.run-setup { max-width: 640px; }
+.run-setup .btn.block { width: auto; min-width: 125px; }
 .run-panel .row { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; margin: 0 0 10px; }
 .run-panel .row .grow { flex: 1 1 auto; }
 .run-panel .meta { color: var(--muted); font-size: 13px; }
 .run-panel .live { position: relative; }
 .run-panel .live .viewer { margin-top: 0; }
 .run-panel .control-banner {
-  background: var(--accent); color: #fff; font-weight: 700; font-size: 14px; text-align: center;
+  background: var(--accent); color: var(--accent-ink); font-weight: 700; font-size: 14px; text-align: center;
   padding: 6px 10px; border-radius: var(--radius) var(--radius) 0 0;
 }
 @media (prefers-color-scheme: dark) { .run-panel .control-banner { color: #0f1f18; } }

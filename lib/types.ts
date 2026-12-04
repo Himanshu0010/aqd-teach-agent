@@ -26,6 +26,7 @@ export type TeachStopResult = {
   narration?: string;
   narrationError?: string;
   compileError?: string;
+  profileWarning?: string;
   procedureId?: string;
 };
 
