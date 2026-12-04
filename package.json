@@ -8,6 +8,7 @@
   },
   "scripts": {
     "dev": "next dev -H 127.0.0.1 -p 4310",
+    "provision:test-users": "tsx scripts/provision-test-users.ts",
     "build": "next build",
     "start": "next start -H 127.0.0.1 -p 4310",
     "typecheck": "next typegen && tsc --noEmit",

@@ -189,10 +189,10 @@ export default function RunPanel({ procedureId, task }: { procedureId: string; t
   // ---- before a run ----
   if (!run) {
     return (
-      <div className="card run-panel" data-procedure={procedureId}>
-        <h3>Run it with AI</h3>
+      <div className="card run-panel run-setup" data-procedure={procedureId}>
+        <h3>Run setup</h3>
         <p className="hint" style={{ margin: "0 0 12px" }}>
-          An AI follows these instructions in a fresh browser and asks you before anything that submits, pays or sends.
+            The agent follows this skill in your Steel browser. If the site requires a new sign-in, you can take over.
         </p>
         {error && <p className="notice bad">{error}</p>}
         {task.inputs.map((i) => (
@@ -216,11 +216,11 @@ export default function RunPanel({ procedureId, task }: { procedureId: string; t
         <label className="check">
           <input type="checkbox" checked={autoApprove} onChange={(e) => setAutoApprove(e.target.checked)} />
           <span>
-            Auto-approve: do not ask me before submitting, paying or sending. <span className="hint">Only for tasks you trust.</span>
+            Auto-approve actions such as submitting, paying, or sending. <span className="hint">Only for tasks you trust.</span>
           </span>
         </label>
         <button className="btn block" onClick={start} disabled={starting || !ready}>
-          {starting ? "Starting a browser… (a few seconds)" : "Run with AI"}
+          {starting ? "Opening your browser…" : "Start run"}
         </button>
       </div>
     );
@@ -245,15 +245,6 @@ export default function RunPanel({ procedureId, task }: { procedureId: string; t
       </div>
 
       {error && <p className="notice bad">{error}</p>}
-
-      {active && (
-        <div className="live">
-          {takeOver && <div className="control-banner">You have control. Do what is asked, then tell the AI below.</div>}
-          <div className="viewer">
-            <iframe key={liveUrl} src={liveUrl} title="Live browser" allow="clipboard-read; clipboard-write" />
-          </div>
-        </div>
-      )}
 
       {waiting?.kind === "approval" && (
         <div className="approval">
@@ -295,6 +286,15 @@ export default function RunPanel({ procedureId, task }: { procedureId: string; t
                 I&apos;ve done it — continue
               </button>
             )}
+          </div>
+        </div>
+      )}
+
+      {active && (
+        <div className="live">
+          {takeOver && <div className="control-banner">You have control. Do what is asked, then tell the AI below.</div>}
+          <div className="viewer">
+            <iframe key={liveUrl} src={liveUrl} title="Live browser" allow="clipboard-read; clipboard-write" />
           </div>
         </div>
       )}

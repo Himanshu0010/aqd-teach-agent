@@ -1,17 +1,5 @@
 /* Procedure view: rendered instructions, questions callout and the edit form. Uses the variables from globals.css. */
 
-.pv-head { display: flex; gap: 12px; align-items: flex-start; justify-content: space-between; flex-wrap: wrap; }
-.pv-actions { display: flex; gap: 8px; flex-wrap: wrap; }
-.pv-actions .btn { padding: 6px 12px; font-size: 14px; }
-
-.pv-questions {
-  border: 1px solid var(--warn); background: var(--warn-soft); color: var(--fg);
-  border-radius: var(--radius); padding: 14px 16px; margin-top: 16px;
-}
-.pv-questions h3 { margin: 0 0 4px; font-size: 15px; color: var(--warn); }
-.pv-questions .hint { margin: 0 0 8px; font-size: 13px; color: var(--muted); }
-.pv-questions ul { margin: 0; padding-left: 20px; display: grid; gap: 4px; font-weight: 600; }
-
 .pv-md { overflow-wrap: anywhere; }
 .pv-md > :first-child { margin-top: 0; }
 .pv-md > :last-child { margin-bottom: 0; }

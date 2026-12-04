@@ -71,12 +71,14 @@ export default function TaskEditor({
   task,
   saving,
   serverError,
+  showInstructions = true,
   onSave,
   onCancel,
 }: {
   task: TaughtTask;
   saving: boolean;
   serverError?: string;
+  showInstructions?: boolean;
   onSave: (task: TaughtTask) => void;
   onCancel: () => void;
 }) {
@@ -126,7 +128,7 @@ export default function TaskEditor({
         </div>
       </div>
 
-      <div className="card">
+      {showInstructions && <div className="card">
         <h3>Instructions</h3>
         <div className="field">
           <textarea
@@ -142,7 +144,7 @@ export default function TaskEditor({
             `code`, headings and lists.
           </span>
         </div>
-      </div>
+      </div>}
 
       <div className="card">
         <h3>Inputs</h3>
@@ -189,7 +191,7 @@ export default function TaskEditor({
         {area("questions", "Questions for the reviewer", "Open points to settle in the instructions. Delete a line once it is settled.")}
       </div>
 
-      {(dangling.unknown.length > 0 || dangling.unused.length > 0) && (
+      {showInstructions && (dangling.unknown.length > 0 || dangling.unused.length > 0) && (
         <div className="notice warn" role="status">
           {dangling.unknown.length > 0 && (
             <div>

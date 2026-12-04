@@ -220,13 +220,7 @@ async function doAct<D extends { why: string }>(run: Run | undefined, name: stri
 function resolveInput(run: Run, name: string): string {
   const def = run.task.inputs.find((i) => i.name === name);
   if (!def) throw new Error(`There is no input named "${name}". Inputs: ${run.task.inputs.map((i) => i.name).join(", ") || "none"}.`);
-  let value: string | undefined;
-  if (def.source === "secret") {
-    value = run.secrets[name] ?? process.env[`SECRET_${name.toUpperCase()}`];
-    if (value) run.secrets[name] = value; // so it is redacted from here on
-  } else {
-    value = run.inputs[name];
-  }
+  const value = def.source === "secret" ? run.secrets[name] : run.inputs[name];
   if (value === undefined || value === "") throw new Error(`Input "${name}" has no value for this run. Ask the person with ask_person.`);
   return value;
 }

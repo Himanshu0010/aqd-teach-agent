@@ -1,5 +1,8 @@
 // Start an LLM run of a taught task: POST { procedureId, inputs, secrets, autoApprove }.
 import { RunInputError, startRun } from "@/lib/runs";
+import { requireUser } from "@/lib/api-auth";
+import { BrowserProfileError } from "@/lib/browser-profile";
+import { isOwner } from "@/lib/ownership";
 import { isSafeId } from "@/lib/store";
 
 const strings = (x: unknown): Record<string, string> =>
@@ -8,13 +11,19 @@ const strings = (x: unknown): Record<string, string> =>
     : {};
 
 export async function POST(req: Request) {
+  const user = await requireUser(req);
+  if (user instanceof Response) return user;
   const body = (await req.json().catch(() => null)) as { procedureId?: unknown; inputs?: unknown; secrets?: unknown; autoApprove?: unknown } | null;
   if (!body || typeof body.procedureId !== "string" || !isSafeId(body.procedureId)) {
     return Response.json({ error: "procedureId is required." }, { status: 400 });
   }
+  if (!(await isOwner("teaching", body.procedureId, user.id))) {
+    return Response.json({ error: "Teaching not found." }, { status: 404 });
+  }
   try {
     const view = await startRun({
       procedureId: body.procedureId,
+      ownerId: user.id,
       inputs: strings(body.inputs),
       secrets: strings(body.secrets),
       autoApprove: body.autoApprove === true,
@@ -22,6 +31,9 @@ export async function POST(req: Request) {
     return Response.json(view, { status: 201 });
   } catch (e) {
     if (e instanceof RunInputError) return Response.json({ error: e.message }, { status: 400 });
-    return Response.json({ error: String((e as Error).message || e) }, { status: 500 });
+    if (e instanceof BrowserProfileError) {
+      return Response.json({ error: e.message }, { status: e.code === "busy" ? 409 : 503 });
+    }
+    return Response.json({ error: "Could not start the run. Check the server configuration and try again." }, { status: 500 });
   }
 }

@@ -1,6 +1,6 @@
 # aqd-teach-agent
 
-Teach an AI agent a browser task by doing it once. A Next.js app on **Steel Cloud** (free plan works) and the **Flue** agent framework. No VM, no self-hosted browser.
+Teach an AI agent a browser task by doing it once. The Next.js app records the demo in Steel Cloud and uses Flue to turn it into a reusable skill.
 
 ```text
 teach ──► compile ──► edit ──► run
@@ -9,39 +9,46 @@ in Steel's    writes plain      instructions     instructions in a fresh Steel
 live view     instructions      if needed        browser, asking you when needed
 ```
 
-Your demo and your voice are *instructions*, not a script to replay. A model reads them and drives a new browser, so it copes with a page that looks a bit different.
+Flue uses your demonstration and narration to build instructions. During a run the agent reads the skill and adapts to the page it sees.
 
 ## Try it
 
 ```sh
 npm install
 cp .env.example .env     # STEEL_API_KEY and ANTHROPIC_API_KEY; OPENAI_API_KEY to transcribe your voice
+npm run provision:test-users -- +12025550100 +12025550101 +12025550102
 npm run dev              # http://127.0.0.1:4310
 ```
 
 Needs Node >= 22.19.
 
-1. **Teach.** Press **New teaching**, enter a URL, allow the microphone, and do the task in the live browser while you say what you are doing, why, and what "done" looks like. Press **Stop**.
-2. **Compile.** After about 15 seconds the Flue compiler (`agents/compiler.ts`) has written numbered instructions, the inputs (values that change, passwords marked secret), what needs your OK, done-when checks, and questions for you.
-3. **Edit.** **Edit** changes the instructions, inputs and guard rails (a warning shows `{{tokens}}` that match no input). **Rebuild from the recording** compiles again from the saved demo.
-4. **Run.** Fill in the inputs and press **Run with AI**. The Flue runner (`agents/runner.ts`, an LLM) follows the instructions in a fresh Steel browser while you watch.
+Pass your testers’ phone numbers in international format. Provisioning creates one random password per account and writes the passwords to `runs/.auth/test-user-credentials.json` with owner-only file permissions. Give each tester their own password privately. Provisioning preserves existing accounts and browser profiles. Use HTTPS for a hosted installation.
+
+1. **Teach.** Sign in with your test phone number and password. Click **New teaching**, enter a starting URL or choose Steel’s practice login, and click **Start teaching**. If asked, sign in inside the live browser. Click **Add voice narration** to describe the task while you demonstrate it, then click **Stop and save**.
+2. **Compile.** Flue saves the recording as an editable skill under **Your skills**. If compilation fails, open the saved recording to retry.
+3. **Edit.** Open the saved teaching and click **Edit SKILL.md** to edit the file directly. Keep the generated skill name in the frontmatter, preview the Markdown, and click **Save changes**. Use **Edit settings** for the starting page, inputs, and required approvals. Rebuilding from the recording preserves a customized skill file.
+4. **Run.** Open the **Run** tab, fill in any task inputs, and press **Start run**. The runner snapshots the saved skill file and opens a new Steel session with your browser profile.
 
 What you see during a run: the live view of the browser (watch only), a log of every action with the model's reason, and a status badge.
 
 - **Approvals.** Before anything that submits, pays, sends, signs or deletes, the run stops and shows **Approve / Decline**. Auto-approve is off unless you tick it.
-- **Take-over.** For a CAPTCHA, a verification code or an unexpected login, the AI hands you the browser: the live view becomes interactive. Do the step, then press **I've done it**.
+- **Take over.** When a website requires a new sign-in, CAPTCHA, or verification code, the agent can give you control. Complete the step in the live browser, then click **I’ve done it**. Steel saves the updated profile when the run closes.
 - **Stop** ends a run at any time. A finished run shows a summary, the final URL and a screenshot.
 
 Steel's practice login works for a first try: `https://steel.dev/practice/login`, user `tomsmith`, password `SuperSecretPassword!`.
 
 ## How it works
 
+Each saved teaching has a Flue-compatible `SKILL.md` under `runs/<teaching-id>/skills/<skill-name>/`. The dashboard saves direct edits into that file. Settings changes regenerate generated files and preserve customized files. The runner mounts the chosen skill through Flue’s `useSkill`. Existing recordings without an owner are still available through the local scripts.
+
+Browser sign-ins are stored in the account’s Steel profile. A site can expire its session or require a fresh verification code. Complete those prompts in the live browser and keep passwords and codes out of voice narration.
+
 | Part | Files | What it does |
 |---|---|---|
-| Teach | `lib/teach.ts`, `lib/recorder.js` | Opens a Steel session and records role, accessible name, selector and typed value of each step. Passwords and one-time codes are saved as `{{secret}}`. |
+| Teach | `lib/teach.ts`, `lib/recorder.js` | Records browser steps and masks values on recognized sign-in and verification fields. |
 | Compile | `agents/compiler.ts`, `lib/compile.ts`, `lib/task-schema.ts` | A Flue agent (`COMPILE_MODEL`, default `anthropic/claude-opus-5-5`) reads the trail and narration and saves a `TaughtTask` with the `save_task` tool. A model failure surfaces its reason (`Compile failed: ...`); a timeout cancels the model run. |
 | Edit | `app/components/TaskEditor.tsx`, `PUT /api/procedures/<id>` | Server-validated edits: http(s) start URL, non-empty title and instructions, 200 KB body limit. |
-| Run | `agents/runner.ts`, `lib/runs.ts`, `lib/run-prompt.ts` | One Flue instance per run (instance id = run id). The system prompt is built from the task and the demo's trail as hints. |
+| Run | `agents/runner.ts`, `lib/runs.ts`, `lib/run-prompt.ts` | A separate Flue instance loads the selected saved skill and operates the user’s Steel session. |
 | Browser tools | `lib/browser-tools.ts`, `lib/guards.ts` | Playwright on the run's current page: snapshot, click, type, select, check, press, navigate, back, wait, switch tab. Secrets are typed by code and redacted everywhere. 120 actions at most. |
 | Control tools | `lib/run-tools.ts` | `request_approval`, `ask_person`, `finish_run`. They end the turn; the person's answer arrives later as a signal. |
 | UI + API | `app/` | Procedure list, teach screen, instructions view and editor, run panel; route handlers under `app/api/`. |
@@ -70,12 +77,11 @@ Scripts keep Flue's state in memory (`FLUE_DB=:memory:`) so they never fight the
 - **Google CAPTCHAs Steel's datacenter browsers.** The run then asks a person to take over the browser; it cannot solve them itself.
 - **The approval guard goes by button name plus `approval_before`.** A click is refused unless a person approved it when its accessible name matches submit / send / pay / sign / delete / remove / confirm / place order / purchase / transfer / lodge / file. An approval names the action, covers one such click, only on the page where it was given, and lapses after three more actions other than typing, ticking, selecting and looking at the page. A harmless-sounding button that does something big is not caught: list it under "approval before" when you teach. Page text is treated as data, but prompt injection is not solved.
 - **The model can still get things wrong.** Review the instructions before running.
-- Several runs can be active at once; each has its own Steel session and Flue instance. The live view binds to 127.0.0.1 here; in AQD it must sit behind login.
-- Steel Cloud is not hosted in the UAE and keeps recordings 7 days on the free plan.
+- Each signed-in account has a separate profile. Complete the current teaching or run before opening another browser for that account. The server stores paths and ownership under `runs/`. Keep that directory on persistent storage if you redeploy the app.
+- Steel stores the browser profile in its cloud. Owned sessions disable Steel video recording, and the app stores captured steps and any narration under `runs/`. Share test passwords and live viewer links privately.
 - **`@earendil-works/pi-ai` and `pi-agent-core` are pinned to 1.4.0** with `overrides` in `package.json`, because pi-ai 1.7 breaks `@flue/runtime` 2.3.0 (`does not provide an export named 'Type'`). Remove the override when Flue supports newer versions.
 
 ## Not built yet
 
-- **Logins need a person.** Steel profiles (`persistProfile` / `profileId`) would let a person sign in once in the live view; codes sent to a phone (for example UAE PASS) still need a person each time.
 - **Writing it into an AQD matter** (a template or taught-procedure block, approval requests).
 - **Narration timing.** The transcript is not aligned to step times.
