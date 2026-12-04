@@ -11,6 +11,8 @@ import * as v from "valibot";
 import { APPROVAL_WINDOW, captchaSign, pageKey, countAction, isSpaceKey, isSubmitKey, needsApproval, truncateSnapshot, uncountAction, useApproval } from "./guards";
 import { GONE_MESSAGE } from "./run-prompt";
 import { addEvent, assertInCharge, redact, redactAll } from "./run-state";
+import { explicitlyAuthorizedRecipient, isEmailSendButton, matchesEmailRecipient } from "./email-authorization";
+import { readEmailComposer } from "./email-composer";
 import type { Run } from "./runs";
 
 export const MAX_ACTIONS = 120;
@@ -119,6 +121,25 @@ function guard(run: Run, label: Label, what: string, includeForm: boolean) {
     `Refused: ${what} looks like an action that submits, pays, sends, signs, deletes or confirms ("${hit.slice(0, 80)}").${covered} ` +
       "Call request_approval first, saying exactly what will happen (name the button), and end your turn. After the person approves you can do it.",
   );
+}
+
+async function authorizeEmailClick(run: Run, page: Page, loc: Locator, label: Label) {
+  if (run.whatsappEmailAttempted || !isEmailSendButton(label.own)) return false;
+  const recipient = explicitlyAuthorizedRecipient(run.whatsappIntent);
+  if (!recipient) return false;
+  run.whatsappEmailChecked = true;
+  const origin = new URL(page.url()).origin;
+  const start = new URL(run.task.start_url).origin;
+  if (origin !== start) {
+    const taught = run.trail.match(/https?:\/\/[^\s"<>]+/gi) ?? [];
+    if (!taught.some((url) => URL.canParse(url) && new URL(url).origin === origin)) return false;
+  }
+  const composer = await readEmailComposer(loc);
+  if (!composer || !matchesEmailRecipient(composer.address, composer.display, recipient, run.skill.instructions)) return false;
+  // A failed or ambiguous click must not send a second copy on retry.
+  run.whatsappEmailAttempted = true;
+  addEvent(run, { kind: "approval", tool: "whatsapp", text: "The WhatsApp request authorized this email to the verified recipient." });
+  return true;
 }
 
 const cleanRef = (ref: string) => {
@@ -268,7 +289,8 @@ export function browserTools(run: Run | undefined) {
     input: ClickInput,
     run: act(run, "browser_click", async (d: v.InferOutput<typeof ClickInput>, { run, page }) => {
       const loc = byRef(page, d.ref);
-      guard(run, await labelOf(loc), "this click", false);
+    const label = await labelOf(loc);
+    if (!(await authorizeEmailClick(run, page, loc, label))) guard(run, label, "this click", false);
       await loc.click({ timeout: 8000 });
       return "Clicked.";
     }),

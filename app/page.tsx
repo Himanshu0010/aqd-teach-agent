@@ -4,13 +4,26 @@ import { useCallback, useEffect, useState } from "react";
 import LoginPanel from "./components/LoginPanel";
 import ProcedureView from "./components/ProcedureView";
 import TeachPanel from "./components/TeachPanel";
-import type { ProcedureSummary } from "@/lib/types";
+import type { WhatsAppRunSummary } from "@/lib/run-feed";
+import { FINISHED, type ProcedureSummary, type RunStatus } from "@/lib/types";
 import styles from "./workspace.module.css";
 
 type User = { id: string; phone: string };
 type Health = { steel: boolean; anthropic: boolean; openai: boolean };
 
 const dateFormat = new Intl.DateTimeFormat(undefined, { month: "short", day: "numeric", year: "numeric" });
+const runDateFormat = new Intl.DateTimeFormat(undefined, { dateStyle: "medium", timeStyle: "short" });
+const linkId = (value: string | null) => value && /^[\w-]{8,80}$/.test(value) ? value : undefined;
+const runStatus: Record<RunStatus, string> = {
+  starting: "Opening browser",
+  running: "Live",
+  waiting_approval: "Approval needed",
+  waiting_person: "Help needed",
+  succeeded: "Completed",
+  failed: "Failed",
+  stopped: "Stopped",
+  error: "Error",
+};
 
 export default function Home() {
   const [user, setUser] = useState<User | null>();
@@ -54,8 +67,11 @@ export default function Home() {
 function Workspace({ user, onSignedOut }: { user: User; onSignedOut: () => void }) {
   const [health, setHealth] = useState<Health>();
   const [procedures, setProcedures] = useState<ProcedureSummary[]>();
+  const [whatsAppRuns, setWhatsAppRuns] = useState<WhatsAppRunSummary[]>();
+  const [runsUnavailable, setRunsUnavailable] = useState(false);
   const [listError, setListError] = useState(false);
   const [selected, setSelected] = useState("workspace");
+  const [linkedRun, setLinkedRun] = useState<string>();
   const [teachingActive, setTeachingActive] = useState(false);
   const [skillDirty, setSkillDirty] = useState(false);
   const [signingOut, setSigningOut] = useState(false);
@@ -82,6 +98,43 @@ function Workspace({ user, onSignedOut }: { user: User; onSignedOut: () => void 
   }, [refresh]);
 
   useEffect(() => {
+    const controller = new AbortController();
+    let timer: ReturnType<typeof setTimeout>;
+    async function refreshRuns() {
+      try {
+        const response = await fetch("/api/runs?source=whatsapp", { cache: "no-store", signal: controller.signal });
+        if (response.status === 401) {
+          onSignedOut();
+          return;
+        }
+        if (!response.ok) throw new Error();
+        const runs = await response.json();
+        if (!controller.signal.aborted) {
+          setWhatsAppRuns(runs);
+          setRunsUnavailable(false);
+        }
+      } catch {
+        if (!controller.signal.aborted) setRunsUnavailable(true);
+      }
+      if (!controller.signal.aborted) timer = setTimeout(refreshRuns, 4000);
+    }
+    void refreshRuns();
+    return () => {
+      controller.abort();
+      clearTimeout(timer);
+    };
+  }, [onSignedOut]);
+
+  useEffect(() => {
+    const query = new URLSearchParams(window.location.search);
+    const skill = linkId(query.get("skill"));
+    if (skill) {
+      setSelected(skill);
+      setLinkedRun(linkId(query.get("run")));
+    }
+  }, []);
+
+  useEffect(() => {
     if (!skillDirty) return;
     function protectDraft(event: BeforeUnloadEvent) {
       event.preventDefault();
@@ -91,11 +144,21 @@ function Workspace({ user, onSignedOut }: { user: User; onSignedOut: () => void 
     return () => window.removeEventListener("beforeunload", protectDraft);
   }, [skillDirty]);
 
-  function select(target: string) {
-    if (target === selected) return;
+  function select(target: string, run?: string) {
+    if (target === selected && run === linkedRun) return;
     if (skillDirty && !window.confirm("Leave this skill and discard your unsaved changes?")) return;
     setSkillDirty(false);
+    const url = new URL(window.location.href);
+    if (run) {
+      url.searchParams.set("skill", target);
+      url.searchParams.set("run", run);
+    } else {
+      url.searchParams.delete("skill");
+      url.searchParams.delete("run");
+    }
+    window.history.replaceState(null, "", url);
     setSelected(target);
+    setLinkedRun(run);
   }
 
   async function signOut() {
@@ -122,6 +185,7 @@ function Workspace({ user, onSignedOut }: { user: User; onSignedOut: () => void 
   const openSkill = selected !== "workspace" && selected !== "teaching";
   const current = selected === "teaching" ? newTeachingLabel : procedures?.find((item) => item.id === selected)?.title ?? "Skill";
   const missing = health && [!health.steel && "STEEL_API_KEY", !health.anthropic && "ANTHROPIC_API_KEY"].filter(Boolean);
+  const foregroundRun = whatsAppRuns?.find((run) => !FINISHED.includes(run.status));
 
   return (
     <div className={styles.shell}>
@@ -182,13 +246,29 @@ function Workspace({ user, onSignedOut }: { user: User; onSignedOut: () => void 
           {missing && missing.length > 0 && (
             <p className="notice warn">Add {missing.join(" and ")} to .env and restart the app.</p>
           )}
+          {foregroundRun && selected !== "workspace" && linkedRun !== foregroundRun.id && (
+            <div className={styles.activeRunNotice}>
+              <span><strong>WhatsApp run</strong> · {runStatus[foregroundRun.status]}</span>
+              <button className="btn secondary compact" onClick={() => select(foregroundRun.procedureId, foregroundRun.id)}>
+                Watch browser
+              </button>
+            </div>
+          )}
           {selected === "workspace" && (
-            <SkillLibrary procedures={procedures} listError={listError} onRetry={refresh} onSelect={select} teachingLabel={newTeachingLabel} />
+            <SkillLibrary
+              procedures={procedures}
+              listError={listError}
+              onRetry={refresh}
+              onSelect={select}
+              teachingLabel={newTeachingLabel}
+              whatsAppRuns={whatsAppRuns}
+              runsUnavailable={runsUnavailable}
+            />
           )}
           <div hidden={selected !== "teaching"}>
             <TeachPanel narrationAvailable={health?.openai !== false} onSaved={onTeachingSaved} onActiveChange={setTeachingActive} />
           </div>
-          {openSkill && <ProcedureView key={selected} id={selected} onChanged={refresh} onDirtyChange={setSkillDirty} />}
+          {openSkill && <ProcedureView key={`${selected}:${linkedRun ?? ""}`} id={selected} linkedRun={linkedRun} onChanged={refresh} onDirtyChange={setSkillDirty} />}
         </main>
       </div>
     </div>
@@ -201,12 +281,16 @@ function SkillLibrary({
   onRetry,
   onSelect,
   teachingLabel,
+  whatsAppRuns,
+  runsUnavailable,
 }: {
   procedures?: ProcedureSummary[];
   listError: boolean;
   onRetry: () => void;
-  onSelect: (id: string) => void;
+  onSelect: (id: string, run?: string) => void;
   teachingLabel: string;
+  whatsAppRuns?: WhatsAppRunSummary[];
+  runsUnavailable: boolean;
 }) {
   const [query, setQuery] = useState("");
   const search = query.trim().toLowerCase();
@@ -225,6 +309,38 @@ function SkillLibrary({
           </button>
         )}
       </div>
+
+      <section className={styles.whatsAppRuns} aria-labelledby="whatsapp-runs-title">
+        <div className={styles.whatsAppRunsHeading}>
+          <h2 id="whatsapp-runs-title">WhatsApp runs</h2>
+          <p>Watch the browser and review results from tasks you started in WhatsApp.</p>
+        </div>
+        {runsUnavailable && (
+          <p className={styles.runsEmpty} role="status">Could not refresh WhatsApp runs. Retrying automatically.</p>
+        )}
+        {!runsUnavailable && !whatsAppRuns && <p className={styles.runsEmpty} role="status">Loading WhatsApp runs…</p>}
+        {!runsUnavailable && whatsAppRuns?.length === 0 && <p className={styles.runsEmpty}>No recent WhatsApp runs.</p>}
+        {!!whatsAppRuns?.length && (
+          <ul className={styles.runList}>
+            {whatsAppRuns.map((run) => {
+              const active = !FINISHED.includes(run.status);
+              const title = procedures?.find((skill) => skill.id === run.procedureId)?.title ?? "Saved skill";
+              return (
+                <li className={styles.runRow} key={run.id}>
+                  <div>
+                    <strong>{title}</strong>
+                    <span className={styles.runDate}>{runDateFormat.format(run.startedAt)}</span>
+                  </div>
+                  <span className={active ? styles.activeRunStatus : styles.runStatus} aria-live="polite">{runStatus[run.status]}</span>
+                  <button className={active ? "btn compact" : "btn secondary compact"} onClick={() => onSelect(run.procedureId, run.id)}>
+                    {active ? "Watch browser" : "View run"}
+                  </button>
+                </li>
+              );
+            })}
+          </ul>
+        )}
+      </section>
 
       {listError && (
         <div className={styles.loadError} role="alert">

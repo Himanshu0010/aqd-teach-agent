@@ -9,10 +9,11 @@ import path from "node:path";
 import { mkdir } from "node:fs/promises";
 import { Compiler } from "../agents/compiler";
 import { Runner } from "../agents/runner";
+import { SkillSelector } from "../agents/skill-selector";
 import { RUNS_DIR } from "./store";
 
 /** Every agent the runtime serves: the instruction compiler and the LLM runner. */
-export const AGENTS: Agent[] = [Compiler, Runner];
+export const AGENTS: Agent[] = [Compiler, Runner, SkillSelector];
 
 type FlueState = { boot?: Promise<unknown>; agents?: Map<string, Agent> };
 const g = globalThis as typeof globalThis & { __aqdFlue?: FlueState };

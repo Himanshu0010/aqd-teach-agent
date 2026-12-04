@@ -1,0 +1,91 @@
+import { timingSafeEqual } from "node:crypto";
+import * as v from "valibot";
+import { readCapped } from "@/lib/read-body";
+import { isSafeId } from "@/lib/store";
+import { WhatsAppBackendError } from "@/lib/whatsapp/contracts";
+import { whatsappServer } from "@/lib/whatsapp/server";
+
+export const runtime = "nodejs";
+const headers = { "cache-control": "no-store" };
+const phone = v.pipe(v.string(), v.regex(/^\+[1-9][0-9]{1,14}$/));
+const id = v.pipe(v.string(), v.check(isSafeId));
+const message = v.pipe(v.string(), v.trim(), v.minLength(1), v.maxLength(6000));
+const checkpoint = v.pipe(v.string(), v.regex(/^\d{1,10}$/));
+const inputs = v.record(v.pipe(v.string(), v.regex(/^[a-z][a-z0-9_]{0,39}$/)), message);
+const requestText = v.pipe(v.string(), v.trim(), v.minLength(1), v.maxLength(8000));
+const intent = v.object({ request: requestText, authorizeEmail: v.optional(v.object({ recipient: v.pipe(v.string(), v.trim(), v.minLength(1), v.maxLength(200)) })) });
+const wait = v.variant("kind", [
+  v.object({ kind: v.literal("approval"), action: message, reason: v.string() }),
+  v.object({ kind: v.literal("person"), question: message, takeOver: v.boolean() }),
+]);
+const context = v.object({
+  message,
+  history: v.pipe(v.array(v.object({ role: v.picklist(["user", "assistant"]), text: message })), v.maxLength(12)),
+  pending: v.optional(v.object({ skillId: v.optional(id), request: requestText, inputs })),
+  run: v.optional(v.object({
+    title: v.string(),
+    status: v.picklist(["starting", "running", "waiting_approval", "waiting_person", "succeeded", "failed", "stopped", "error"]),
+    waiting: v.optional(wait),
+    approvalCode: v.optional(v.string()),
+    quotesPrompt: v.optional(v.boolean()),
+    dashboardUrl: v.optional(v.string()),
+  })),
+});
+const body = v.variant("op", [
+  v.object({ op: v.literal("authorize"), phone }),
+  v.object({ op: v.literal("listSkills"), phone }),
+  v.object({ op: v.literal("getSkill"), phone, skillId: id }),
+  v.object({ op: v.literal("selectSkill"), phone, message, skillId: v.optional(id) }),
+  v.object({ op: v.literal("respond"), phone, context }),
+  v.object({ op: v.literal("startRun"), phone, skillId: id, inputs, requestId: v.pipe(v.string(), v.minLength(1), v.maxLength(150)), intent: v.optional(intent) }),
+  v.object({ op: v.literal("getRun"), phone, runId: id }),
+  v.object({ op: v.literal("controlRun"), phone, runId: id, control: v.union([
+    v.object({ action: v.picklist(["approve", "decline"]), checkpoint }),
+    v.object({ action: v.literal("answer"), checkpoint, text: message }),
+    v.object({ action: v.literal("stop") }),
+  ]) }),
+]);
+
+function validWorker(req: Request) {
+  const token = process.env.AQD_WHATSAPP_RPC_TOKEN;
+  if (!token || token.length < 32) return false;
+  if (req.headers.get("host") !== "127.0.0.1:4310" || req.headers.has("cf-ray") || req.headers.has("origin")) return false;
+  const expected = Buffer.from(`Bearer ${token}`);
+  const received = Buffer.from(req.headers.get("authorization") ?? "");
+  return expected.length === received.length && timingSafeEqual(expected, received);
+}
+
+async function dispatch(request: v.InferOutput<typeof body>): Promise<unknown> {
+  switch (request.op) {
+    case "authorize": return whatsappServer.authorize(request.phone);
+    case "listSkills": return whatsappServer.listSkills(request.phone);
+    case "getSkill": return whatsappServer.getSkill(request.phone, request.skillId);
+    case "selectSkill": return whatsappServer.selectSkill(request.phone, request.message, request.skillId);
+    case "respond": return whatsappServer.respond(request.phone, request.context);
+    case "startRun": return whatsappServer.startRun(request.phone, request.skillId, request.inputs, request.requestId, request.intent);
+    case "getRun": return whatsappServer.getRun(request.phone, request.runId);
+    case "controlRun": return whatsappServer.controlRun(request.phone, request.runId, request.control);
+  }
+}
+
+export async function POST(req: Request) {
+  if (!validWorker(req)) return Response.json({ error: "Not found." }, { status: 404, headers });
+  const raw = await readCapped(req, 64 * 1024);
+  if (raw === undefined) return Response.json({ error: "Request too large." }, { status: 413, headers });
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return Response.json({ error: "Invalid request." }, { status: 400, headers });
+  }
+  const validated = v.safeParse(body, parsed);
+  if (!validated.success) return Response.json({ error: "Invalid request." }, { status: 400, headers });
+  try {
+    return Response.json({ result: (await dispatch(validated.output)) ?? null }, { headers });
+  } catch (error) {
+    if (error instanceof WhatsAppBackendError) {
+      return Response.json({ error: error.message }, { status: error.status, headers });
+    }
+    return Response.json({ error: "I couldn't complete the request. Try again shortly." }, { status: 503, headers });
+  }
+}

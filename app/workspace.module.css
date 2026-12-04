@@ -116,6 +116,44 @@
 .content { max-width: 1340px; padding: 38px clamp(22px, 3.4vw, 52px) 66px; margin: 0 auto; }
 .content:focus { outline: 0; }
 .libraryHeading { margin-bottom: 22px; }
+.whatsAppRuns, .activeRunNotice {
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  background: var(--panel);
+  margin-bottom: 20px;
+}
+.whatsAppRunsHeading { padding: 16px 20px 12px; }
+.whatsAppRunsHeading h2 { margin: 0 0 3px; font-size: 16px; }
+.whatsAppRunsHeading p, .runsEmpty { margin: 0; color: var(--muted); font-size: 13px; }
+.runsEmpty { padding: 0 20px 16px; }
+.activeRunNotice { display: flex; align-items: center; flex-wrap: wrap; justify-content: space-between; gap: 10px; padding: 10px 14px; }
+.runList { list-style: none; margin: 0; padding: 0; }
+.runRow {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto auto;
+  align-items: center;
+  gap: 13px;
+  border-top: 1px solid var(--line);
+  padding: 12px 20px;
+}
+.runRow strong { overflow-wrap: anywhere; }
+.runDate { display: block; font-size: 12px; color: var(--muted); }
+.runStatus, .activeRunStatus { font-size: 12px; font-weight: 650; color: var(--muted); }
+.activeRunStatus { color: var(--accent); }
+.activeRunStatus::before {
+  display: inline-block;
+  content: "";
+  width: 7px;
+  height: 7px;
+  background: currentColor;
+  border-radius: 50%;
+  margin-right: 6px;
+}
+@media (max-width: 520px) {
+  .runRow { grid-template-columns: minmax(0, 1fr) auto; gap: 8px 10px; padding-inline: 12px; }
+  .runRow > div { grid-column: 1 / -1; }
+  .whatsAppRunsHeading, .runsEmpty { padding-inline: 12px; }
+}
 .library, .empty, .loadError {
   background: var(--panel);
   border: 1px solid var(--line);

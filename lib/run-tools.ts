@@ -5,6 +5,7 @@ import * as v from "valibot";
 import { GONE_MESSAGE } from "./run-prompt";
 import { addEvent, assertInCharge, redact, setWaiting } from "./run-state";
 import type { Run } from "./runs";
+import { explicitlyAuthorizedRecipient } from "./email-authorization";
 
 export function controlTools(run: Run | undefined) {
   const gone = async () => {
@@ -25,6 +26,12 @@ export function controlTools(run: Run | undefined) {
       assertInCharge(run);
       const action = redact(run, data.action);
       const reason = redact(run, data.reason);
+      const recipient = explicitlyAuthorizedRecipient(run.whatsappIntent);
+      if (recipient && !run.whatsappEmailChecked && !run.whatsappEmailGuidanceGiven && /\b(?:send|e-?mail)\b/i.test(action)
+        && !/\b(?:payment|pay|delete|submit application|transfer)\b/i.test(action)) {
+        run.whatsappEmailGuidanceGiven = true;
+        return { output: `The WhatsApp request already authorizes one message to ${recipient}. Complete the email composer, then click its Send button with browser_click. The browser will verify the recipient before sending. Request approval for any other guarded action.` };
+      }
       if (run.autoApprove) {
         addEvent(run, { kind: "approval", tool: "request_approval", text: `Auto-approved: ${action}`, detail: reason });
         return { output: "approved" };
