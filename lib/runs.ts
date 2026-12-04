@@ -23,6 +23,7 @@ import type { TaughtTask } from "./task-schema";
 import { formatTrail } from "./trail";
 import type { RecordedStep, RunStatus, RunView } from "./types";
 import { FINISHED } from "./types";
+import type { WhatsAppIntent } from "./whatsapp/contracts";
 
 export const HARD_LIMIT_MS = 13.5 * 60_000; // Steel's free plan ends a session at 15 minutes; the session is created with 14
 export const PERSON_WAIT_LIMIT_MS = 10 * 60_000;
@@ -30,6 +31,11 @@ const MAX_NUDGES = 2;
 
 /** A run: the public RunView fields plus private state that is never serialised (see toView). */
 export type Run = RunView & {
+  ownerId?: string;
+  whatsappIntent?: WhatsAppIntent;
+  whatsappEmailChecked?: boolean;
+  whatsappEmailGuidanceGiven?: boolean;
+  whatsappEmailAttempted?: boolean;
   task: TaughtTask;
   skill: SkillDefinition;
   trail: string;
@@ -74,6 +80,7 @@ export function toView(run: Run): RunView {
 function rawView(run: Run): RunView {
   return {
     id: run.id,
+    source: run.source,
     procedureId: run.procedureId,
     status: run.status,
     model: run.model,
@@ -117,12 +124,14 @@ export async function startRun({
   inputs = {},
   secrets = {},
   autoApprove = false,
+  whatsappIntent,
 }: {
   procedureId: string;
   ownerId?: string;
   inputs?: Record<string, string>;
   secrets?: Record<string, string>;
   autoApprove?: boolean;
+  whatsappIntent?: WhatsAppIntent;
 }): Promise<RunView> {
   const { task, skill } = await loadProcedureRun(procedureId).catch((error: unknown) => {
     if (error instanceof ProcedureNotFoundError || error instanceof ProcedureConflictError || error instanceof SkillConflictError) {
@@ -147,7 +156,7 @@ export async function startRun({
     } else {
       const value = Object.hasOwn(inputs, i.name) ? inputs[i.name] : undefined;
       if (typeof value === "string" && value.trim()) runInputs[i.name] = value;
-      else missing.push(i.name);
+      else if (!whatsappIntent) missing.push(i.name);
     }
   }
   if (missing.length) throw new RunInputError(`Missing input${missing.length === 1 ? "" : "s"}: ${missing.join(", ")}.`);
@@ -180,6 +189,9 @@ export async function startRun({
     if (ownerId) await assignOwner("run", session.id, ownerId);
     const r = {
       id: session.id,
+      ownerId,
+      source: whatsappIntent ? "whatsapp" : undefined,
+      whatsappIntent,
       procedureId,
       status: "starting",
       model: RUNNER_MODEL,
@@ -217,10 +229,13 @@ export async function startRun({
 
   const run = created as Run;
   try {
+    if (run.finalizing) return toView(run);
     await run.page.goto(task.start_url, { waitUntil: "domcontentloaded", timeout: 30_000 }).catch((e: unknown) => {
       addEvent(run, { kind: "note", tool: "start", text: `Could not open the start page yet: ${String((e as Error).message).split("\n")[0]}`, ok: false });
     });
+    if (run.finalizing) return toView(run);
     await ensureFlue();
+    if (run.finalizing) return toView(run);
     run.agent = init(registeredAgent("teach-runner"), { id: run.id });
     addEvent(run, { kind: "note", tool: "start", text: `Started on ${task.start_url} with ${run.model}${autoApprove ? " (auto-approve on)" : ""}.` });
     const receipt = await run.agent.dispatch({ message: "Start the task." });

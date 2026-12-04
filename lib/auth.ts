@@ -109,6 +109,17 @@ export async function getCurrentUser(req: Request): Promise<AuthUser | null> {
   return user ? { id: user.id, phone: user.phone } : null;
 }
 
+export async function findUserByPhone(input: string): Promise<AuthUser | null> {
+  const phone = canonicalizePhone(input);
+  if (!phone) return null;
+  const user = (await readData()).users.find((entry) => entry.phone === phone);
+  return user ? { id: user.id, phone: user.phone } : null;
+}
+
+export async function listWhatsAppPhones(): Promise<string[]> {
+  return (await readData()).users.map(({ phone }) => phone);
+}
+
 export async function login(phoneInput: string, password: string): Promise<
   | { status: "ok"; user: AuthUser; token: string }
   | { status: "invalid" }

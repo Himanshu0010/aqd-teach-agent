@@ -1,0 +1,91 @@
+import { randomUUID } from "node:crypto";
+import { init } from "@flue/runtime";
+import * as v from "valibot";
+import { ChatTurn, Selection } from "../../agents/skill-selector";
+import { ensureFlue, registeredAgent } from "../flue";
+import type { ChatContext, ChatDecision, SkillSelection, WhatsAppSkill } from "./contracts";
+
+const normalize = (text: string) => text.normalize("NFKC").toLowerCase().trim();
+const sensitive = /\b(passwords?|passcodes?|otp|pin|one[- ]time (?:code|password)|(?:security|verification|authenticator) code|api key)\b/i;
+const isSensitive = ({ name, description, source }: WhatsAppSkill["inputs"][number]) =>
+  source === "secret" || sensitive.test(name.replaceAll("_", " ")) || sensitive.test(description);
+
+function catalogOf(skills: WhatsAppSkill[]) {
+  return skills.map(({ id, title, goal, inputs, dashboardUrl }, index) => ({
+    id, number: index + 1, title: title.slice(0, 200), goal: goal.slice(0, 600), dashboardUrl,
+    needsDashboard: inputs.some(isSensitive),
+    inputs: inputs.filter((input) => !isSensitive(input)).map(({ name, description }) => ({ name, description: description.slice(0, 240) })),
+  }));
+}
+
+async function modelInput(data: object) {
+  await ensureFlue();
+  const selector = init(registeredAgent("teach-whatsapp-selector"), { id: `wa-select-${randomUUID()}` });
+  const receipt = await selector.dispatch(JSON.stringify(data));
+  return selector.read(receipt, { signal: AbortSignal.timeout(40_000) }).catch(async (error) => {
+    await selector.abort().catch(() => {});
+    throw error;
+  });
+}
+
+type CatalogSkill = ReturnType<typeof catalogOf>[number];
+type Field = { name: string; value: string };
+function allowedValues(skill: CatalogSkill, values: Field[]) {
+  const names = new Set(skill.inputs.map(({ name }) => name));
+  return Object.fromEntries(values.filter(({ name, value }) => names.has(name) && value.trim()).map(({ name, value }) => [name, value.trim().slice(0, 4000)]));
+}
+
+export async function selectOwnedSkill(message: string, skills: WhatsAppSkill[], lockedSkillId?: string): Promise<SkillSelection> {
+  const catalog = catalogOf(skills);
+  if (!catalog.length) return { inputs: {} };
+  const query = normalize(message).replace(/^run\s+/, "");
+  const exact = catalog.filter(({ id, title }) => lockedSkillId ? id === lockedSkillId : id === query || normalize(title) === query);
+  if (exact.length > 1) return { inputs: {}, clarification: "More than one skill has that name. Which one did you mean?" };
+  if (exact.length === 1 && (!exact[0].inputs.length || !lockedSkillId)) return { skillId: exact[0].id, inputs: {} };
+
+  const reply = await modelInput({ mode: "selection", message, catalog: lockedSkillId ? exact : catalog, lockedSkillId });
+  const data = v.safeParse(Selection, reply.data.selection?.at(-1));
+  if (!data.success) return { inputs: {}, clarification: "Which saved skill should I use?" };
+  const skill = catalog.find(({ id }) => id === (lockedSkillId ?? data.output.skillId));
+  return skill
+    ? { skillId: skill.id, inputs: allowedValues(skill, data.output.values) }
+    : { inputs: {}, clarification: data.output.clarification.slice(0, 500) || "Which saved skill should I use?" };
+}
+
+export async function respondToWhatsApp(context: ChatContext, skills: WhatsAppSkill[]): Promise<ChatDecision> {
+  const catalog = catalogOf(skills);
+  const reply = await modelInput({ mode: "chat", ...context, catalog });
+  const data = v.safeParse(ChatTurn, reply.data.turn?.at(-1));
+  if (!data.success) throw new Error("Flue did not produce a WhatsApp decision.");
+
+  const turn = data.output;
+  if (turn.kind === "control") return { kind: "control", action: turn.action, text: turn.text.trim().slice(0, 3000) };
+
+  const skill = catalog.find(({ id }) => id === turn.skillId);
+  const request = context.pending?.request
+    ? `${context.pending.request}\n\nUser follow-up: ${context.message}`.slice(-8000)
+    : context.message;
+  const inputs = skill ? {
+    ...(context.pending?.skillId === skill.id ? allowedValues(skill, Object.entries(context.pending.inputs).map(([name, value]) => ({ name, value }))) : {}),
+    ...allowedValues(skill, turn.values),
+  } : {};
+  if (turn.kind === "reply") {
+    return {
+      kind: "reply",
+      text: turn.text.trim().slice(0, 2400) || "How can I help with your saved skills?",
+      clarification: turn.clarify,
+      pending: turn.clarify ? { skillId: skill?.id, request, inputs } : undefined,
+    };
+  }
+  if (!skill) return { kind: "reply", text: "I couldn't find a matching skill in your account. Which saved skill should I use?", clarification: true };
+  if (skill.needsDashboard) return {
+    kind: "reply",
+    text: `This skill uses a sensitive input. Open it in the dashboard to run it securely.${skill.dashboardUrl ? `\n${skill.dashboardUrl}` : ""}`,
+  };
+
+  const recipient = turn.emailRecipient?.trim().slice(0, 200);
+  return {
+    kind: "start", skillId: skill.id, inputs,
+    intent: { request, authorizeEmail: recipient && normalize(request).includes(normalize(recipient)) ? { recipient } : undefined },
+  };
+}

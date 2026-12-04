@@ -53,7 +53,7 @@ async function post(url: string, body?: unknown): Promise<{ ok: boolean; data: R
   }
 }
 
-export default function RunPanel({ procedureId, task }: { procedureId: string; task: TaughtTask }) {
+export default function RunPanel({ procedureId, task, linkedRun }: { procedureId: string; task: TaughtTask; linkedRun?: string }) {
   const [values, setValues] = useState<Record<string, string>>({});
   const [autoApprove, setAutoApprove] = useState(false);
   const [run, setRun] = useState<RunView>();
@@ -64,7 +64,9 @@ export default function RunPanel({ procedureId, task }: { procedureId: string; t
   const [sending, setSending] = useState(false);
   // The request the person already answered. The buttons stay off until the polled run moves on (a new request or another status).
   const [answered, setAnswered] = useState<string>();
-  const logEnd = useRef<HTMLDivElement>(null);
+  const [loadingRun, setLoadingRun] = useState(!!linkedRun);
+  const logBox = useRef<HTMLDivElement>(null);
+  const followingLog = useRef(true);
 
   const active = !!run && !FINISHED.includes(run.status);
 
@@ -74,20 +76,27 @@ export default function RunPanel({ procedureId, task }: { procedureId: string; t
     setError(undefined);
     setAnswered(undefined);
     setValues({});
-    let id: string | null = null;
+    setLoadingRun(false);
+    let id = linkedRun;
     try {
-      id = sessionStorage.getItem(storageKey(procedureId));
+      id ||= sessionStorage.getItem(storageKey(procedureId)) ?? undefined;
     } catch {}
     if (!id) return;
-    let cancelled = false;
-    fetch(`/api/runs/${id}`)
+    setLoadingRun(true);
+    const controller = new AbortController();
+    fetch(`/api/runs/${id}`, { cache: "no-store", signal: controller.signal })
       .then((r) => (r.ok ? r.json() : undefined))
-      .then((v) => !cancelled && v && setRun(v))
-      .catch(() => {});
-    return () => {
-      cancelled = true;
-    };
-  }, [procedureId]);
+      .then((v: RunView | undefined) => {
+        if (controller.signal.aborted) return;
+        if (v?.procedureId === procedureId) setRun(v);
+        else if (linkedRun) setError("This run is no longer available in your account.");
+      })
+      .catch(() => {
+        if (linkedRun && !controller.signal.aborted) setError("Could not load this run. Refresh the page to try again.");
+      })
+      .finally(() => { if (!controller.signal.aborted) setLoadingRun(false); });
+    return () => controller.abort();
+  }, [procedureId, linkedRun]);
 
   // Poll while the run is active; tick the clock.
   const runId = run?.id;
@@ -121,7 +130,7 @@ export default function RunPanel({ procedureId, task }: { procedureId: string; t
   }, [runId, active, procedureId]);
 
   useEffect(() => {
-    logEnd.current?.scrollIntoView?.({ block: "nearest" });
+    if (followingLog.current && logBox.current) logBox.current.scrollTop = logBox.current.scrollHeight;
   }, [run?.events.length]);
 
   const ready = task.inputs.every((i) => i.source === "secret" || (values[i.name] ?? "").trim());
@@ -184,9 +193,13 @@ export default function RunPanel({ procedureId, task }: { procedureId: string; t
     setRun(undefined);
     setError(undefined);
     setAnswered(undefined);
+    followingLog.current = true;
   }
 
   // ---- before a run ----
+  if (loadingRun && !run) {
+    return <div className="card run-panel"><p className="hint" role="status">Loading run…</p></div>;
+  }
   if (!run) {
     return (
       <div className="card run-panel run-setup" data-procedure={procedureId}>
@@ -237,7 +250,7 @@ export default function RunPanel({ procedureId, task }: { procedureId: string; t
     <div className="card run-panel" data-procedure={procedureId}>
       <div className="row">
         <h3 style={{ margin: 0 }} className="grow">
-          AI run <span className={`badge ${TONE[run.status]}`}>{LABEL[run.status]}</span>
+          {run.source === "whatsapp" ? "WhatsApp run" : "AI run"} <span className={`badge ${TONE[run.status]}`}>{LABEL[run.status]}</span>
         </h3>
         <span className="meta">
           {run.model} · {elapsed}
@@ -293,6 +306,7 @@ export default function RunPanel({ procedureId, task }: { procedureId: string; t
       {active && (
         <div className="live">
           {takeOver && <div className="control-banner">You have control. Do what is asked, then tell the AI below.</div>}
+          {!takeOver && run.source === "whatsapp" && <p className="hint">Live browser · View only</p>}
           <div className="viewer">
             <iframe key={liveUrl} src={liveUrl} title="Live browser" allow="clipboard-read; clipboard-write" />
           </div>
@@ -315,7 +329,18 @@ export default function RunPanel({ procedureId, task }: { procedureId: string; t
         </div>
       )}
 
-      <div className="log-box">
+      <h4 className="log-heading">Agent activity</h4>
+      <div
+        className="log-box"
+        ref={logBox}
+        role="region"
+        aria-label="Agent activity"
+        tabIndex={0}
+        onScroll={(event) => {
+          const box = event.currentTarget;
+          followingLog.current = box.scrollHeight - box.scrollTop - box.clientHeight < 24;
+        }}
+      >
         <ul className="log">
           {run.events.map((e) => (
             <li key={e.n}>
@@ -328,7 +353,6 @@ export default function RunPanel({ procedureId, task }: { procedureId: string; t
             </li>
           ))}
         </ul>
-        <div ref={logEnd} />
       </div>
 
       <div className="row" style={{ marginTop: 12, marginBottom: 0 }}>

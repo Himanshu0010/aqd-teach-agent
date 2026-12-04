@@ -1,0 +1,34 @@
+import type { ChatDecision, RunControl, SkillSelection, WhatsAppBackend, WhatsAppRun, WhatsAppSkill, WhatsAppSkillSummary } from "./contracts";
+import { WhatsAppBackendError } from "./contracts";
+
+const endpoint = "http://127.0.0.1:4310/api/internal/whatsapp";
+
+export function createWhatsAppBackend(): WhatsAppBackend {
+  const token = process.env.AQD_WHATSAPP_RPC_TOKEN;
+  if (!token || token.length < 32) throw new Error("The WhatsApp worker needs AQD_WHATSAPP_RPC_TOKEN.");
+
+  async function rpc<T>(op: string, phone: string, args: object = {}): Promise<T> {
+    const response = await fetch(endpoint, {
+      method: "POST",
+      headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
+      body: JSON.stringify({ op, phone, ...args }),
+      redirect: "error",
+      signal: AbortSignal.timeout(op === "startRun" || op === "controlRun" ? 120_000 : 50_000),
+    }).catch(() => undefined);
+    if (!response) throw new WhatsAppBackendError(503, "The Teach Agent service is temporarily unavailable.");
+    const data = await response.json().catch(() => ({}));
+    if (!response.ok) throw new WhatsAppBackendError(response.status, data.error ?? "The Teach Agent service could not complete the request.");
+    return data.result ?? undefined;
+  }
+
+  return {
+    authorize: (phone) => rpc<boolean>("authorize", phone),
+    listSkills: (phone) => rpc<WhatsAppSkillSummary[]>("listSkills", phone),
+    getSkill: (phone, skillId) => rpc<WhatsAppSkill | undefined>("getSkill", phone, { skillId }),
+    selectSkill: (phone, message, skillId) => rpc<SkillSelection>("selectSkill", phone, { message, skillId }),
+    respond: (phone, context) => rpc<ChatDecision>("respond", phone, { context }),
+    startRun: (phone, skillId, inputs, requestId, intent) => rpc<WhatsAppRun>("startRun", phone, { skillId, inputs, requestId, intent }),
+    getRun: (phone, runId) => rpc<WhatsAppRun | undefined>("getRun", phone, { runId }),
+    controlRun: (phone, runId, control: RunControl) => rpc<boolean>("controlRun", phone, { runId, control }),
+  };
+}

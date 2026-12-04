@@ -3,7 +3,18 @@ import { RunInputError, startRun } from "@/lib/runs";
 import { requireUser } from "@/lib/api-auth";
 import { BrowserProfileError } from "@/lib/browser-profile";
 import { isOwner } from "@/lib/ownership";
+import { listWhatsAppRuns } from "@/lib/run-feed";
 import { isSafeId } from "@/lib/store";
+
+export async function GET(req: Request) {
+  const user = await requireUser(req);
+  if (user instanceof Response) return user;
+  const headers = { "cache-control": "no-store" };
+  if (new URL(req.url).searchParams.get("source") !== "whatsapp") {
+    return Response.json({ error: "Specify a supported run source." }, { status: 400, headers });
+  }
+  return Response.json(await listWhatsAppRuns(user.id), { headers });
+}
 
 const strings = (x: unknown): Record<string, string> =>
   x && typeof x === "object" && !Array.isArray(x)

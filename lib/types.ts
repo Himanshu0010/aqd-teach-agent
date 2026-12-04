@@ -42,6 +42,7 @@ export type RunWaiting =
 
 export type RunView = {
   id: string;
+  source?: "whatsapp";
   procedureId: string;
   status: RunStatus;
   model: string;

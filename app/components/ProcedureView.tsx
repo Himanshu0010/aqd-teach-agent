@@ -37,17 +37,19 @@ async function rebuildFromRecording(url: string): Promise<ProcedureDetail> {
 
 export default function ProcedureView({
   id,
+  linkedRun,
   onChanged,
   onDirtyChange,
 }: {
   id: string;
+  linkedRun?: string;
   onChanged?: () => void;
   onDirtyChange?: (dirty: boolean) => void;
 }) {
   const [detail, setDetail] = useState<ProcedureDetail>();
   const [error, setError] = useState<string>();
   const [canRetry, setCanRetry] = useState(false);
-  const [tab, setTab] = useState<Tab>("overview");
+  const [tab, setTab] = useState<Tab>(linkedRun ? "run" : "overview");
   const [editing, setEditing] = useState(false);
   const [saving, setSaving] = useState(false);
   const [saveError, setSaveError] = useState<string>();
@@ -278,7 +280,7 @@ export default function ProcedureView({
       </div>
       <div role="tabpanel" id="skill-panel-run" aria-labelledby="skill-tab-run" hidden={tab !== "run"}>
         {editor.dirty && <p className="notice warn">New runs use the saved skill. <button className="text-button" onClick={() => setTab("file")}>Review your unsaved edits</button></p>}
-        <RunPanel key={version} procedureId={detail.id} task={task} />
+        <RunPanel key={version} procedureId={detail.id} task={task} linkedRun={linkedRun} />
       </div>
     </section>
   );

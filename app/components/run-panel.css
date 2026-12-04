@@ -14,6 +14,7 @@
 @media (prefers-color-scheme: dark) { .run-panel .control-banner { color: #0f1f18; } }
 .run-panel .control-banner + .viewer { border-radius: 0 0 var(--radius) var(--radius); border-top: 0; }
 .run-panel .log-box { max-height: 260px; overflow-y: auto; margin-top: 12px; padding-right: 4px; }
+.run-panel .log-heading { margin: 16px 0 0; font-size: .95rem; }
 .run-panel .log .bad { color: var(--bad); }
 .run-panel .log .detail { grid-column: 2; color: var(--muted); font-size: 13px; overflow-wrap: anywhere; }
 .run-panel .log .kind { font-size: 11px; font-weight: 700; text-transform: uppercase; letter-spacing: .04em; color: var(--muted); margin-right: 6px; }

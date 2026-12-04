@@ -55,6 +55,16 @@ Browser sign-ins are stored in the account’s Steel profile. A site can expire 
 
 Everything for a session is saved under `runs/` (git-ignored): `steps.json`, `narration.*`, `task.json` (the instructions) and `instructions.md`. Finished runs write `runs/run-<id>/run.json` and `final.png`. Sessions taught before the instructions format have `procedure.json`; they are converted on read, shown as "legacy", and can be rebuilt.
 
+## Self-hosting
+
+For a self-hosted deployment, run `npm run build` and `npm start` from the application directory. Set `AQD_RUNS_DIR` to a persistent directory writable by the app user. It holds accounts, browser profile links, teachings, and run files. Keep one app process per data directory because live browser connections are held in memory. Keep the web server on loopback when publishing it through a Cloudflare Tunnel. A Quick Tunnel generates a temporary HTTPS address that can change when the tunnel process restarts.
+
+## WhatsApp
+
+Run `npm run whatsapp` alongside the app on the same host. Give both processes the same random `AQD_WHATSAPP_RPC_TOKEN` and persistent `AQD_RUNS_DIR`. Set `AQD_PUBLIC_URL` to the dashboard’s HTTPS address for browser handoffs. Pair a dedicated bot account in **WhatsApp → Linked devices → Link a device** using the QR image at `$AQD_RUNS_DIR/.whatsapp/qr.png`. Keep the QR image and WhatsApp authentication database private.
+
+Each tester can describe a task in WhatsApp. Flue chooses one of their saved skills, interprets follow-ups, and drafts fields such as an email subject and message from the request. An explicit instruction to send one email authorizes that send when the live browser confirms the matching recipient. Other guarded actions use their usual approvals. Open **WhatsApp runs** in the signed-in dashboard to watch the browser and review the action log. Browser takeovers and skills needing secrets also use the dashboard.
+
 ## Scripts
 
 | Command | What it does |
