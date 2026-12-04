@@ -7,6 +7,7 @@ import makeWASocket, {
   makeCacheableSignalKeyStore,
   normalizeMessageContent,
   proto,
+  toNumber,
   type AuthenticationCreds,
   type AuthenticationState,
   type SignalDataTypeMap,
@@ -68,7 +69,12 @@ export async function incomingWhatsAppText(
   const sameChat = !quoted?.remoteJid || quotedJid === jid
     || (quotedJid && (quotedJid === privateJid(message.key.remoteJidAlt) || phoneFromJid(quotedJid) === phone));
   const quotedId = sameChat ? quoted?.stanzaId : undefined;
-  return { target: { jid, id }, phone, text, ...(quotedId && { quotedId }) };
+  const timestamp = toNumber(message.messageTimestamp);
+  return {
+    target: { jid, id }, phone, text,
+    ...(quotedId && { quotedId }),
+    ...(Number.isSafeInteger(timestamp) && timestamp > 0 && { timestamp }),
+  };
 }
 
 /** An owner-only SQLite store preserves credentials and every Baileys v7 Signal key category. */

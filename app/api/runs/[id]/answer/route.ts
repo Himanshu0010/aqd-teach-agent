@@ -6,8 +6,9 @@ export async function POST(req: Request, ctx: RouteContext<"/api/runs/[id]/answe
   const { id } = await ctx.params;
   const user = await requireOwner(req, "run", id);
   if (user instanceof Response) return user;
-  const body = (await req.json().catch(() => null)) as { text?: unknown } | null;
+  const body = (await req.json().catch(() => null)) as { text?: unknown; checkpoint?: unknown } | null;
   if (typeof body?.text !== "string" || !body.text.trim()) return Response.json({ error: "text is required." }, { status: 400 });
-  if (!(await answer(id, body.text.trim()))) return Response.json({ error: "This run is not waiting for an answer." }, { status: 409 });
+  if (body.checkpoint !== undefined && typeof body.checkpoint !== "string") return Response.json({ error: "Invalid question reference." }, { status: 400 });
+  if (!(await answer(id, body.text.trim(), body.checkpoint))) return Response.json({ error: "This question is no longer current." }, { status: 409 });
   return Response.json({ ok: true });
 }

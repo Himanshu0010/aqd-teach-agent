@@ -12,7 +12,7 @@ export function needsApproval(label: string | undefined | null): boolean {
  * The action a person approved, the page it was approved on (origin + path, see pageKey), and how many counted actions have
  * happened since. It allows one guarded action, on that page.
  */
-export type Approval = { action: string; counted: number; page?: string };
+export type Approval = { action: string; counted: number; page?: string; emailDigest?: string };
 
 /** The page an approval belongs to: origin + path, so query strings and fragments do not matter. */
 export function pageKey(url: string): string {

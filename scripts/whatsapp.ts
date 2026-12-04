@@ -36,12 +36,18 @@ async function main() {
       process.exitCode = 1;
     });
   }
+  try {
+    await bot.ready();
+  } catch {
+    await stop();
+    throw new Error("WhatsApp conversation storage could not be initialized.");
+  }
   process.once("SIGINT", requestStop);
   process.once("SIGTERM", requestStop);
   transport.start();
 }
 
 void main().catch(() => {
-  console.error("WhatsApp worker could not start. Check its authentication storage and backend configuration.");
+  console.error("WhatsApp worker could not start. Check its conversation database, authentication storage, and backend configuration.");
   process.exitCode = 1;
 });

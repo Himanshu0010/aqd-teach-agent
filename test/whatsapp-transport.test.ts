@@ -9,6 +9,7 @@ import { incomingWhatsAppText, openWhatsAppAuth } from "../lib/whatsapp/transpor
 const now = () => ({
   key: { id: "INBOUND-1", remoteJid: "12025550100:2@s.whatsapp.net", fromMe: false },
   message: { extendedTextMessage: { text: " Check the dashboard ", contextInfo: { stanzaId: "QUESTION-1" } } },
+  messageTimestamp: 1796400000,
 }) satisfies WAMessage;
 const unmapped = async () => undefined;
 
@@ -19,7 +20,9 @@ test("only real-time incoming personal texts reach the bot and replies preserve 
     target: { jid: "12025550100@s.whatsapp.net", id: "INBOUND-1" },
     text: "Check the dashboard",
     quotedId: "QUESTION-1",
+    timestamp: 1796400000,
   });
+  assert.equal((await incomingWhatsAppText("notify", { ...message, messageTimestamp: 0 }, unmapped))?.timestamp, undefined);
   assert.equal(await incomingWhatsAppText("append", message, unmapped), undefined);
   assert.equal(await incomingWhatsAppText("notify", { ...message, key: { ...message.key, fromMe: true } }, unmapped), undefined);
   assert.equal(await incomingWhatsAppText("notify", { ...message, key: { ...message.key, fromMe: undefined } }, unmapped), undefined);

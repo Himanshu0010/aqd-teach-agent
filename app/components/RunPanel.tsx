@@ -32,7 +32,7 @@ const clock = (ms: number) => {
 };
 
 /** Identifies one request for a person: the log only grows when the model asks something new, so a repeat ask has a new key. */
-const waitKey = (run: RunView) => (run.waiting ? `${run.waiting.kind}:${run.events.length}` : "");
+const waitKey = (run: RunView) => run.waitingCheckpoint ?? (run.waiting ? `${run.waiting.kind}:${run.events.length}` : "");
 
 const storageKey = (procedureId: string) => `aqd-run:${procedureId}`;
 const remember = (procedureId: string, id?: string) => {
@@ -62,6 +62,9 @@ export default function RunPanel({ procedureId, task, linkedRun }: { procedureId
   const [now, setNow] = useState(() => Date.now());
   const [reply, setReply] = useState("");
   const [sending, setSending] = useState(false);
+  const [handoff, setHandoff] = useState<"takeover" | "resume">();
+  const handoffRequest = useRef(false);
+  const viewVersion = useRef(0);
   // The request the person already answered. The buttons stay off until the polled run moves on (a new request or another status).
   const [answered, setAnswered] = useState<string>();
   const [loadingRun, setLoadingRun] = useState(!!linkedRun);
@@ -104,13 +107,15 @@ export default function RunPanel({ procedureId, task, linkedRun }: { procedureId
     if (!runId || !active) return;
     let stopped = false;
     const poll = async () => {
+      if (handoffRequest.current) return;
+      const version = viewVersion.current;
       try {
-        const r = await fetch(`/api/runs/${runId}`);
-        if (r.ok && !stopped) {
-          setRun(await r.json());
-          setError(undefined); // a poll that works means the last failed action is no longer news
+        const r = await fetch(`/api/runs/${runId}`, { cache: "no-store" });
+        if (r.ok) {
+          const view: RunView = await r.json();
+          if (!stopped && version === viewVersion.current) setRun(view);
         }
-        else if (r.status === 404 && !stopped) {
+        else if (r.status === 404 && !stopped && version === viewVersion.current) {
           setError("The server no longer knows this run (it may have restarted).");
           setRun(undefined);
           remember(procedureId);
@@ -159,7 +164,7 @@ export default function RunPanel({ procedureId, task, linkedRun }: { procedureId
   async function decide(ok: boolean) {
     if (!run || sending || answered === waitKey(run)) return;
     setSending(true);
-    const r = await post(`/api/runs/${run.id}/approve`, { ok });
+    const r = await post(`/api/runs/${run.id}/approve`, { ok, checkpoint: run.waitingCheckpoint });
     setSending(false);
     if (r.ok) {
       setError(undefined);
@@ -170,7 +175,7 @@ export default function RunPanel({ procedureId, task, linkedRun }: { procedureId
   async function send(text: string) {
     if (!run || !text.trim() || sending || answered === waitKey(run)) return;
     setSending(true);
-    const r = await post(`/api/runs/${run.id}/answer`, { text });
+    const r = await post(`/api/runs/${run.id}/answer`, { text, checkpoint: run.waitingCheckpoint });
     setSending(false);
     if (r.ok) {
       setReply("");
@@ -185,6 +190,25 @@ export default function RunPanel({ procedureId, task, linkedRun }: { procedureId
     if (r.ok) {
       setRun(r.data as unknown as RunView);
       setError(undefined);
+    }
+  }
+
+  async function changeControl(action: "takeover" | "resume") {
+    if (!run || handoffRequest.current) return;
+    handoffRequest.current = true;
+    viewVersion.current++;
+    setHandoff(action);
+    setError(undefined);
+    try {
+      const response = await post(`/api/runs/${run.id}/${action}`);
+      if (response.ok) {
+        setRun(response.data as unknown as RunView);
+      } else {
+        setError(String(response.data.error ?? "Could not change browser control."));
+      }
+    } finally {
+      handoffRequest.current = false;
+      setHandoff(undefined);
     }
   }
 
@@ -240,17 +264,19 @@ export default function RunPanel({ procedureId, task, linkedRun }: { procedureId
   }
 
   // ---- a run on screen ----
-  const waiting = run.waiting;
-  const busy = sending || (!!waiting && answered === waitKey(run));
-  const takeOver = waiting?.kind === "person" && waiting.takeOver && !!run.controlUrl;
+  const waiting = run.manualControl || handoff === "takeover" ? undefined : run.waiting;
+  const busy = sending || !!handoff || (!!waiting && answered === waitKey(run));
+  const takeOver = !!run.controlUrl && handoff !== "resume";
   const liveUrl = takeOver ? run.controlUrl! : run.viewerUrl;
+  const pausing = run.manualControl === "pausing" || handoff === "takeover";
+  const statusLabel = takeOver ? "You have control" : pausing ? "Pausing agent" : handoff === "resume" ? "Resuming agent" : LABEL[run.status];
   const elapsed = clock((run.endedAt ?? now) - run.startedAt);
 
   return (
     <div className="card run-panel" data-procedure={procedureId}>
       <div className="row">
         <h3 style={{ margin: 0 }} className="grow">
-          {run.source === "whatsapp" ? "WhatsApp run" : "AI run"} <span className={`badge ${TONE[run.status]}`}>{LABEL[run.status]}</span>
+          {run.source === "whatsapp" ? "WhatsApp run" : "Agent run"} <span className={`badge ${TONE[run.status]}`}>{statusLabel}</span>
         </h3>
         <span className="meta">
           {run.model} · {elapsed}
@@ -261,18 +287,27 @@ export default function RunPanel({ procedureId, task, linkedRun }: { procedureId
 
       {waiting?.kind === "approval" && (
         <div className="approval">
-          <p>
-            <strong>Approve this?</strong>
-            <br />
-            {waiting.action}
-          </p>
-          <p className="target">{waiting.reason}</p>
+          {waiting.draft ? (
+            <>
+              <p><strong>The agent drafted an email</strong></p>
+              <dl className="draft-details">
+                <dt>To</dt><dd>{waiting.draft.to}</dd>
+                <dt>Subject</dt><dd>{waiting.draft.subject}</dd>
+                <dt>Message</dt><dd>{waiting.draft.body}</dd>
+              </dl>
+            </>
+          ) : (
+            <>
+              <p><strong>Approve this?</strong><br />{waiting.action}</p>
+              <p className="target">{waiting.reason}</p>
+            </>
+          )}
           <div className="row" style={{ marginBottom: 0 }}>
             <button className="btn" onClick={() => decide(true)} disabled={busy}>
-              Approve
+              {waiting.draft ? "Send email" : "Approve"}
             </button>
             <button className="btn secondary" onClick={() => decide(false)} disabled={busy}>
-              Decline
+              {waiting.draft ? "Don't send" : "Decline"}
             </button>
           </div>
         </div>
@@ -281,32 +316,37 @@ export default function RunPanel({ procedureId, task, linkedRun }: { procedureId
       {waiting?.kind === "person" && (
         <div className="ask">
           <p>
-            <strong>The AI asks:</strong> {waiting.question}
+            <strong>The agent asks:</strong> {waiting.question}
           </p>
-          <input
+          {!waiting.takeOver && <input
             className="input"
             value={reply}
             placeholder="Your answer"
             onChange={(e) => setReply(e.target.value)}
             onKeyDown={(e) => e.key === "Enter" && send(reply)}
-          />
-          <div className="row" style={{ marginBottom: 0 }}>
-            <button className="btn" onClick={() => send(reply)} disabled={busy || !reply.trim()}>
-              Send answer
-            </button>
-            {waiting.takeOver && (
-              <button className="btn secondary" onClick={() => send("Done, I finished that in the browser.")} disabled={busy}>
-                I&apos;ve done it — continue
+          />}
+          {!waiting.takeOver && (
+            <div className="row" style={{ marginBottom: 0 }}>
+              <button className="btn" onClick={() => send(reply)} disabled={busy || !reply.trim()}>
+                Send answer
               </button>
-            )}
-          </div>
+            </div>
+          )}
         </div>
       )}
 
       {active && (
         <div className="live">
-          {takeOver && <div className="control-banner">You have control. Do what is asked, then tell the AI below.</div>}
-          {!takeOver && run.source === "whatsapp" && <p className="hint">Live browser · View only</p>}
+          <div className="browser-toolbar">
+            <span role="status">{takeOver ? "You control this browser." : pausing ? "Waiting for the current action to finish." : "Live browser · View only"}</span>
+            {takeOver ? (
+              <button className="btn" onClick={() => changeControl("resume")}>Resume agent</button>
+            ) : (
+              <button className="btn secondary" onClick={() => changeControl("takeover")} disabled={busy || pausing || run.status === "starting"}>
+                {pausing ? "Taking over…" : handoff === "resume" ? "Resuming agent…" : "Take over"}
+              </button>
+            )}
+          </div>
           <div className="viewer">
             <iframe key={liveUrl} src={liveUrl} title="Live browser" allow="clipboard-read; clipboard-write" />
           </div>
@@ -357,7 +397,7 @@ export default function RunPanel({ procedureId, task, linkedRun }: { procedureId
 
       <div className="row" style={{ marginTop: 12, marginBottom: 0 }}>
         {active ? (
-          <button className="btn danger" onClick={stop}>
+          <button className="btn danger" onClick={stop} disabled={!!handoff}>
             Stop
           </button>
         ) : (

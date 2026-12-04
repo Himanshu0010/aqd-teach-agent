@@ -6,6 +6,7 @@ import { BrowserProfileError } from "../browser-profile";
 import { isOwner } from "../ownership";
 import { getProcedure, listProcedures } from "../procedures";
 import { answer, approve, getRunView, RunInputError, startRun, stopRun } from "../runs";
+import { runWaitingCheckpoint } from "../run-state";
 import { replaceFile } from "../skills";
 import { RUNS_DIR } from "../store";
 import type { ProcedureDetail, RunView } from "../types";
@@ -38,10 +39,9 @@ function skillView({ id, task }: ProcedureDetail): WhatsAppSkill {
 
 function runView(run: RunView): WhatsAppRun {
   const wait = run.waiting;
-  const marker = wait && run.events.findLast(({ tool }) => tool === (wait.kind === "approval" ? "request_approval" : "ask_person"));
   return {
     id: run.id, skillId: run.procedureId, status: run.status, waiting: wait,
-    checkpoint: wait ? String(marker?.n ?? run.events.length) : undefined,
+    checkpoint: runWaitingCheckpoint(run),
     summary: run.summary,
     error: run.error ? "The skill encountered a browser or model error. Open the dashboard for details." : undefined,
     dashboardUrl: dashboardUrl(run.procedureId, run.id),
@@ -140,8 +140,8 @@ export const whatsappServer: WhatsAppBackend = {
     if (!current.checkpoint || control.checkpoint !== current.checkpoint) return false;
     if (control.action === "answer") {
       if (run.waiting?.kind !== "person" || run.waiting.takeOver) return false;
-      return answer(runId, control.text);
+      return answer(runId, control.text, control.checkpoint);
     }
-    return approve(runId, control.action === "approve");
+    return approve(runId, control.action === "approve", control.checkpoint);
   },
 };

@@ -284,7 +284,7 @@ export default function TeachPanel({
             <h2>{phase === "starting" ? "Opening your browser…" : "Saving your teaching…"}</h2>
             <p>
               {phase === "compiling"
-                ? "Your recorded steps are being turned into a Flue skill."
+                ? "The agent is turning your recording into a reusable skill."
                 : slowStart ? "Your browser is taking a little longer to open. Keep this page open while it connects." : "Your live browser will appear here when it connects."}
             </p>
           </div>

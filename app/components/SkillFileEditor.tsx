@@ -167,7 +167,7 @@ export default function SkillFileEditor({
       </form>
 
       <aside className={styles.editorHelp} id="skill-file-help">
-        <h2>Edit the Flue skill</h2>
+        <h2>Edit the agent skill</h2>
         <p>Update the description and Markdown instructions. Keep the generated <code>name</code> in the file header.</p>
         <p>Future runs use the saved file. Change inputs and required approvals in <button className="text-button" onClick={onSettings}>task settings</button>.</p>
       </aside>

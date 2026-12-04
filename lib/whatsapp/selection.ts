@@ -86,6 +86,6 @@ export async function respondToWhatsApp(context: ChatContext, skills: WhatsAppSk
   const recipient = turn.emailRecipient?.trim().slice(0, 200);
   return {
     kind: "start", skillId: skill.id, inputs,
-    intent: { request, authorizeEmail: recipient && normalize(request).includes(normalize(recipient)) ? { recipient } : undefined },
+    intent: { request, emailRecipient: recipient && normalize(request).includes(normalize(recipient)) ? recipient : undefined },
   };
 }

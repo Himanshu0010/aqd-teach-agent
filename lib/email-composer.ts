@@ -1,6 +1,11 @@
 import type { Locator } from "playwright-core";
+import { createHash } from "node:crypto";
 
-export type Composer = { address: string; display: string };
+export type Composer = { address: string; subject: string; body: string };
+
+export function emailDraftDigest(url: string, draft: Pick<Composer, "address" | "subject" | "body">) {
+  return createHash("sha256").update(JSON.stringify([url, draft.address, draft.subject, draft.body])).digest("hex");
+}
 
 export async function readEmailComposer(button: Locator): Promise<Composer | undefined> {
   return button.evaluate((node) => {
@@ -24,8 +29,11 @@ export async function readEmailComposer(button: Locator): Promise<Composer | und
     for (let level = 0; container && level < 14; level++, container = container.parentElement) {
       if (container === document.body || container === document.documentElement) break;
       const fields = Array.from(container.querySelectorAll<HTMLElement>("input, textarea, [contenteditable='true'], [role='textbox']")).filter(visible);
-      if (!fields.some((el) => subject.test(name(el)) && value(el).trim())) continue;
-      if (!fields.some((el) => (el.tagName === "TEXTAREA" || el.isContentEditable || message.test(name(el))) && !subject.test(name(el)) && !recipients.test(name(el)) && value(el).trim())) continue;
+      const subjectField = fields.find((el) => subject.test(name(el)) && value(el).trim());
+      if (!subjectField) continue;
+      const bodyField = fields.find((el) => (el.tagName === "TEXTAREA" || el.isContentEditable || message.test(name(el)))
+        && !subject.test(name(el)) && !recipients.test(name(el)) && value(el).trim());
+      if (!bodyField) continue;
 
       const to = fields.filter((el) => recipients.test(name(el)) && !copies.test(name(el)));
       if (!to.length || fields.some((el) => copies.test(name(el)) && value(el).trim())) return undefined;
@@ -37,7 +45,9 @@ export async function readEmailComposer(button: Locator): Promise<Composer | und
         }
       }
       const addresses = [...new Set(details.flatMap((text) => (text.match(emailRE) ?? []).map((address) => address.toLowerCase())))];
-      return addresses.length === 1 ? { address: addresses[0], display: details.join(" ").slice(0, 2000) } : undefined;
+      if (addresses.length !== 1 || container.querySelector("input[type=file]") &&
+        Array.from(container.querySelectorAll<HTMLInputElement>("input[type=file]")).some((input) => input.files?.length)) return undefined;
+      return { address: addresses[0], subject: value(subjectField), body: value(bodyField) };
     }
     return undefined;
   }, undefined, { timeout: 3500 }).catch(() => undefined);

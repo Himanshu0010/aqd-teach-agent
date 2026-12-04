@@ -37,7 +37,7 @@ export const FINISHED: RunStatus[] = ["succeeded", "failed", "stopped", "error"]
 export type RunEvent = { n: number; at: number; kind: "action" | "note" | "approval" | "person" | "finish" | "error"; tool: string; text: string; ok: boolean; detail?: string };
 
 export type RunWaiting =
-  | { kind: "approval"; action: string; reason: string }
+  | { kind: "approval"; action: string; reason: string; draft?: { to: string; subject: string; body: string } }
   | { kind: "person"; question: string; takeOver: boolean };
 
 export type RunView = {
@@ -48,10 +48,13 @@ export type RunView = {
   model: string;
   /** Watch-only live view. */
   viewerUrl: string;
-  /** Interactive live view; set only while waiting for a person to take over. */
+  /** Interactive live view while the person has control. */
   controlUrl?: string;
+  /** Exposes an owner-initiated pause and eventual handoff without changing the pending task status. */
+  manualControl?: "pausing" | "active";
   events: RunEvent[];
   waiting?: RunWaiting;
+  waitingCheckpoint?: string;
   summary?: string;
   startedAt: number;
   endedAt?: number;

@@ -90,7 +90,7 @@ async function fixture() {
     return bot;
   }
   async function close() {
-    for (const bot of bots) bot.close();
+    await Promise.all(bots.map((bot) => bot.close()));
     await delay(25);
     await rm(directory, { recursive: true, force: true });
   }
@@ -186,7 +186,7 @@ test("refuses secret inputs and resumes a run after restart or disconnected deli
     assert.equal(f.calls.length, 0);
     await bot.handle(message("run Check shipping status", "launch"));
     await until(() => f.calls.length === 1 && f.reactions.some((row) => row.id === "launch" && row.emoji === "⏳"));
-    bot.close();
+    await bot.close();
     f.state.run = { ...baseRun, status: "succeeded", summary: "Restored successfully." };
     f.state.connected = false;
     const restored = f.makeBot();
@@ -218,7 +218,7 @@ test("a definitive launch failure gets a warning reaction and a clear reply", as
   }
 });
 
-test("accepts Flue-drafted email fields and keeps the request and recipient permission", async () => {
+test("accepts Flue-drafted email fields and passes the requested recipient", async () => {
   const f = await fixture();
   try {
     const request = "Email the clerk to ask whether case 123's filing was received.";
@@ -241,7 +241,7 @@ test("accepts Flue-drafted email fields and keeps the request and recipient perm
           question: "Could you please confirm whether the filing for case 123 was received?",
           unrelated: "Ignore me",
         },
-        intent: { request, authorizeEmail: { recipient: "the clerk" } },
+        intent: { request, emailRecipient: "the clerk" },
       };
     });
     await f.makeBot().handle(message(request, "clerk-request"));
@@ -250,8 +250,62 @@ test("accepts Flue-drafted email fields and keeps the request and recipient perm
       subject: "Filing receipt confirmation for case 123",
       question: "Could you please confirm whether the filing for case 123 was received?",
     });
-    assert.deepEqual(f.calls[0].intent, { request, authorizeEmail: { recipient: "the clerk" } });
+    assert.deepEqual(f.calls[0].intent, { request, emailRecipient: "the clerk" });
     assert.equal(f.log.length, 0, "the user is neither asked to draft copy nor sent a start notification");
+  } finally {
+    await f.close();
+  }
+});
+
+test("shows the actual email draft and accepts WhatsApp choices only for the delivered checkpoint", async () => {
+  const f = await fixture();
+  const draft = { to: "clerk@example.com", subject: "Filing received?", body: "Could you confirm receipt of the filing for case 123?" };
+  const waiting = (checkpoint: string, body = draft.body): WhatsAppRun => ({
+    ...baseRun,
+    status: "waiting_approval",
+    checkpoint,
+    waiting: { kind: "approval", action: "Send email", reason: "Check the draft", draft: { ...draft, body } },
+  });
+  try {
+    const bot = f.makeBot();
+    await bot.handle(message("Email the clerk about case 123", "draft-request"));
+    await until(() => f.calls.length === 1);
+    f.state.connected = false;
+    f.state.run = waiting("draft-1");
+    await bot.handle(message("yes", "before-delivery"));
+    assert.equal(f.controls.length, 0);
+
+    f.state.connected = true;
+    await until(() => f.log.some(({ text }) => text.includes("I drafted this email.")));
+    const prompt = f.log.find(({ text }) => text.includes("I drafted this email."))!;
+    assert.match(prompt.text, /To: clerk@example\.com\nSubject: Filing received\?/);
+    assert.ok(prompt.text.includes(draft.body));
+    assert.match(prompt.text, /\*YES\* to send or \*NO\* to keep it unsent/);
+    assert.match(prompt.text, /1 — Approve and send/);
+    await bot.handle(message("yes", "stale", first, "previous-prompt"));
+    assert.equal(f.controls.length, 0);
+    await bot.handle({ ...message("yes", "provider-delayed"), timestamp: Math.floor(Date.now() / 1000) - 60 });
+    assert.equal(f.controls.length, 0);
+    await bot.handle(message("YES", "yes", first, prompt.id));
+    assert.deepEqual(f.controls[0].control, { action: "approve", checkpoint: "draft-1" });
+
+    f.state.run = waiting("draft-2", "Clarification in the updated draft.");
+    await until(() => f.log.some(({ text }) => text.includes("Clarification in the updated draft.")));
+    await bot.handle(message("2", "no"));
+    assert.deepEqual(f.controls[1].control, { action: "decline", checkpoint: "draft-2" });
+    assert.equal(f.log.at(-1)?.text, "I won’t send this draft.");
+
+    f.state.run = waiting("draft-3", "The reviewed draft is ready.");
+    await until(() => f.log.some(({ text }) => text.includes("The reviewed draft is ready.")));
+    await bot.handle(message("1 approve to send", "numbered-approve"));
+    assert.deepEqual(f.controls[2].control, { action: "approve", checkpoint: "draft-3" });
+    assert.equal(f.log.at(-1)?.text, "I’ll send the email.");
+
+    f.state.run = waiting("draft-4", "x".repeat(3600));
+    await until(() => f.log.some(({ text }) => text.includes("review the full draft")));
+    await bot.handle(message("yes", "truncated-preview"));
+    assert.equal(f.controls.length, 3);
+    assert.match(f.log.at(-1)?.text || "", /review the full draft/);
   } finally {
     await f.close();
   }
