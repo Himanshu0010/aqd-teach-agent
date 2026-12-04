@@ -34,7 +34,7 @@ What you see during a run: the live view of the browser (watch only), a log of e
 
 - **Approvals.** Before anything that submits, pays, sends, signs or deletes, the run stops and shows **Approve / Decline**. Auto-approve is off unless you tick it.
 - **Take over.** When a website requires a new sign-in, CAPTCHA, or verification code, the agent can give you control. Complete the step in the live browser, then click **I’ve done it**. Steel saves the updated profile when the run closes.
-- **Stop** ends the run at any time. The browser closes when a run ends. Its summary, final URL and final screenshot remain available.
+- Select **End browser session** above the live browser to stop the run. The browser closes when a run ends. Its summary, final URL and final screenshot remain available.
 
 Steel's practice login works for a first try: `https://steel.dev/practice/login`, user `tomsmith`, password `SuperSecretPassword!`.
 
