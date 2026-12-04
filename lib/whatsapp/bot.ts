@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import path from "node:path";
 import { RUNS_DIR } from "../store";
 import { FINISHED } from "../types";
-import { chatStore, type ChatState } from "./chat-store";
+import { chatStore, type ActiveRun, type ChatState } from "./chat-store";
 import {
   WhatsAppBackendError,
   type ChatContext,
@@ -28,20 +28,12 @@ const VALID_PHONE = /^\+[1-9]\d{1,14}$/;
 const CREDENTIAL = /\b(passwords?|passcodes?|otp|pin|one[- ]time (?:code|password)|(?:security|verification|authenticator) code|api key)\b/i;
 const CREDENTIAL_ASSIGNMENT = /\b(?:password|passcode|otp|pin|one[- ]time (?:code|password)|(?:security|verification|authenticator) code|api key)\s*(?:[:=]|is\b)\s*\S/i;
 const errorMessage = "I couldn’t complete that request. Please try again.";
-const normalize = (value: string) => value.trim().replace(/\s+/g, " ").toLocaleLowerCase();
 const targetKey = (target: MessageTarget) => JSON.stringify([target.jid, target.id]);
 const digest = (value: string) => createHash("sha256").update(value).digest("hex");
 const limit = (value: string, size: number) => value.replaceAll("\0", "").trim().slice(0, size);
 const deliveryId = (target: MessageTarget, purpose: string) => digest(JSON.stringify([target.jid, target.id, purpose])).slice(0, 32).toUpperCase();
 const runRequestId = (message: IncomingMessage) => digest(JSON.stringify([message.phone, message.target.id])).slice(0, 32);
-const checkpointCode = (run: WhatsAppRun) => digest(JSON.stringify([run.id, run.checkpoint])).slice(0, 6).toUpperCase();
 const dashboard = (url?: string) => url ? `\n${url}` : "";
-
-function draftApprovalChoice(text: string): "approve" | "decline" | undefined {
-  const choice = normalize(text).replace(/[.!]$/, "");
-  if (/^(?:yes|1(?: approve(?: (?:and )?(?:to )?send)?)?)$/.test(choice)) return "approve";
-  if (/^(?:no|2(?: decline)?)$/.test(choice)) return "decline";
-}
 
 function recognizedInputs(skill: WhatsAppSkill, inputs: Record<string, string>) {
   return Object.fromEntries(
@@ -52,35 +44,36 @@ function recognizedInputs(skill: WhatsAppSkill, inputs: Record<string, string>) 
   );
 }
 
-function draftPreview(run: WhatsAppRun) {
-  if (run.waiting?.kind !== "approval" || !run.waiting.draft) return undefined;
-  const { to, subject, body } = run.waiting.draft;
-  const preview = [
-    "I drafted this email.",
-    `To: ${to}\nSubject: ${subject}`,
-    body,
-    "Reply *YES* to send or *NO* to keep it unsent.\n1 — Approve and send\n2 — Don’t send",
-  ].join("\n\n").replaceAll("\0", "");
+function approvalPreview(run: WhatsAppRun) {
+  if (run.waiting?.kind !== "approval") return undefined;
+  const { action, reason, draft } = run.waiting;
+  const details = draft
+    ? [action, `To: ${draft.to}\nSubject: ${draft.subject}`, draft.body]
+    : [action, reason];
+  const preview = ["*Approval needed*", ...details, "Tell me whether to proceed or what to change.\n1 — Proceed\n2 — Decline"]
+    .filter(Boolean).join("\n\n").replaceAll("\0", "");
   return preview.length <= REPLY_LIMIT ? preview : undefined;
 }
 
 function waitingText(run: WhatsAppRun) {
   if (!run.waiting || !run.checkpoint) return undefined;
-  const code = checkpointCode(run);
   if (run.waiting.kind === "approval") {
-    if (run.waiting.draft) return draftPreview(run)
-      ?? `I drafted an email. Open the dashboard to review the full draft and choose whether to send it.${dashboard(run.dashboardUrl)}`;
-    return [
-      `*Approval needed*\n${limit(run.waiting.action, 600)}`,
-      run.waiting.reason ? limit(run.waiting.reason, 700) : "",
-      `Reply *approve ${code}* or *decline ${code}*.`,
-    ].filter(Boolean).join("\n\n");
+    return approvalPreview(run) ?? `Open the dashboard to review the full action before deciding.${dashboard(run.dashboardUrl)}`;
   }
   const { question, takeOver } = run.waiting;
   if (takeOver || CREDENTIAL.test(question)) {
     return `*Your help is needed in the browser*\nOpen the Teach Agent dashboard to complete the requested step and continue the run.${dashboard(run.dashboardUrl)}`;
   }
   return limit(question || "The agent needs your input.", 800);
+}
+
+function deliveredApproval(active: ActiveRun | undefined, run: WhatsAppRun | undefined, message: IncomingMessage, receivedAt: number) {
+  const prompt = active?.phase === "running" && active.prompt;
+  if (!prompt || !run?.checkpoint || prompt.checkpoint !== run.checkpoint || !prompt.messageId || prompt.sentAt === undefined) return undefined;
+  if (receivedAt < prompt.sentAt || (message.timestamp !== undefined && message.timestamp < Math.floor(prompt.sentAt / 1000))) return undefined;
+  if (message.quotedId && message.quotedId !== prompt.messageId) return undefined;
+  if (!prompt.approvalPrompt || prompt.approvalPrompt !== approvalPreview(run)) return undefined;
+  return prompt;
 }
 
 function needsSensitiveInput(skill: WhatsAppSkill) {
@@ -204,11 +197,12 @@ export function createWhatsAppBot(backend: WhatsAppBackend, {
       return finish(state, `*${status}: ${limit(active.title, 150)}*${run.summary || run.error ? `\n\n${limit(run.summary || run.error || "", 3000)}` : ""}`, success ? "✅" : "⚠️");
     }
     const notice = waitingText(run);
-    if (!notice || !run.checkpoint || active.prompt?.checkpoint === run.checkpoint) return;
-    const messageId = await messenger.reply(active.target, notice, deliveryId(active.target, run.checkpoint));
-    if (run.waiting?.kind === "approval" && run.waiting.draft && !messageId) throw new Error("Draft prompt delivery was not confirmed.");
+    const preview = approvalPreview(run);
+    if (!notice || !run.checkpoint || (active.prompt?.checkpoint === run.checkpoint && active.prompt.approvalPrompt === preview)) return;
+    const messageId = await messenger.reply(active.target, notice, deliveryId(active.target, preview ? `${run.checkpoint}:${digest(preview)}` : run.checkpoint));
+    if (preview && !messageId) throw new Error("Approval prompt delivery was not confirmed.");
     const sentAt = Date.now();
-    active.prompt = { checkpoint: run.checkpoint, messageId, sentAt };
+    active.prompt = { checkpoint: run.checkpoint, messageId, sentAt, approvalPrompt: preview };
     await stateStore.save(state, remember(state, sentAt, { role: "assistant", text: notice }));
   }
 
@@ -376,20 +370,17 @@ export function createWhatsAppBot(backend: WhatsAppBackend, {
         }
         control = { action: "answer", checkpoint, text: answer };
       } else {
-        const quoted = message.quotedId && message.quotedId === active.prompt.messageId;
         if (waiting.kind !== "approval") return conversationalReply(state, message, waitingText(run)!, "❓");
-        if (waiting.draft) {
-          const choice = draftApprovalChoice(message.text);
-          const sentAt = active.prompt.sentAt;
-          const delayed = sentAt !== undefined && !!message.timestamp && Math.floor(message.timestamp) < Math.floor(sentAt / 1000);
-          if (!draftPreview(run) || !active.prompt.messageId || sentAt === undefined || receivedAt < sentAt || delayed
-            || (message.quotedId && !quoted) || choice !== decision.action) {
-            return conversationalReply(state, message, waitingText(run)!, "❓");
-          }
-        } else if (!quoted && !new RegExp(`\\b${checkpointCode(run)}\\b`, "i").test(message.text)) {
+        if (!deliveredApproval(active, run, message, receivedAt)) {
           return conversationalReply(state, message, waitingText(run)!, "❓");
         }
-        control = { action: decision.action, checkpoint };
+        if (decision.action === "revise") {
+          const revision = limit(decision.text ?? "", 2000);
+          if (!revision || CREDENTIAL_ASSIGNMENT.test(revision)) return conversationalReply(state, message, waitingText(run)!, "❓");
+          control = { action: "revise", checkpoint, text: revision };
+        } else {
+          control = { action: decision.action, checkpoint };
+        }
       }
     }
 
@@ -399,6 +390,7 @@ export function createWhatsAppBot(backend: WhatsAppBackend, {
     const confirmations = {
       approve: run.waiting?.kind === "approval" && run.waiting.draft ? "I’ll send the email." : "Approved. The run will continue.",
       decline: run.waiting?.kind === "approval" && run.waiting.draft ? "I won’t send this draft." : "Declined. I’ll send the result here.",
+      revise: "I passed your changes to the agent for a new review.",
       answer: "I passed your update to the agent.",
       stop: "I’ve asked the agent to stop. I’ll send its final status here.",
     };
@@ -417,6 +409,7 @@ export function createWhatsAppBot(backend: WhatsAppBackend, {
       return openSecurely(state, message, run?.dashboardUrl);
     }
     const history = recentHistory(state, receivedAt);
+    const approval = deliveredApproval(active, run, message, receivedAt);
     const context: ChatContext = {
       message: text,
       history,
@@ -425,25 +418,15 @@ export function createWhatsAppBot(backend: WhatsAppBackend, {
         title: active.title,
         status: run?.status ?? (active.phase === "starting" ? "starting" : "running"),
         waiting: browserOnly ? { kind: "person", question: "The user needs to complete a step in the browser.", takeOver: true } : waiting,
-        approvalCode: run?.checkpoint && waiting?.kind === "approval" && !waiting.draft ? checkpointCode(run) : undefined,
+        promptDelivered: Boolean(approval),
+        approvalPrompt: approval?.approvalPrompt,
         dashboardUrl: run?.dashboardUrl,
         quotesPrompt: !!(active.phase === "running" && run?.checkpoint && active.prompt?.checkpoint === run.checkpoint && message.quotedId && message.quotedId === active.prompt.messageId),
       },
     };
     await stateStore.save(state, remember(state, receivedAt, { role: "user", text }));
 
-    const draftChoice = waiting?.kind === "approval" && waiting.draft && draftApprovalChoice(text);
-    if (draftChoice) return controlActive(state, message, { kind: "control", action: draftChoice }, run, receivedAt);
-
-    let decision: ChatDecision;
-    try {
-      decision = await backend.respond(state.phone, context);
-    } catch (error) {
-      if (normalize(text) === "status" && active) {
-        return conversationalReply(state, message, (run && waitingText(run)) ?? `I’m working on *${limit(active.title, 150)}*.${dashboard(run?.dashboardUrl)}`);
-      }
-      throw error;
-    }
+    const decision = await backend.respond(state.phone, context);
 
     if (decision.kind === "start") {
       return prepareRun(state, message, decision, pending?.request ?? text, receivedAt);

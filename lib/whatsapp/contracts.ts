@@ -39,7 +39,9 @@ export type ChatContext = {
     title: string;
     status: RunStatus;
     waiting?: RunWaiting;
-    approvalCode?: string;
+    /** This message arrived after delivery of the current, complete approval prompt. */
+    promptDelivered?: boolean;
+    approvalPrompt?: string;
     quotesPrompt?: boolean;
     dashboardUrl?: string;
   };
@@ -48,7 +50,7 @@ export type ChatContext = {
 export type ChatDecision =
   | { kind: "reply"; text: string; clarification?: boolean; pending?: ChatContext["pending"] }
   | { kind: "start"; skillId: string; inputs: Record<string, string>; intent: WhatsAppIntent }
-  | { kind: "control"; action: "approve" | "decline" | "answer" | "stop"; text?: string };
+  | { kind: "control"; action: "approve" | "decline" | "answer" | "revise" | "stop"; text?: string };
 
 export type WhatsAppRun = {
   id: string;
@@ -65,6 +67,7 @@ export type WhatsAppRun = {
 export type RunControl =
   | { action: "approve" | "decline"; checkpoint: string }
   | { action: "answer"; checkpoint: string; text: string }
+  | { action: "revise"; checkpoint: string; text: string }
   | { action: "stop" };
 
 export type WhatsAppBackend = {

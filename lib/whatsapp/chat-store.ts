@@ -14,7 +14,7 @@ type RunRequest = {
 
 export type ActiveRun = RunRequest & (
   | { phase: "starting"; inputs: Record<string, string>; intent?: WhatsAppIntent }
-  | { phase: "running"; runId: string; prompt?: { checkpoint: string; messageId?: string; sentAt?: number } }
+  | { phase: "running"; runId: string; prompt?: { checkpoint: string; messageId?: string; sentAt?: number; approvalPrompt?: string } }
   | { phase: "finishing"; text: string; reaction: "✅" | "⚠️"; replied?: true; runId?: string }
 );
 

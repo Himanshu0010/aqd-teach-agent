@@ -347,6 +347,23 @@ export async function approve(runId: string, ok: boolean, checkpoint?: string): 
   return true;
 }
 
+/** Resume preparation with the requested changes and invalidate the pending decision. */
+export async function reviseApproval(runId: string, text: string, checkpoint: string): Promise<boolean> {
+  const run = store.runs.get(runId);
+  if (!run || run.manualControl || run.finalizing || run.waiting?.kind !== "approval" || checkpoint !== runWaitingCheckpoint(run)) return false;
+  const { action } = run.waiting;
+  clearWaiting(run);
+  run.approval = undefined;
+  addEvent(run, { kind: "person", tool: "approval_revision", text: `The person requested a change: ${text}` });
+  await sendSignal(
+    run,
+    "approval_revision",
+    `The person requested changes to the pending action ${JSON.stringify(action)}: ${JSON.stringify(text)}. The previous approval request is closed. Prepare the revised action without executing it. Ask for fresh approval before carrying it out, even if the message also asked you to proceed.`,
+    {},
+  );
+  return true;
+}
+
 /** Give the person's answer to the model. False when the run is not waiting for a person. */
 export async function answer(runId: string, text: string, checkpoint?: string): Promise<boolean> {
   const run = store.runs.get(runId);

@@ -36,17 +36,12 @@ function allowedValues(skill: CatalogSkill, values: Field[]) {
 }
 
 export async function selectOwnedSkill(message: string, skills: WhatsAppSkill[], lockedSkillId?: string): Promise<SkillSelection> {
-  const catalog = catalogOf(skills);
+  const catalog = catalogOf(lockedSkillId ? skills.filter(({ id }) => id === lockedSkillId) : skills);
   if (!catalog.length) return { inputs: {} };
-  const query = normalize(message).replace(/^run\s+/, "");
-  const exact = catalog.filter(({ id, title }) => lockedSkillId ? id === lockedSkillId : id === query || normalize(title) === query);
-  if (exact.length > 1) return { inputs: {}, clarification: "More than one skill has that name. Which one did you mean?" };
-  if (exact.length === 1 && (!exact[0].inputs.length || !lockedSkillId)) return { skillId: exact[0].id, inputs: {} };
-
-  const reply = await modelInput({ mode: "selection", message, catalog: lockedSkillId ? exact : catalog, lockedSkillId });
+  const reply = await modelInput({ mode: "selection", message, catalog, lockedSkillId });
   const data = v.safeParse(Selection, reply.data.selection?.at(-1));
   if (!data.success) return { inputs: {}, clarification: "Which saved skill should I use?" };
-  const skill = catalog.find(({ id }) => id === (lockedSkillId ?? data.output.skillId));
+  const skill = catalog.find(({ id }) => id === data.output.skillId);
   return skill
     ? { skillId: skill.id, inputs: allowedValues(skill, data.output.values) }
     : { inputs: {}, clarification: data.output.clarification.slice(0, 500) || "Which saved skill should I use?" };
@@ -56,10 +51,21 @@ export async function respondToWhatsApp(context: ChatContext, skills: WhatsAppSk
   const catalog = catalogOf(skills);
   const reply = await modelInput({ mode: "chat", ...context, catalog });
   const data = v.safeParse(ChatTurn, reply.data.turn?.at(-1));
-  if (!data.success) throw new Error("Flue did not produce a WhatsApp decision.");
+  if (!data.success) throw new Error("The model did not produce a WhatsApp decision.");
 
   const turn = data.output;
-  if (turn.kind === "control") return { kind: "control", action: turn.action, text: turn.text.trim().slice(0, 3000) };
+  if (turn.kind === "control") {
+    const text = turn.text.trim().slice(0, 3000);
+    if (turn.action === "approve" || turn.action === "decline" || turn.action === "revise") {
+      if (context.run?.waiting?.kind !== "approval" || !context.run.promptDelivered || !context.run.approvalPrompt) {
+        return { kind: "reply", text: "Please wait for the current approval request before replying.", clarification: true };
+      }
+      if (turn.action === "revise" && !text) {
+        return { kind: "reply", text: "What would you like me to change?", clarification: true };
+      }
+    }
+    return { kind: "control", action: turn.action, text };
+  }
 
   const skill = catalog.find(({ id }) => id === turn.skillId);
   const request = context.pending?.request

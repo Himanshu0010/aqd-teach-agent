@@ -65,8 +65,8 @@ test("WhatsApp RPC authenticates its worker, scopes saved skills/runs, and keeps
   assert.doesNotMatch(JSON.stringify(view), /private-viewer|private-control/);
   const result = await call({ op: "controlRun", phone: first, runId: run, control: { action: "approve", checkpoint: "3" } });
   assert.equal((await result.json()).result, false);
-  const selection = await call({ op: "selectSkill", phone: first, message: "Run Find the example page" });
-  assert.equal((await selection.json()).result.skillId, firstSkill);
+  const selection = await call({ op: "selectSkill", phone: first, skillId: secondSkill, message: "Run Find the example page" });
+  assert.deepEqual((await selection.json()).result, { inputs: {} });
   const blocked = await call({ op: "startRun", phone: first, skillId: secondSkill, inputs: {}, requestId: "example-message" });
   assert.equal(blocked.status, 404);
   await saveTask(firstSkill, { ...task, inputs: [{ name: "password", source: "secret", description: "Secret password", example: "" }] });
