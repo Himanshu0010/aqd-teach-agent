@@ -4,8 +4,15 @@ import { useEffect, useRef, useState } from "react";
 import type { TeachStopResult } from "@/lib/types";
 import styles from "./teach-panel.module.css";
 
-type Phase = "idle" | "starting" | "recording" | "compiling";
+type Phase = "idle" | "opening" | "prepared" | "starting" | "recording" | "closing" | "compiling";
 type MicState = "off" | "requesting" | "recording" | "unavailable";
+
+type BrowserSession = {
+  id: string;
+  viewerUrl: string;
+  status: "prepared" | "starting" | "recording";
+  expiresAt: number;
+};
 
 const PRACTICE_URL = "https://steel.dev/practice/login";
 
@@ -50,6 +57,13 @@ function startingUrl(value: string) {
   }
 }
 
+async function readBrowser(response: Response): Promise<BrowserSession | undefined> {
+  if (response.status === 404) return undefined;
+  const data: (BrowserSession & { error?: string }) | null = await response.json().catch(() => null);
+  if (!response.ok || !data?.id || !data.viewerUrl) throw new Error(data?.error ?? "Could not connect to the browser. Try again.");
+  return data;
+}
+
 export default function TeachPanel({
   narrationAvailable,
   onActiveChange,
@@ -61,9 +75,10 @@ export default function TeachPanel({
 }) {
   const [url, setUrl] = useState("");
   const [phase, setPhase] = useState<Phase>("idle");
-  const [viewerUrl, setViewerUrl] = useState<string>();
+  const [browser, setBrowser] = useState<BrowserSession>();
   const [viewerReady, setViewerReady] = useState(false);
   const [slowStart, setSlowStart] = useState(false);
+  const [navigating, setNavigating] = useState(false);
   const [micState, setMicState] = useState<MicState>("off");
   const [error, setError] = useState<string>();
   const [urlError, setUrlError] = useState<string>();
@@ -73,7 +88,7 @@ export default function TeachPanel({
   const recorder = useRef<MediaRecorder>(undefined);
   const mic = useRef<MediaStream>(undefined);
   const chunks = useRef<Blob[]>([]);
-  const pendingStart = useRef<AbortController>(undefined);
+  const pendingBrowser = useRef<AbortController>(undefined);
   const pendingSave = useRef<AbortController>(undefined);
   const active = phase !== "idle";
 
@@ -82,57 +97,191 @@ export default function TeachPanel({
   }, [active, onActiveChange]);
 
   useEffect(() => {
-    if (phase !== "starting") return;
+    if (phase !== "opening") return;
     const timer = window.setTimeout(() => setSlowStart(true), 12_000);
     return () => window.clearTimeout(timer);
   }, [phase]);
 
   useEffect(() => () => {
-    pendingStart.current?.abort();
+    pendingBrowser.current?.abort();
     pendingSave.current?.abort();
     session.current = undefined;
     mic.current?.getTracks().forEach((track) => track.stop());
   }, []);
 
-  async function start() {
-    if (phase !== "idle" || pendingStart.current) return;
+  useEffect(() => {
+    const controller = new AbortController();
+    void fetch("/api/browser", { cache: "no-store", signal: controller.signal }).then(readBrowser).then((existing) => {
+      if (existing && !controller.signal.aborted && !pendingBrowser.current && !session.current) {
+        session.current = existing.id;
+        setBrowser(existing);
+        setPhase(existing.status);
+      }
+    }).catch(() => {});
+    return () => controller.abort();
+  }, []);
+
+  const browserId = browser?.id;
+  useEffect(() => {
+    if (!browserId || (phase !== "prepared" && phase !== "starting" && phase !== "recording")) return;
+    const controller = new AbortController();
+    async function refresh() {
+      if (pendingBrowser.current || session.current !== browserId) return;
+      const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(8_000)]);
+      const response = await fetch(`/api/browser/${browserId}`, { cache: "no-store", signal }).catch(() => undefined);
+      if (signal.aborted || pendingBrowser.current || session.current !== browserId || !response) return;
+      if (response.status === 404) {
+        session.current = undefined;
+        mic.current?.getTracks().forEach((track) => track.stop());
+        mic.current = undefined;
+        recorder.current = undefined;
+        chunks.current = [];
+        setMicState("off");
+        setBrowser(undefined);
+        setPhase("idle");
+        setError(undefined);
+        setNotice(phase === "recording" ? "The recording session ended. Check Your skills for saved steps." : "The browser session ended. Open a new browser to continue.");
+        return;
+      }
+      const current = await readBrowser(response).catch(() => undefined);
+      if (current && !signal.aborted && !pendingBrowser.current && session.current === browserId && current.status !== phase) {
+        setBrowser(current);
+        setPhase(current.status);
+      }
+    }
+    const timer = window.setInterval(() => { void refresh(); }, 10_000);
+    return () => { controller.abort(); window.clearInterval(timer); };
+  }, [browserId, phase]);
+
+  async function openBrowser() {
+    if (phase !== "idle" || pendingBrowser.current) return;
     const target = startingUrl(url);
-    if (!target) {
+    if (url.trim() && !target) {
       setUrlError("Enter a valid website URL, such as https://example.com.");
       urlInput.current?.focus();
       return;
     }
-    setPhase("starting");
-    setUrl(target.href);
+    setPhase("opening");
+    if (target) setUrl(target.href);
     setUrlError(undefined);
     setError(undefined);
     setNotice(undefined);
     setSlowStart(false);
     setViewerReady(false);
     const controller = new AbortController();
-    pendingStart.current = controller;
+    pendingBrowser.current = controller;
     try {
-      const response = await fetch("/api/teach", {
+      const response = await fetch("/api/browser", {
         method: "POST",
         headers: { "content-type": "application/json" },
-        body: JSON.stringify({ startUrl: target.href }),
-        signal: controller.signal,
+        body: JSON.stringify({ startUrl: target?.href }),
+        signal: AbortSignal.any([controller.signal, AbortSignal.timeout(55_000)]),
       });
-      const data = await response.json().catch(() => null);
-      if (!response.ok || !data?.id || !data.viewerUrl) {
-        throw new Error(data?.error ?? "Could not start the browser. Try again.");
-      }
+      const data = await readBrowser(response);
+      if (!data) throw new Error("Could not open the browser. Try again.");
+      controller.signal.throwIfAborted();
       session.current = data.id;
-      setViewerUrl(data.viewerUrl);
+      setBrowser(data);
       setMicState("off");
-      setPhase("recording");
+      setPhase(data.status);
     } catch (e) {
       if (!controller.signal.aborted) {
         setError((e as Error).message);
         setPhase("idle");
       }
     } finally {
-      pendingStart.current = undefined;
+      pendingBrowser.current = undefined;
+    }
+  }
+
+  async function navigate() {
+    const id = session.current;
+    if (phase !== "prepared" || pendingBrowser.current || !id) return;
+    const target = startingUrl(url);
+    if (!target) {
+      setUrlError("Enter a valid website URL, such as https://example.com.");
+      urlInput.current?.focus();
+      return;
+    }
+    const controller = new AbortController();
+    pendingBrowser.current = controller;
+    setNavigating(true);
+    setError(undefined);
+    setUrlError(undefined);
+    try {
+      const response = await fetch(`/api/browser/${id}`, {
+        method: "PATCH",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ startUrl: target.href }),
+        signal: AbortSignal.any([controller.signal, AbortSignal.timeout(45_000)]),
+      });
+      if (!(await readBrowser(response))) throw new Error("The browser session ended. Open a new browser to continue.");
+      if (!controller.signal.aborted) setUrl(target.href);
+    } catch (e) {
+      if (!controller.signal.aborted) setError((e as Error).message);
+    } finally {
+      pendingBrowser.current = undefined;
+      if (!controller.signal.aborted) setNavigating(false);
+    }
+  }
+
+  async function startTeaching() {
+    const id = session.current;
+    if (phase !== "prepared" || pendingBrowser.current || !id) return;
+    const controller = new AbortController();
+    pendingBrowser.current = controller;
+    setPhase("starting");
+    setError(undefined);
+    setUrlError(undefined);
+    try {
+      const response = await fetch("/api/teach", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ browserId: id }),
+        signal: AbortSignal.any([controller.signal, AbortSignal.timeout(50_000)]),
+      });
+      const data = await readBrowser(response);
+      if (!data) throw new Error("The browser session ended. Open a new browser to continue.");
+      controller.signal.throwIfAborted();
+      setBrowser(data);
+      setPhase("recording");
+    } catch (e) {
+      if (!controller.signal.aborted) {
+        setError((e as Error).message);
+        setPhase("prepared");
+      }
+    } finally {
+      pendingBrowser.current = undefined;
+    }
+  }
+
+  async function closeBrowser() {
+    const id = session.current;
+    if (phase !== "prepared" || pendingBrowser.current || !id) return;
+    const controller = new AbortController();
+    pendingBrowser.current = controller;
+    setPhase("closing");
+    setError(undefined);
+    setNotice(undefined);
+    try {
+      const response = await fetch(`/api/browser/${id}`, {
+        method: "DELETE",
+        signal: AbortSignal.any([controller.signal, AbortSignal.timeout(100_000)]),
+      });
+      const data: { profileWarning?: string; error?: string } | null = await response.json().catch(() => null);
+      if (!response.ok && response.status !== 404) throw new Error(data?.error ?? "Could not close the browser. Try again.");
+      controller.signal.throwIfAborted();
+      session.current = undefined;
+      setBrowser(undefined);
+      setNotice(data?.profileWarning);
+      setPhase("idle");
+    } catch (e) {
+      if (!controller.signal.aborted) {
+        setError((e as Error).message);
+        setPhase("prepared");
+      }
+    } finally {
+      pendingBrowser.current = undefined;
     }
   }
 
@@ -168,7 +317,7 @@ export default function TeachPanel({
     if (!id) return;
     session.current = undefined;
     setPhase("compiling");
-    setViewerUrl(undefined);
+    setBrowser(undefined);
     setError(undefined);
     const controller = new AbortController();
     pendingSave.current = controller;
@@ -211,8 +360,8 @@ export default function TeachPanel({
   return (
     <section className={styles.teaching} aria-labelledby="teaching-title">
       <header className={styles.heading}>
-        <h1 id="teaching-title">New teaching</h1>
-        <p>Show the agent a browser task and save it as a reusable skill.</p>
+        <h1 id="teaching-title">Browser</h1>
+        <p>Open a browser to prepare, then record a workflow when you’re ready to teach the agent.</p>
       </header>
       {error && <p className="notice bad" role="alert">{error}</p>}
       {notice && <p className="notice warn" role="status">{notice}</p>}
@@ -221,10 +370,10 @@ export default function TeachPanel({
         <div className={styles.setupGrid}>
           <div className={styles.setupCard}>
             <div className={styles.browserIcon} aria-hidden="true"><span /></div>
-            <h2>Start a browser session</h2>
-            <p>Open the page where your workflow begins. You can sign in inside the live browser.</p>
-            <form className={styles.startForm} noValidate onSubmit={(event) => { event.preventDefault(); void start(); }}>
-              <label htmlFor="teach-url">Starting URL</label>
+            <h2>Open a browser session</h2>
+            <p>Sign in or explore before you record. Choose a website now or open a blank browser.</p>
+            <form className={styles.startForm} noValidate onSubmit={(event) => { event.preventDefault(); void openBrowser(); }}>
+              <label htmlFor="teach-url">Starting URL <span className={styles.optional}>(optional)</span></label>
               <div className={styles.urlRow}>
                 <input
                   ref={urlInput}
@@ -239,9 +388,8 @@ export default function TeachPanel({
                   aria-describedby={urlError ? "teach-url-error" : undefined}
                   onChange={(event) => { setUrl(event.target.value); setUrlError(undefined); }}
                   placeholder="https://portal.example.com"
-                  required
                 />
-                <button className="btn" type="submit" disabled={!url.trim()}>Start teaching <span aria-hidden="true">→</span></button>
+                <button className="btn" type="submit">Open browser <span aria-hidden="true">→</span></button>
               </div>
               {urlError && <p id="teach-url-error" className={styles.fieldError} role="alert">{urlError}</p>}
             </form>
@@ -277,11 +425,11 @@ export default function TeachPanel({
         </div>
       )}
 
-      {(phase === "starting" || phase === "compiling") && (
+      {(phase === "opening" || phase === "compiling") && (
         <div className={styles.progressCard} role="status">
           <span className={styles.spinner} aria-hidden="true" />
           <div>
-            <h2>{phase === "starting" ? "Opening your browser…" : "Saving your teaching…"}</h2>
+            <h2>{phase === "opening" ? "Opening your browser…" : "Saving your teaching…"}</h2>
             <p>
               {phase === "compiling"
                 ? "The agent is turning your recording into a reusable skill."
@@ -291,34 +439,67 @@ export default function TeachPanel({
         </div>
       )}
 
-      {phase === "recording" && viewerUrl && (
+      {browser && (
         <div className={styles.liveCard}>
           <div className={styles.liveToolbar}>
             <div>
               <h2>Live browser</h2>
-              <span className={styles.recording} role="status">
+              <span className={`${styles.recording} ${phase === "recording" ? styles.recordingActive : ""}`} role="status">
                 <span aria-hidden="true" />
-                {micState === "recording" ? "Recording steps and voice" : "Recording browser steps"}
+                {phase === "recording" ? (micState === "recording" ? "Recording steps and voice" : "Recording browser steps")
+                  : phase === "starting" ? "Starting recording…"
+                    : phase === "closing" ? "Closing browser…" : "Recording is off"}
               </span>
             </div>
             <div className={styles.liveActions}>
-              {narrationAvailable && micState !== "recording" && (
-                <button className="btn secondary" onClick={addNarration} disabled={micState === "requesting"}>
-                  {micState === "requesting" ? "Waiting for microphone…" : "Add voice narration"}
-                </button>
+              {phase === "recording" ? (
+                <>
+                  {narrationAvailable && micState !== "recording" && (
+                    <button className="btn secondary" onClick={addNarration} disabled={micState === "requesting"}>
+                      {micState === "requesting" ? "Waiting for microphone…" : "Add voice narration"}
+                    </button>
+                  )}
+                  <button className="btn" onClick={stop}>Stop and save</button>
+                </>
+              ) : (
+                <>
+                  <button className="btn secondary" onClick={closeBrowser} disabled={phase !== "prepared" || navigating}>Close browser</button>
+                  <button className="btn" onClick={startTeaching} disabled={phase !== "prepared" || navigating}>Start teaching</button>
+                </>
               )}
-              <button className="btn" onClick={stop}>Stop and save</button>
             </div>
           </div>
+
           {micState === "unavailable" && <p className="notice warn" role="status">Microphone access was unavailable. Browser steps are still being recorded.</p>}
+
           <div className={styles.viewerBar}>
-            <span>Started at {startingUrl(url)?.host}</span>
-            <a href={viewerUrl} target="_blank" rel="noreferrer">Open in new tab <span aria-hidden="true">↗</span></a>
+            {phase === "prepared" ? (
+              <form className={styles.addressForm} noValidate onSubmit={(event) => { event.preventDefault(); void navigate(); }}>
+                <label htmlFor="browser-website">Website</label>
+                <input
+                  id="browser-website"
+                  ref={urlInput}
+                  className="input"
+                  type="url"
+                  inputMode="url"
+                  autoCapitalize="none"
+                  spellCheck={false}
+                  aria-invalid={!!urlError}
+                  aria-describedby={urlError ? "browser-url-error" : undefined}
+                  placeholder="https://example.com"
+                  value={url}
+                  onChange={(event) => { setUrl(event.target.value); setUrlError(undefined); }}
+                />
+                <button className="btn secondary compact" type="submit" disabled={!url.trim() || navigating}>{navigating ? "Opening…" : "Go"}</button>
+              </form>
+            ) : <span>Live session</span>}
+            <a href={browser.viewerUrl} target="_blank" rel="noreferrer">Open in new tab <span aria-hidden="true">↗</span></a>
           </div>
+          {urlError && phase === "prepared" && <p id="browser-url-error" className={styles.fieldError} role="alert">{urlError}</p>}
           <div className={styles.viewer}>
             {!viewerReady && <p role="status">Loading the live browser…</p>}
             <iframe
-              src={viewerUrl}
+              src={browser.viewerUrl}
               title="Live browser"
               allow="autoplay; clipboard-read; clipboard-write; fullscreen"
               onLoad={() => setViewerReady(true)}

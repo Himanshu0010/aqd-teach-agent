@@ -24,16 +24,17 @@ Needs Node >= 22.19.
 
 Pass your testers’ phone numbers in international format. Provisioning creates one random password per account and writes the passwords to `runs/.auth/test-user-credentials.json` with owner-only file permissions. Give each tester their own password privately. Provisioning preserves existing accounts and browser profiles. Use HTTPS for a hosted installation.
 
-1. **Teach.** Sign in with your test phone number and password. Click **New teaching**, enter a starting URL or choose Steel’s practice login, and click **Start teaching**. If asked, sign in inside the live browser. Click **Add voice narration** to describe the task while you demonstrate it, then click **Stop and save**.
-2. **Compile.** Flue saves the recording as an editable skill under **Your skills**. If compilation fails, open the saved recording to retry.
-3. **Edit.** Open the saved teaching and click **Edit SKILL.md** to edit the file directly. Keep the generated skill name in the frontmatter, preview the Markdown, and click **Save changes**. Use **Edit settings** for the starting page, inputs, and required approvals. Rebuilding from the recording preserves a customized skill file.
-4. **Run.** Open the **Run** tab, fill in any task inputs, and press **Start run**. The runner snapshots the saved skill file and opens a new Steel session with your browser profile.
+1. **Open the browser.** Sign in with a test phone number and password. Select **Open browser** in the workspace, optionally enter a starting URL, then open the session. Sign in to the website or explore while recording is off. Select **Close browser** to save the session’s sign-in state and exit.
+2. **Teach.** Select **Start teaching** when you reach the page where the demonstration should begin. Use **Add voice narration** if you want to describe the task. Select **Stop and save** to close the browser and save the recording.
+3. **Compile.** Flue saves the recording as an editable skill under **Your skills**. If compilation fails, open the saved recording to retry.
+4. **Edit.** Open the saved teaching and click **Edit SKILL.md** to edit the file directly. Keep the generated skill name in the frontmatter, preview the Markdown, and click **Save changes**. Use **Edit settings** for the starting page, inputs, and required approvals. Rebuilding from the recording preserves a customized skill file.
+5. **Run.** Open the **Run** tab, fill in any task inputs, and press **Start run**. The runner snapshots the saved skill file and opens a new Steel session with your browser profile.
 
 What you see during a run: the live view of the browser (watch only), a log of every action with the model's reason, and a status badge.
 
 - **Approvals.** Before anything that submits, pays, sends, signs or deletes, the run stops and shows **Approve / Decline**. Auto-approve is off unless you tick it.
 - **Take over.** When a website requires a new sign-in, CAPTCHA, or verification code, the agent can give you control. Complete the step in the live browser, then click **I’ve done it**. Steel saves the updated profile when the run closes.
-- **Stop** ends a run at any time. A finished run shows a summary, the final URL and a screenshot.
+- **Stop** ends the run at any time. The browser closes when a run ends. Its summary, final URL and final screenshot remain available.
 
 Steel's practice login works for a first try: `https://steel.dev/practice/login`, user `tomsmith`, password `SuperSecretPassword!`.
 
