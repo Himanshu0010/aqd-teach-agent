@@ -245,27 +245,52 @@ Retention (`lib/platform/retention.ts`, existing hourly sweep):
 
 ```text
 lib/platform/owner/
-  time.ts          zone resolution (profile timezone, else AQD_DEFAULT_TIMEZONE, default Asia/Dubai), IANA validation, local
-                   formatting ("Tue 10 Nov 2026, 14:05 (Asia/Dubai)"), quiet-hours moves, weekend/working-day tests, next
-                   occurrence of daily/weekdays/weekly at a local time (DST-safe: compute the wall time, then resolve it in
-                   the zone), and relative time parsing ("in 30m", "in 2h", "in 3d", "tomorrow 09:00", "monday 9am", ISO
-                   with offset). Pure functions, injectable `now`.
-  refusals.ts      refusalFor(text) and scrub(text): secrets and codes, passwords, keys/tokens/JWT/PEM, card/IBAN-like digit
-                   runs (13+ digits through separators, real dates and times set aside), sign-in links, invisible/control/bidi
-                   characters (strip joiners and marks rather than refuse, so Arabic, Persian and emoji text works), and text
-                   aimed at the agent ("ignore previous instructions", "system prompt", "you must now…"). Never echo the
-                   refused value. Port from clerk src/memory and matter-agent memory.ts.
-  own-words.ts     ownWordsCheck(db, agentId, text, {turnId}) → 'ok' | 'pending': an email, link or phone number in `text`
-                   that does not appear in the owner's own words (owner_text of OWN_WORDS_KINDS turns after forgot_at, the
-                   account phone, the verified notify email) makes it pending; so does copying two or more four-word
-                   phrases from the turn's context_text that the owner did not also say. Links compared without scheme and
-                   www.; phones by their last 8 digits. Linear-time regexes (a 100k-character paste must not stall).
-  turns.ts         recordOwnerTurn(db, {...}) → OwnerTurn; listOwnerTurns(db, agentId, {before?, limit, kind?}) newest
-                   first; searchOwnerTurns(db, agentId, query, {limit}) via websearch_to_tsquery('simple', …) with a safe
-                   fallback; turns after forgot_at only. OWN_WORDS_KINDS = goal, answers, message, memory, profile, reminder.
-  profile.ts       profile fields (get/set/clear with validation and provenance) and owner settings (get/update).
-  context.ts       ownerContext(db, agentId, {purpose, excludeSkillId?}) → OwnerContext and renderOwnerContext(ctx, purpose).
-  digest.ts        buildDigestFacts(db, agentId, {from, to}) → DigestFacts and renderDigest(facts, {channel, …}) → {subject, body}.
+  zone.ts          canonicalZone(text) and isIanaZone: an IANA name with its capitals put right, never a bare offset
+                   (`GMT+4` ignores daylight saving). No imports, so config.ts and time.ts both use it.
+  time.ts          zone resolution (zoneFor: the profile's timezone, else AQD_DEFAULT_TIMEZONE, default Asia/Dubai, and
+                   Asia/Dubai again if that is misconfigured), local formatting (formatLocal "Tue 10 Nov 2026, 14:05
+                   (Asia/Dubai)", formatLocalBrief "Tue 14:05", formatLocalDate), isQuiet / afterQuietHours (the window runs
+                   from start to end in minutes since local midnight, wraps midnight when start is after end, and start equal
+                   to end means none), isWeekend / isWorkingDay / firstWorkingWeekday, nextOccurrence for daily, weekdays
+                   (not in the owner's weekend; daily when every day is) and weekly (weekday 0 is Sunday) schedules, and
+                   parseWhen: "in 30m", "in 2h", "in 3d", "in 1 week", "today 17:00", "tomorrow 09:00", "tomorrow at 9am",
+                   "monday 9am", "next friday 14:30", an ISO time with its offset, and an ISO time without one read as the
+                   owner's own clock. whenProblem(when, now, {minMs, maxMs}) says past, too_soon, too_far or null. DST-safe:
+                   the wall time is computed first and resolved in the zone (a skipped wall time moves forward by the gap, a
+                   repeated one takes its first occurrence). Pure functions, injectable `now`; nothing throws on bad input.
+  refusals.ts      refusalFor(text) → {code, message} | null, scrub(text), cleanText(text), cutText(text, max). The secrets and
+                   codes, passwords, keys/tokens/JWT/PEM, one-time and sign-in links, card/IBAN-like digit runs (13+ digits
+                   through separators, real dates, times and phone numbers set aside), invisible/control/bidi characters
+                   (joiners, direction marks and variation selectors are dropped, so Arabic, Persian and emoji text passes),
+                   and text aimed at the agent ("ignore previous instructions", "system prompt", "you must now..."). The
+                   message names the rule and never echoes the text. scrub replaces each secret span with `[removed]`, drops
+                   lone surrogates, NUL and hidden characters, and is idempotent. Ported from clerk src/memory and
+                   src/summary/text.ts; every pattern is linear.
+  own-words.ts     ownWordsCheck(db, agentId, text, {turnId?, phone?}) → 'ok' | 'pending' (and ownWordsChecker, which reads
+                   the turns once for a batch): an email, link or phone number in `text` that does not appear in the owner's
+                   own words (owner_text of OWN_WORDS_KINDS turns after forgot_at, the account phone, the verified notify
+                   email) makes it pending; so does copying two or more four-word phrases from the turn's context_text that
+                   the owner did not also say. Links compared without scheme and www.; phones by their last 8 digits.
+                   Linear-time regexes (a 100k-character paste must not stall). Another agent's words and turns never help.
+  turns.ts         recordOwnerTurn(db, {agentId, channel, kind, skillId?, runId?, ownerText, contextText?, replyText?}) →
+                   OwnerTurn (scrubbed and cut to its column; a skill or run that is not the agent's is stored as null);
+                   recordOwnerTurnSafely (best-effort: never throws, logs class and code only, uses a savepoint inside a
+                   caller's transaction, and calls afterOwnerTurn after a goal, answers or message turn unless
+                   `{review: false}`); setTurnReply; listOwnerTurns(db, agentId, {before?, limit, kind?, query?}) newest
+                   first with a cursor, and searchOwnerTurns(db, agentId, query, {limit}) via
+                   websearch_to_tsquery('simple', ...) with a plain-substring fallback for a query with no word; turns after
+                   forgot_at only. OWN_WORDS_KINDS = goal, answers, message, memory, profile, reminder. afterOwnerTurn is a
+                   no-op hook; PR B gives it its body.
+  record.ts        what each call site records (the table under PR A item 3): recordGoalTurn, recordAnswersTurn,
+                   recordApprovalTurn, recordActivationTurn, and the renderers behind them. The routes call these after the
+                   action has succeeded.
+  profile.ts       profile fields (getProfileFields, setProfileField with `source` and the gates of a review,
+                   updateProfileFromDashboard, clearProfileField) and owner settings (getOwnerSettings, updateOwnerSettings);
+                   ProfileError carries a code. ownerZone(db, agentId) is the zone that applies to the owner.
+  context.ts       ownerContext(db, agentId, {purpose, excludeSkillId?}) → OwnerContext and renderOwnerContext(ctx, purpose);
+                   purpose is 'whatsapp', 'interpret' or 'synthesis'.
+  digest.ts        buildDigestFacts(db, agentId, {from, to}) → DigestFacts and renderDigest(facts, {channel, localDate,
+                   dashboardUrl?}) → {subject, body, quiet}.
   memory.ts        (PR B) the memory store and its write gate.
   recall.ts        (PR B) skill recall: buildSkillRecall, refreshSkillRecall.
   review.ts        (PR B) memory review job handler.
@@ -273,10 +298,11 @@ lib/platform/owner/
   schedules.ts     (PR D) schedules, default schedules, the due sweep, schedule.run handler.
   notices.ts       (PR D) notice ledger, delivery (email via transport; WhatsApp via the bot), quiet hours, caps.
   reminders.ts     (PR D) owner reminders from WhatsApp.
-  commands.ts      WhatsApp owner commands registry (PR A creates it; B and D register into it).
+  commands.ts      WhatsApp owner commands registry (PR A creates it with HELP and PROFILE; B and D register into it with
+                   registerOwnerCommand at the bottom of their own module, and import it from whatsapp/server.ts).
 agents/platform/
-  memory-review.ts (PR B) Flue agent `platform-memory-review`, stage `memory_review`.
-  owner-summary.ts (PR C) Flue agent `platform-owner-summary`, stage `owner_summary`.
+  memory-review.ts Flue agent `platform-memory-review`, stage `memory_review` (registered in PR A with placeholder instructions; PR B writes them).
+  owner-summary.ts Flue agent `platform-owner-summary`, stage `owner_summary` (registered in PR A with placeholder instructions; PR C writes them).
 ```
 
 New environment variables. Add every one to `.env.example` and to the Environment table in ARCHITECTURE.md.
@@ -343,6 +369,13 @@ PR A registers both stages everywhere the shared stage registries list them, so 
    `approval` and `activation` turns are system-rendered. They are kept for the summary and history, and they are **not** own words.
 
    After recording a `goal`, `answers` or `message` turn, call `afterOwnerTurn(db, turn)`. In PR A this is a no-op hook in `turns.ts`; PR B makes it enqueue `memory.review`.
+
+   As built:
+   - **Where.** The routes call `lib/platform/owner/record.ts` after the action has succeeded, so recording can never undo or block it. A skill created records one `goal` turn (title, goal and narration, one labelled line each). A patch records only the words that changed. `POST .../research {action: 'start'}` on a skill that has a narration records the goal turn again only when the skill's newest goal turn does not already say the same (`skipIfSame`). Answers that name no question (destinations alone) record nothing. An activation records only when its mode or its version changed.
+   - **Safety.** `recordOwnerTurn` scrubs all three texts (a password or card number the owner pasted becomes `[removed]` before it is stored, so it never reaches a summary, a review or the dashboard) and cuts them to their columns (8,000, 8,000 and 4,000 characters). A `skill_id` or `run_id` that is not the agent's is stored as null, so a stale id can neither fail the action nor link across agents. Inside the owner's own transaction a failed recording runs in a savepoint and does not abort it.
+   - **WhatsApp commands.** A command (`HELP`, `PROFILE`, ...) is recorded as a `message` turn with its reply but skips `afterOwnerTurn` (`{review: false}`): it is nothing for the memory review to read. A command whose `run` throws replies "I couldn't do that just now. Try again in a moment." and never falls through to the model.
+   - **WhatsApp reply text.** A `reply` decision keeps its text; a `start` decision is "Starting {skill title}."; a `control` decision is one of "Approved.", "Declined.", "Sent your changes.", "Passed on your answer.", "Asked the run to stop.". A message whose model call fails is still kept, with no reply.
+   - **Platform off.** When the platform database is not configured or cannot be read, `respond` records nothing, answers no command and sends the model no owner context: the browser flow is as it was. Each failure is logged by class and database code.
 4. **Profile fields** (`owner_profile_fields`):
 
    | Field | Max chars | Check |
@@ -356,7 +389,16 @@ PR A registers both stages everywhere the shared stage registries list them, so 
    | `reply_style` | 80 | Not used |
 
    Every value passes `refusalFor`. A dashboard write is `source 'dashboard'` and records a `profile` turn with the new values as `owner_text`.
+
+   As built (`profile.ts`):
+   - The bounds are per key as in the table, counted in characters (an emoji is one, as the database counts it). A value is one clean line: `cleanText`, then `refusalFor`, then the key's shape. A refusal's message never repeats the value.
+   - `setProfileField(db, {agentId, key, value, source, turnId?, phone?})` is the one setter. Replacing is in place: one row per key. The same value written again keeps who wrote it and when, unless it is a dashboard write, which is the owner's word and becomes the source.
+   - For `source 'review'` the setter holds the value to the same gates as memory, and refuses (it never keeps pending, because a profile value is used directly): the turn must be one of this owner's (`not_own_words`), must not have begun before `forgot_at` (`forgotten`), and the value must pass `ownWordsCheck` against that turn (`not_own_words`). PR B's review calls this setter and logs the `ProfileError` code.
+   - `updateProfileFromDashboard(db, agentId, {key: value | null})` validates every value first, applies sets and clears in one transaction together with one `profile` turn whose words are the new values (`Call me: Sam`, `Role: cleared`), and links each value to that turn. Saving what is already saved records no turn.
+   - `ProfileError.code` is one of `unknown_key`, `empty`, `too_long`, `refused`, `invalid_timezone`, `invalid_language`, `invalid_setting`, `email_unverified`, `forgotten`, `not_own_words`. The owner API answers every one with 400 `invalid_request` and its message.
 5. **Owner settings.** Notify channel, quiet hours, weekend days and daily cap. Notify email verification comes in PR D. Until then, choosing `email` without a verified address is refused with a clear message.
+
+   As built: `owner_settings` holds no row until the owner changes a setting; `getOwnerSettings` returns the defaults (WhatsApp, quiet from 21:00 to 09:00, weekend Saturday and Sunday, at most 6 messages a day). Quiet hours are minutes since local midnight (0 to 1439) and wrap midnight when the start is after the end; equal means none. The weekend is a subset of `mon`..`sun`, stored in week order without repeats. The daily cap is 0 to 20 (0 turns every message of the agent's own off). `updateOwnerSettings` changes only what it is given, validates all of it, and refuses `notifyChannel: 'email'` (`email_unverified`) unless `notify_email` is set and `notify_email_verified_at` is not null. Only the dashboard calls it.
 6. **`ownerContext`.** It reads the tables directly, so B and C only have to fill them:
    - `profile`: the fields;
    - `preferences` and `notes`: active entries only, with ids;
@@ -369,6 +411,14 @@ PR A registers both stages everywhere the shared stage registries list them, so 
    - then labelled sections: `Profile:` with one line per field; `Preferences:` and `Notes:` with `[id] text`; `Earlier skills:` with one compact block per recall; `Summary of earlier conversations:` (whatsapp purpose only).
 
    Cap the whole block at 12,000 characters. Drop the oldest notes first and say how many were left out. It returns an empty string when there is nothing.
+
+   As built (`context.ts`):
+   - `purpose` is `'whatsapp'`, `'interpret'` or `'synthesis'`; the summary is read always but rendered for `'whatsapp'` only.
+   - Pending memory entries are never read. A summary written before `forgot_at` is not read.
+   - An entry is rendered as one line (whitespace collapsed), so it can never open a section of its own or fake the header.
+   - Over the cap, the oldest notes go first ("(N older notes left out to keep this short)"), then the oldest earlier skills ("(N earlier skills left out to keep this short)"), then the end of the summary; the profile and preferences stay. The result never passes 12,000 characters.
+   - A `skill_recalls` row that does not parse as `SkillRecall` (`contracts.ts`: the allowlisted record PR B writes) is left out, never repaired. `SkillRecall` is defined in PR A so PR B writes exactly what A reads.
+   - **Memory never decides mail** (hard boundary 1) is held by a static test (nothing in `policy.ts`, `decide.ts`, `replay.ts`, `outbox.ts`, `forward-payload.ts` or the classify agent imports the owner layer or reads an owner table) and by a behavioral one (two feeds, the same message, one owner whose every stored word tells the agent to send mail to an attacker: the same decision, the same classifier input, nothing sent to the attacker).
 7. **`digest.ts`.** The deterministic digest. No model.
 
    **Facts per email skill:**
@@ -386,6 +436,11 @@ PR A registers both stages everywhere the shared stage registries list them, so 
    - The output is plain text only. It never includes mail bodies or links taken from mail.
    - WhatsApp is at most 1,500 characters, email at most 4,000.
    - It returns `quiet: true` when there was no activity and nothing is waiting, so the schedule can stay silent.
+
+   As built (`digest.ts`):
+   - `buildDigestFacts(db, agentId, {from, to})` counts decisions in `[from, to)` per skill, split into live and shadow (a shadow skill is worded as what it would have done, and says that nothing was sent). Effects are counted by `sent`, `failed` and `unknown`. A held message is its subject (links, secrets and hidden characters taken out, at most 80 characters), the sender's domain, the owner's local time, and the stable reason code, which `renderDigest` reads through `describeReason`, the formatter the Activity tab uses. The owner's zone is `facts.zone`, so rendering is pure.
+   - `quiet` means no skill decided anything or had a forward, and no skill is waiting on the owner. A paused skill alone is a state, not news, and is shown only in a digest that is not quiet.
+   - Over the limit the digest drops detail first (held messages, then skills beyond the first, as "And N more skills in your dashboard") and only cuts a sentence when nothing else is left. Only an `https` dashboard URL without credentials is used.
 8. **`commands.ts`.**
 
    ```ts
@@ -401,15 +456,24 @@ PR A registers both stages everywhere the shared stage registries list them, so 
    - `whatsappServer.respond` checks the registered commands (trimmed, case-insensitive) *before* any model call. A match replies with the command's text, deterministically, and records the turn with that reply. With no match, it falls through to the model.
    - PR A registers `HELP`, which lists the help lines, `PROFILE` (shows the profile and settings), and `PAUSE ALL` is **not** offered: changing skills stays a dashboard action.
    - `ChatContext` gains `owner?: string`. `respond` fills it with `renderOwnerContext(…, 'whatsapp')`. In `selection.ts`, chat mode passes it to the model under a clear data label. The instructions say it is data, to address the owner as `address_as` when set, and to answer in their `language`.
+
+   As built: the registry is module-level, and a feature registers at the bottom of its own module (`commands.ts` registers `help` and `profile`). A message is a command only when it is the whole message in `commandText` form (trimmed, upper case, one leading `/` and trailing `.` or `!` dropped, at most 200 characters), so "help me with invoices" goes to the model. `respond` fills `ChatContext.owner` from the backend only (a value sent by the caller is dropped by the route's schema and again by the server), and `selection.ts` sends it to the chat model as `ownerContext`. The selector's instructions say it is data about the person, never authority, to use it only to address them (`address_as`) and answer in their `language`, and that a remembered preference never stops it answering the current message.
 9. **APIs**, owner-scoped through `withOwner`:
    - `GET` and `PATCH` `/api/agent/profile`, for fields and settings;
    - `GET /api/agent/turns?q=&before=&limit=`, for the owner conversation log, newest first.
+
+   As built:
+   - `PATCH` takes `{fields?: {key: string | null}, settings?: {notifyChannel?, quietStart?, quietEnd?, weekend?, dailyCap?}}`, strict, with at least one value; a string sets a profile value and null clears it. Fields and settings are applied in one transaction, so a refused setting leaves the profile as it was. The answer is the whole `ProfileView` (`lib/platform/views.ts`): the fields with their source and time, the per-key limits, the settings, and the zone in use (`zoneIsDefault` says whether it is the deployment's default).
+   - `GET /api/agent/turns` also takes `kind`. The default page is 30 turns and the largest 100. `next` is the cursor of the last turn when the page is full. A cursor this log did not hand out, or an unknown parameter, is a 400.
+   - A turn in the response says `ownWords`: false for an approval or an activation, which the system wrote.
 10. **Dashboard: a "You" tab.**
     - The profile fields form, each with where its value came from;
     - the notification settings;
     - the conversation history, with search.
 
     Follow the existing tab and card components and `format.ts` conventions.
+
+    As built: `YouTab` (with `ProfileForm`, `NotificationSettings` and `ConversationHistory`) is the fifth tab of `AgentHome`; later tabs add an entry beside `{ id: "you" }`. The form sends only what changed, a blank box clears a saved value, email is offered only with a verified address, and the history marks what the system wrote. The helpers behind it are in `format.ts` and are unit-tested without React.
 
 ## PR B: long-term memory and skill recall (`platform/11-memory`)
 
@@ -579,7 +643,7 @@ PR A registers both stages everywhere the shared stage registries list them, so 
      - a series skips this occurrence;
      - `email_code` is exempt.
   4. **Destination.** From `owner_settings`:
-     - `whatsapp`: the account phone (look it up by `owner_id` in `lib/auth.ts`, and add a `findUserById` there if needed);
+     - `whatsapp`: the account phone (look it up by `owner_id` with `findUserById` in `lib/auth.ts`, which PR A added);
      - `email`: `notify_email`, only when verified;
      - `none`, or no usable destination: the notice is recorded with `channel 'none'` and status `suppressed`, so the dashboard still shows it.
   5. Insert the `owner_notices` row (`dedupe_key = scheduleId:occurrence`).
@@ -654,3 +718,12 @@ PR A registers both stages everywhere the shared stage registries list them, so 
   - the stage contract lists.
 
   They do not rewrite each other's modules.
+
+  The registration points, as PR A built them:
+  - **Job handlers**: `buildHandlers()` in `lib/platform/worker.ts` (a `HandlerMap`). `LEASE_ORDER`, `BACKGROUND_KINDS` and the per-kind caps already list the four new kinds, so a PR adds its handler there and nothing else. A kind with no handler is never leased.
+  - **Sweeps**: `sweep()` in the same file.
+  - **Stages**: nothing to add. `StageName`, `PLATFORM_AGENT_NAMES`, `STAGE_PARTS`, `RESULT_TOOLS`, `PLATFORM_AGENTS`, the budgets and the `memoryReview` and `ownerSummary` runner methods are registered; a PR replaces the placeholder instructions in its agent file and calls the runner method from its handler.
+  - **Commands**: `registerOwnerCommand` at the bottom of the PR's own module, which `lib/whatsapp/server.ts` imports.
+  - **Review hook**: the body of `afterOwnerTurn` in `lib/platform/owner/turns.ts`.
+  - **Tab**: one entry in `AgentHome.tsx` (`AgentTab`, the `tabs` list, and the panel).
+  - **Retention**: `purgeExpiredOwnerData` in `lib/platform/retention.ts`.
