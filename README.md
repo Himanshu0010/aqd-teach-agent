@@ -68,10 +68,29 @@ Each tester can describe a task in WhatsApp. The agent chooses one of their save
 
 Set `AQD_WHATSAPP_DATABASE_URL` on the worker to store conversation history and pending state in PostgreSQL. On startup, the worker imports any existing chat JSON files into the database.
 
+## Personal agent platform
+
+Each person has one personal agent. They narrate a task ("this is my invoice inbox, this is how I want it triaged"), the agent studies a sample of past mail, asks its clarifying questions in one batch, and proposes a short operating manual. Once the person signs it off, the agent runs on its own: first in **shadow** mode (it logs what it would have done), then **live** (it forwards mail to the recipients the person approved, never replies), and the person can pause it at any time. One shared WhatsApp number and one shared email address route each message to the right person's agent. The full design is in [docs/platform/ARCHITECTURE.md](docs/platform/ARCHITECTURE.md).
+
+Set `AQD_PLATFORM_DATABASE_URL` (PostgreSQL) and the platform variables in `.env.example`, then run `npm run platform:migrate` once (the worker also applies pending migrations when it starts) and keep `npm run platform:worker` running beside the app. The worker leases the research, decision, send, and replay jobs the app queues and starts its own Flue runtime. To receive mail locally without Cloudflare, send it to the running app with the simulator:
+
+```sh
+npm run platform:mail-sim -- --list                                      # built-in fixture mails
+npm run platform:mail-sim -- --fixture invoice-vendor --enroll-code aqd-enroll-...   # enrollment test message
+npm run platform:mail-sim -- --fixture invoice-vendor --fresh-id         # the next mail from that feed
+```
+
+`npm run platform:e2e` runs the whole loop in process in about a second (two agents, the real worker, a scripted model, the signed ingress route, a fake mail transport) in a scratch schema of `AQD_PLATFORM_DATABASE_URL`, and prints a summary; `npm run platform:eval -- --corpus a` prints how a manual does on held-out mail (agreement, forward precision, review rate, per-rule counts). The synthetic fixture inbox behind both is in `test/fixtures/platform-inbox/`.
+
 ## Scripts
 
 | Command | What it does |
 |---|---|
+| `npm run platform:migrate` | Apply pending platform migrations to `AQD_PLATFORM_DATABASE_URL` |
+| `npm run platform:worker` | The platform job worker: research stages, mail decisions, sends, replay. SIGINT/SIGTERM stop it gracefully; it prints a health line every minute |
+| `npm run platform:e2e [-- --real-model] [-- --keep]` | The whole personal-agent loop in process against PostgreSQL, with a readable summary. `--real-model` lets `PLATFORM_MODEL` answer instead of the scripted model |
+| `npm run platform:eval -- --corpus a\|b` or `-- --version <id>` | Agreement, forward precision, review rate and per-rule counts of a manual on held-out mail |
+| `npm run platform:mail-sim -- --fixture <name> \| --file x.eml` | Signs and POSTs a message to the ingress route, the local stand-in for the Email Worker (`--from`, `--to`, `--auth pass\|fail`, `--enroll-code`, `--list-id`, `--dkim-domain`, `--fresh-id`) |
 | `npm run dev` / `npm start` | The app at http://127.0.0.1:4310 |
 | `npm run smoke` | Recorder check on Steel's practice login (no Claude needed) |
 | `npm run e2e` | Live: teach the practice login (simulated person), compile it, run it with the LLM, check it succeeded and no secret leaked |

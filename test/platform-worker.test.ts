@@ -116,7 +116,8 @@ test("a retry result requeues the job with the backoff for its attempt, and the 
     let row = await jobRow(pool, job.id);
     assert.equal(row.status, "queued");
     assert.equal(row.attempts, 1);
-    assert.ok(row.run_after.getTime() >= before + 9_000 && row.run_after.getTime() <= Date.now() + 11_000, "waits the backoff for attempt 1");
+    // The database stamps the time, so allow for its clock to differ a little from this process's.
+    assert.ok(row.run_after.getTime() >= before + 8_000 && row.run_after.getTime() <= Date.now() + 12_000, "waits the backoff for attempt 1");
     assert.equal((await worker.tickOnce()).leased, 0, "not due yet");
 
     await pool.query("update jobs set run_after = now() where id = $1", [job.id]);
@@ -487,7 +488,8 @@ test("stop() gives up on a handler that does not finish within the deadline and 
 
     // Its heartbeat stopped with it, so the lease runs out and another worker takes the job over.
     assert.equal((await jobRow(pool, job.id)).status, "leased");
-    await waitFor(async () => (await jobRow(pool, job.id)).lease_until!.getTime() <= Date.now(), 3_000, "the lease to expire");
+    // Compared on the database's own clock: the container's clock need not agree with this process's.
+    await waitFor(async () => (await pool.query("select 1 from jobs where id = $1 and lease_until <= now()", [job.id])).rowCount === 1, 3_000, "the lease to expire");
     const taken = await leaseJobs(pool, { owner: "replacement", kinds: ["mail.decide"], limit: 1, leaseMs: 60_000 });
     assert.deepEqual(taken.map((entry) => [entry.id, entry.attempts]), [[job.id, 2]]);
     never.resolve(); // The abandoned handler finally returns; the result must be ignored.

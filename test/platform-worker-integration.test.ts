@@ -398,7 +398,7 @@ test("health reports the queue, the oldest due job, unknown sends, and recent fa
 
     const health = await worker.health();
     assert.equal(health.queued, 2, "the due job and the later one");
-    assert.ok(health.oldestQueuedAgeMs !== null && health.oldestQueuedAgeMs >= 5_000 && health.oldestQueuedAgeMs < 30_000, String(health.oldestQueuedAgeMs));
+    assert.ok(health.oldestQueuedAgeMs !== null && health.oldestQueuedAgeMs >= 3_000 && health.oldestQueuedAgeMs < 30_000, String(health.oldestQueuedAgeMs));
     assert.equal(health.unknownEffects, 1);
     assert.equal(health.failedJobs, 1, "only failures of the last day");
     assert.equal(health.inFlight, 0);
