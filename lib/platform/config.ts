@@ -1,0 +1,131 @@
+// Environment parsing for the personal agent platform. Every function reads process.env when called,
+// so tests and processes can change the environment freely. Errors name the variable, never its value.
+import path from "node:path";
+import { RUNS_DIR } from "../store";
+
+export type MailTransportKind = "fake" | "cloudflare-worker" | "cloudflare-rest";
+
+const MAIL_TRANSPORT_KINDS: readonly MailTransportKind[] = ["fake", "cloudflare-worker", "cloudflare-rest"];
+const DEFAULT_MODEL = "anthropic/claude-sonnet-5-5";
+const MIN_SECRET_BYTES = 32;
+const KEY_ID = /^[A-Za-z0-9._-]{1,64}$/;
+const EMAIL_ADDRESS = /^[^\s@<>]+@[^\s@<>]+\.[^\s@<>]+$/;
+
+/** The trimmed value of an environment variable, or undefined when it is unset or blank. */
+function optional(name: string): string | undefined {
+  const value = process.env[name]?.trim();
+  return value || undefined;
+}
+
+function required(name: string): string {
+  const value = optional(name);
+  if (!value) throw new Error(`${name} is not set.`);
+  return value;
+}
+
+/** HMAC secrets are used byte for byte (never trimmed) so the app and the Email Worker sign identically. */
+function hmacSecret(name: string): string {
+  const secret = process.env[name];
+  if (!secret?.trim()) throw new Error(`${name} is not set.`);
+  const bytes = Buffer.byteLength(secret, "utf8");
+  if (bytes < MIN_SECRET_BYTES) throw new Error(`${name} must be at least ${MIN_SECRET_BYTES} bytes; it is ${bytes}.`);
+  return secret;
+}
+
+function keyId(name: string): string {
+  const id = process.env[name];
+  if (!id) throw new Error(`${name} is not set.`);
+  if (!KEY_ID.test(id)) throw new Error(`${name} must be 1 to 64 characters from A-Z, a-z, 0-9, dot, underscore, or hyphen.`);
+  return id;
+}
+
+/** PostgreSQL connection string for all platform state; undefined means the platform is not configured. */
+export function platformDatabaseUrl(): string | undefined {
+  return optional("AQD_PLATFORM_DATABASE_URL");
+}
+
+/** Flue SQLite path for the platform worker. `:memory:` is passed through unchanged. */
+export function platformFlueDb(): string {
+  const configured = optional("PLATFORM_FLUE_DB");
+  if (!configured) return path.join(RUNS_DIR, "platform-flue.db");
+  return configured === ":memory:" ? configured : path.resolve(configured);
+}
+
+export function platformModels(): { default: string; synth: string; classify: string } {
+  const fallback = optional("PLATFORM_MODEL") ?? DEFAULT_MODEL;
+  return {
+    default: fallback,
+    synth: optional("PLATFORM_SYNTH_MODEL") ?? fallback,
+    classify: optional("PLATFORM_CLASSIFY_MODEL") ?? fallback,
+  };
+}
+
+/** The shared agent address, lowercased; undefined when unset. */
+export function agentEmailAddress(): string | undefined {
+  const address = optional("AQD_AGENT_EMAIL_ADDRESS");
+  if (address === undefined) return undefined;
+  if (!EMAIL_ADDRESS.test(address)) throw new Error("AQD_AGENT_EMAIL_ADDRESS must be an email address.");
+  return address.toLowerCase();
+}
+
+/** Composio key from COMPOSIO_API_KEY or its accepted alias COMPOSION_API_KEY. */
+export function composioApiKey(): string | undefined {
+  const primary = optional("COMPOSIO_API_KEY");
+  const alias = optional("COMPOSION_API_KEY");
+  if (primary && alias && primary !== alias) {
+    throw new Error("COMPOSIO_API_KEY and COMPOSION_API_KEY are both set with different values. Set only one; COMPOSION_API_KEY is an accepted alias.");
+  }
+  return primary ?? alias;
+}
+
+export function mailTransportKind(): MailTransportKind {
+  const value = optional("AQD_MAIL_TRANSPORT");
+  if (value === undefined) return "fake";
+  const kind = MAIL_TRANSPORT_KINDS.find((candidate) => candidate === value);
+  if (!kind) throw new Error(`AQD_MAIL_TRANSPORT must be one of ${MAIL_TRANSPORT_KINDS.join(", ")}.`);
+  return kind;
+}
+
+/** Global outbound stop from the environment (the database control is checked separately). */
+export function outboundDisabledByEnv(): boolean {
+  const value = optional("AQD_OUTBOUND_DISABLED");
+  if (value === undefined || value === "0" || value === "false") return false;
+  if (value === "1" || value === "true") return true;
+  throw new Error("AQD_OUTBOUND_DISABLED must be 1 or 0.");
+}
+
+/** HMAC secret for Email Worker to app ingress. Throws unless set and at least 32 bytes. */
+export function emailIngressSecret(): string {
+  return hmacSecret("AQD_EMAIL_INGRESS_SECRET");
+}
+
+export function emailIngressKeyId(): string {
+  return keyId("AQD_EMAIL_INGRESS_KEY_ID");
+}
+
+/** URL of the Email Worker `/send` endpoint. */
+export function emailSendUrl(): string {
+  const value = required("AQD_EMAIL_SEND_URL");
+  let url: URL;
+  try {
+    url = new URL(value);
+  } catch {
+    throw new Error("AQD_EMAIL_SEND_URL must be an http or https URL.");
+  }
+  if (url.protocol !== "https:" && url.protocol !== "http:") throw new Error("AQD_EMAIL_SEND_URL must be an http or https URL.");
+  return value;
+}
+
+/** HMAC secret for app to Email Worker `/send`, separate from the ingress secret. */
+export function emailSendSecret(): string {
+  return hmacSecret("AQD_EMAIL_SEND_SECRET");
+}
+
+export function emailSendKeyId(): string {
+  return keyId("AQD_EMAIL_SEND_KEY_ID");
+}
+
+/** Credentials for the Cloudflare Email Sending REST transport. */
+export function cloudflareEmailCredentials(): { apiToken: string; accountId: string } {
+  return { apiToken: required("CLOUDFLARE_EMAIL_API_TOKEN"), accountId: required("CLOUDFLARE_ACCOUNT_ID") };
+}
