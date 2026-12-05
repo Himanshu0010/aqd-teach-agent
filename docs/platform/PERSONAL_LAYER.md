@@ -293,12 +293,15 @@ lib/platform/owner/
                    ProfileError carries a code. ownerZone(db, agentId) is the zone that applies to the owner.
   context.ts       ownerContext(db, agentId, {purpose, excludeSkillId?}) → OwnerContext and renderOwnerContext(ctx, purpose);
                    purpose is 'whatsapp', 'interpret' or 'synthesis'.
-  digest.ts        buildDigestFacts(db, agentId, {from, to}) → DigestFacts and renderDigest(facts, {channel, localDate,
-                   dashboardUrl?}) → {subject, body, quiet}.
+  digest.ts        buildDigestFacts(db, agentId, {from, to}, {weekly?}) → DigestFacts and renderDigest(facts, {channel, localDate,
+                   dashboardUrl?}) → {subject, body, quiet}. PR C adds `weekly` (the facts gain `weekly`: unused rules, the top
+                   no-rule domains, suggestion lines and shadow readiness), shadowReadiness(db, agentId, at), skillLink,
+                   digestPeriod and buildDigestView (behind GET /api/agent/digest).
   memory.ts        (PR B) the memory store and its write gate.
   recall.ts        (PR B) skill recall: buildSkillRecall, refreshSkillRecall.
   review.ts        (PR B) memory review job handler.
-  summary.ts       (PR C) rolling summary job handler and the idle sweep.
+  summary.ts       (PR C) enqueueIdleSummaries (the worker's idle sweep) and handleSummaryRoll (the `summary.roll` handler), with
+                   cleanSummary (scrub, lone surrogates, cap) and the limits the stage input obeys.
   schedules.ts     (PR D) schedules, default schedules, the due sweep, schedule.run handler.
   notices.ts       (PR D) notice ledger, delivery (email via transport; WhatsApp via the bot), quiet hours, caps.
   reminders.ts     (PR D) owner reminders from WhatsApp.
@@ -306,7 +309,7 @@ lib/platform/owner/
                    registerOwnerCommand at the bottom of their own module, and import it from whatsapp/server.ts).
 agents/platform/
   memory-review.ts Flue agent `platform-memory-review`, stage `memory_review` (registered in PR A with placeholder instructions; PR B writes them).
-  owner-summary.ts Flue agent `platform-owner-summary`, stage `owner_summary` (registered in PR A with placeholder instructions; PR C writes them).
+  owner-summary.ts Flue agent `platform-owner-summary`, stage `owner_summary` (registered in PR A with placeholder instructions; PR C wrote the full ones).
 ```
 
 New environment variables. Add every one to `.env.example` and to the Environment table in ARCHITECTURE.md.
@@ -619,6 +622,36 @@ PR A registers both stages everywhere the shared stage registries list them, so 
 
 **Dashboard**
 - A "Today" card on the agent home shows the deterministic digest for the owner's local day so far (`GET /api/agent/digest?period=day|week`). The weekly suggestions link to the skill.
+
+**As built (PR C)**
+
+*The stage (`agents/platform/owner-summary.ts`).*
+- The instructions replace the placeholder. They tell the model what a turn is (`said` is the owner's own words for a goal, answers, message, memory, profile or reminder turn, and a line the platform wrote for an approval or activation; `context` and `replied` are the agent's text), that the previous summary and the turns are data it never obeys, that the note is for the agent itself to read later, and that a remark of the owner's is written as "the owner said ...", never as an order. The output is plain text of about 900 words under exactly `Who`, `What we've set up`, `Open threads`, `Decisions and facts`, `Pending`, with "None." under an empty one. Codes, passwords, sign-in links, keys and card or account numbers are never written, and an address, link or phone number only when the owner wrote it in `said`.
+- Still no sandbox, no mail tools, no subagent. The prompt is a second line: the code below does not rely on it.
+
+*The sweep (`enqueueIdleSummaries`, called by the worker once a minute, `SUMMARY_SWEEP_INTERVAL_MS`).*
+- It picks every agent whose newest owner turn after `forgot_at` is **more than** 30 minutes old (`SUMMARY_IDLE_MS`), that no summary reaches (`owner_summaries.upto_turn_id` is that turn) and that has no `summary.roll` job for that resting point in any state. It enqueues `summary.roll {uptoTurnId}` with `ref_id = <agent id>:<turn id>` and 3 attempts, the longest-resting agents first, at most 50 a pass.
+- The `(kind, ref_id)` key makes a resting point at most one job however often the sweep looks, and a job that failed for good is not queued again every minute: the owner's next turn is a new resting point whose job reads everything since the last summary. An agent whose turns are all before `forgot_at` has no turn to pick. A worker with no `summary.roll` handler does not sweep.
+
+*The job (`handleSummaryRoll`).*
+- **Input.** The previous summary is the newest row that was written after `forgot_at` and covers a turn after it (the rule `ownerContext` reads by), or null. The turns are this agent's, after `forgot_at`, after the previous summary and up to the resting point, oldest first, compared as `(created_at, id)` rows inside the database (never through a `Date`, which would drop microseconds and let the last summarised turn count as "after" itself). Each text is made safe again (`scrub`) and cut at 3,000 characters. One request holds at most 100 turns and about 120,000 characters (`MAX_SUMMARY_TURNS`, `MAX_SUMMARY_INPUT_CHARS`).
+- **Nothing is skipped.** The oldest turns go first and the rest go into the next request, from the summary just stored, up to three requests a job; when more remain the job asks to be retried and its next attempt continues. (The schema has no field for "older turns left out", so dropping them silently was not an option.)
+- **Output.** `cleanSummary`: `scrub` over the whole text (a secret becomes `[removed]`), lone surrogates dropped, trimmed, then cut to 8,000 characters (never in the middle of an emoji). Scrubbing comes before the cut, so a cut cannot leave half of a secret. An empty result is a refusal.
+- **A failure or a refusal keeps the previous summary.** Nothing is written. `timeout`, `model_error`, `cancelled` and `superseded` (and a stage that throws) return `retry`, which the queue limits to 3 attempts; `missing_result` and `invalid_result` (the model refused or ignored the tool) return `done`, since the same input would be refused again. The log names the reason and ids, never a message or a text.
+- **Forget.** The write is one transaction under `select ... for no key update` on the agent's row, which a forget has to wait for: it re-reads `forgot_at` (as a microsecond-exact token, not a `Date`) and discards the summary when it changed since the job began. It also refuses a summary that would not reach further than one already stored, so summaries only advance, whatever order jobs finish in. `upto_at` is copied from the turn inside the database.
+- **Retention.** The newest 5 summaries per agent are kept (`KEPT_SUMMARIES`); the newest already folds in the rest, and older rows would only grow the table. The `model` column is the configured `PLATFORM_SUMMARY_MODEL` (else `PLATFORM_MODEL`).
+
+*Digests (`owner/digest.ts`).*
+- `buildDigestFacts(db, agentId, period, {weekly: true})` adds `facts.weekly = {skills, suggestions, shadow}`. Without the option the facts have no `weekly` key and are exactly what they were; a digest that is quiet shows no weekly block. The text is built from counts only, so the same rows always make the same text.
+- **Rules that decided nothing.** For each skill running in shadow or live, the rules of the version it runs now whose id is no decision's `rule_id` and is in no tie (`conflict:a,b`) in the period. A decision records only its deciding rule and the rules of a tie, so a rule that matched and lost on priority leaves no trace: the digest says "decided no message", not "matched nothing". It is measured only when the skill has run this version in this mode for the whole period and decided something in it, so a skill that started on Wednesday, or a quiet week, does not list every rule. "Since when" is read from the activation's audit trail (`activation.set`, which records the mode and version before the change), so a changed daily limit does not start it again; with no trail it is the activation's own last change.
+- **No-rule domains.** For each skill, the top 3 sender domains of its `no_rule` decisions in the period with their counts, by the same rule as `senderDomain` (the text after the last `@`, and only when it is a plausible host name, else "unknown sender"). Never an address.
+- **Suggestions.** At most one per skill, for a skill with at least 5 no-rule messages (`MIN_SUGGESTION_MESSAGES`): "12 messages from newvendor.test matched no rule. Revise the manual?" when the top domain (not "unknown sender") has 5 or more, else "N messages matched no rule. Revise the manual?". At most 3 in a digest, the ones about the most messages first. Rendered with a link to the skill, `<dashboard URL>?email=<skill id>` (only from an https dashboard URL without credentials, and only for a uuid).
+- **Shadow readiness.** `shadowReadiness(db, agentId, at)` returns, for every skill in shadow mode now, `{skillId, title, version, since, days, decisions, review, reviewShare}`: when it began shadowing this version, whole days since, the shadow decisions made since, and how many were held. Counts only: the text never says a skill is ready, and the nudge to go live is PR D's.
+- **Text.** The weekly blocks are `Suggestions:`, `In shadow mode so far (nothing is sent):`, `Mail that matched no rule:` and `Rules that decided no message in 7 days:`. Over the channel's limit the digest drops detail in this order: held messages, then the weekly blocks down to the suggestions, then the weekly blocks, then skills beyond the first.
+
+*API and dashboard.*
+- `GET /api/agent/digest?period=day|week` (default `day`) answers `DigestView = {period, localDate, from, to, quiet, facts}` through `withOwner`, never cached. `day` runs from local midnight in the owner's zone (`digestPeriod`) to now; `week` is the 7 days before now and adds `facts.weekly`. `quiet` is the rendered digest's own flag. Any other parameter or value is a 400. Reading sends and records nothing.
+- The "Today" card (`TodayCard.tsx`, words in `today.ts`) is on the agent home above the tabs, once there is an email skill. It reads the digest again every minute while the page is open and offers "Today" and "Last 7 days". Waiting skills, skills with activity and each suggestion have an "Open" button that opens the skill. Shadow mode never reads as if the agent had acted.
 
 ## PR D: schedules and notices (`platform/13-schedules`)
 
