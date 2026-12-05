@@ -25,8 +25,8 @@ The title, goal, narration and answers are the owner's own words about what they
 
 Fields:
 - objective: one plain sentence on what the assistant should do with incoming mail.
-- permittedActions: a non-empty subset of forward, review, skip. Always include review, which hands a message to the owner. Include forward only when the owner wants mail passed to someone. Include skip only when the owner wants some mail left alone.
-- forbiddenActions: what the owner said the assistant must never do, in short imperative words. Always include "reply": this assistant never replies to anyone. Add the owner's own limits ("never forward attachments", "never touch messages from my manager").
+- permittedActions: a non-empty subset of forward, review, skip. Always include review, which hands a message to the owner (a brief without it is rejected). Include forward only when the owner wants mail passed to someone. Include skip only when the owner wants some mail left alone.
+- forbiddenActions: what the owner said the assistant must never do, in short imperative words. Always include "reply" (a brief without it is rejected): this assistant never replies to anyone. Add the owner's own limits ("never forward attachments", "never touch messages from my manager").
 - sources: where the mail comes from, as the owner described it (a group inbox, a shared mailbox, a label).
 - sensitiveTopics: topics the owner called sensitive, and ordinary ones their description implies (changed bank details, passwords, identity documents, legal or HR matters). Do not add topics the description gives no reason for.
 - recipientCandidates: the people, teams or addresses the owner named as destinations, exactly as written. Never guess an address.

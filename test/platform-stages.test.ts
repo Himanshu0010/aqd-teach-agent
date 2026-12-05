@@ -3,10 +3,14 @@
 // are in platform-stages-attempts, -subagent, -flue, and -recovery.
 import assert from "node:assert/strict";
 import { after, test } from "node:test";
-import { attemptKey } from "../lib/platform/stages";
+import { init, AgentRunError } from "@flue/runtime";
+import * as v from "valibot";
+import { ManualProposal } from "../lib/platform/contracts";
+import { platformAgent } from "../lib/platform/flue";
+import { attemptKey, StageInputError } from "../lib/platform/stages";
 import { callTool, fauxAssistantMessage, fauxToolCall, say } from "./fixtures/platform-stage-faux";
 import { attemptsOf, faux, skip, stopRuntime, withStages } from "./fixtures/platform-stage-harness";
-import { brief, classification, classifyInput, findings, interpretInput, manual, researchInput, seedStageJob, synthesisInput } from "./fixtures/platform-stage-inputs";
+import { brief, classification, classifyInput, findings, interpretInput, manual, questionsFor, researchInput, seedStageJob, synthesisInput } from "./fixtures/platform-stage-inputs";
 
 after(stopRuntime);
 
@@ -226,5 +230,203 @@ test("a result the platform has already settled is returned for the same input w
     assert.equal(faux.state.callCount - before, 1, "one model call in total");
     assert.equal((await attemptsOf(pool, seed.jobId)).length, 1);
     assert.deepEqual(events.map((event) => event.reattached), [false, true]);
+  });
+});
+
+// ---------------------------------------------------------------------------------------------------------------
+// Numbers the platform owns
+
+test("synthesize with coverage the manual cannot store is a caller bug: nothing is frozen, nothing is sent, nothing is echoed", { skip }, async () => {
+  await withStages(async (stages, pool) => {
+    const seed = await seedStageJob(pool, "research.synthesize");
+    const base = synthesisInput(seed.scope);
+    const before = faux.state.callCount;
+    for (const coverage of [{ ...base.coverage, acquired: 100_001 }, { ...base.coverage, unmatched: -3 }, { ...base.coverage, excluded: 0.5 }]) {
+      await assert.rejects(stages.synthesize({ ...base, coverage }), (error: Error) => error instanceof StageInputError && /Invalid synthesis stage input: coverage\.\w+: Invalid /.test(error.message) && !/100001|-3|0\.5/.test(error.message));
+    }
+    assert.equal((await attemptsOf(pool, seed.jobId)).length, 0);
+    assert.equal(faux.state.callCount, before);
+  });
+});
+
+test("a settled manual always parses again, so asking twice is one model call and one settled row, with the platform's numbers", { skip }, async () => {
+  await withStages(async (stages, pool, events) => {
+    const seed = await seedStageJob(pool, "research.synthesize");
+    const input = synthesisInput(seed.scope);
+    const model = manual({ coverage: { acquired: 1, eligible: 1, labelled: 1, unmatched: 1, excluded: 1 } });
+    // The model claims support it cannot show.
+    const inflated = { ...model, rules: model.rules.map((rule) => ({ ...rule, support: 99_999 })) };
+    faux.setResponses([callTool("save_manual", inflated)]);
+    const before = faux.state.callCount;
+
+    const first = await stages.synthesize(input);
+    const again = await stages.synthesize(input);
+    assert.ok(first.ok && again.ok, first.ok && again.ok ? "" : "failed");
+    assert.equal(again.attemptId, first.attemptId);
+    assert.deepEqual(again.value, first.value);
+    assert.equal(faux.state.callCount - before, 1, "the settled result is reused without another model call");
+
+    const rows = await attemptsOf(pool, seed.jobId);
+    assert.deepEqual(rows.map((row) => row.status), ["settled"]);
+    assert.ok(v.safeParse(ManualProposal, rows[0].result).success, "the stored result passes the schema it is replayed through");
+    assert.deepEqual(first.value.coverage, input.coverage);
+    assert.deepEqual(first.value.rules.map((rule) => rule.support), model.rules.map((rule) => rule.evidenceIds.length), "support is what the rule cites, not what the model claimed");
+    assert.deepEqual(events.map((event) => event.reattached), [false, true]);
+  });
+});
+
+test("researchBatch stores support as the number of cited items, whatever the model claimed", { skip }, async () => {
+  await withStages(async (stages, pool) => {
+    const seed = await seedStageJob(pool, "research.evidence");
+    const claimed = findings({
+      patterns: [{ id: "invoices-to-finance", description: "Invoices were forwarded to Finance.", evidenceIds: ["ev-1", "ev-2"], counterexampleIds: [], support: 99_999 }],
+      exceptions: [{ id: "bank-change", description: "A bank detail change went to review.", evidenceIds: ["ev-3"], counterexampleIds: [], support: 0 }],
+      gaps: [{ id: "no-attachments", description: "No example with an attachment.", evidenceIds: [], counterexampleIds: [], support: 7 }],
+    });
+    faux.setResponses([callTool("save_findings", claimed)]);
+    const result = await stages.researchBatch(researchInput(seed.scope));
+    assert.ok(result.ok, result.ok ? "" : result.detail);
+    assert.deepEqual([result.value.patterns[0]!.support, result.value.exceptions[0]!.support, result.value.gaps[0]!.support], [2, 1, 0]);
+    assert.deepEqual((await attemptsOf(pool, seed.jobId))[0].result, result.value);
+  });
+});
+
+// ---------------------------------------------------------------------------------------------------------------
+// Grounding and owner limits
+
+test("researchBatch rejects a pattern or an exception that cites nothing, and the next call may try again", { skip }, async () => {
+  await withStages(async (stages, pool) => {
+    const seed = await seedStageJob(pool, "research.evidence");
+    const input = researchInput(seed.scope);
+    faux.setResponses([callTool("save_findings", findings({ patterns: [{ id: "everyone-forwards", description: "Everything goes to Finance.", evidenceIds: [], counterexampleIds: [], support: 4000 }] }))]);
+    const result = await stages.researchBatch(input);
+    assert.ok(!result.ok);
+    assert.equal(result.reason, "invalid_result");
+    assert.match(result.detail, /pattern "everyone-forwards" cites no evidence/);
+    const [row] = await attemptsOf(pool, seed.jobId);
+    assert.equal(row.status, "failed");
+    assert.equal(row.result, null);
+
+    faux.setResponses([callTool("save_findings", findings())]);
+    assert.ok((await stages.researchBatch(input)).ok);
+  });
+});
+
+test("synthesize rejects a forward rule with nothing behind it, and a question that defaults to anything but review", { skip }, async () => {
+  await withStages(async (stages, pool) => {
+    const seed = await seedStageJob(pool, "research.synthesize");
+    const input = synthesisInput(seed.scope);
+    const base = manual();
+
+    const ungrounded = { ...base, rules: base.rules.map((rule) => (rule.action === "forward" ? { ...rule, evidenceIds: [], support: 99_999 } : rule)) };
+    faux.setResponses([callTool("save_manual", ungrounded)]);
+    const first = await stages.synthesize(input);
+    assert.ok(!first.ok);
+    assert.equal(first.reason, "invalid_result");
+    assert.match(first.detail, /rule "invoice-to-finance" uses the action "forward" without citing any evidence/);
+
+    const defaulting = { ...base, questions: base.questions.map((question) => ({ ...question, defaultOutcome: "forward" })) };
+    faux.setResponses([callTool("save_manual", defaulting)]);
+    const second = await stages.synthesize(input);
+    assert.ok(!second.ok);
+    assert.match(second.detail, /question "bank-details" defaults to "forward"; an unanswered question defaults to review/);
+    assert.deepEqual((await attemptsOf(pool, seed.jobId)).map((row) => row.status), ["failed", "failed"]);
+  });
+});
+
+test("synthesize with a question left to default keeps it at review, and a review-only brief rejects a forward default", { skip }, async () => {
+  await withStages(async (stages, pool) => {
+    const seed = await seedStageJob(pool, "research.synthesize");
+    const reviewOnly = brief({ permittedActions: ["review"], forbiddenActions: ["reply", "forward", "skip"] });
+    const input = synthesisInput(seed.scope, { brief: reviewOnly });
+    const onlyReview = {
+      ...manual().brief,
+      permittedActions: ["review"],
+      forbiddenActions: ["reply", "forward", "skip"],
+    };
+    const rules = [{ id: "all-review", priority: 10, all: [{ type: "has_attachment", value: true }], action: "review", rationale: "Attachments go to the owner.", evidenceIds: ["ev-1"], counterexampleIds: [], support: 1 }];
+    const proposal = (defaultOutcome: string) =>
+      manual({ brief: onlyReview, rules, recipients: [], categories: [], questions: questionsFor(["all-review"]).map((question) => ({ ...question, defaultOutcome })) });
+
+    faux.setResponses([callTool("save_manual", proposal("forward"))]);
+    const rejected = await stages.synthesize(input);
+    assert.ok(!rejected.ok);
+    assert.match(rejected.detail, /defaults to "forward"/);
+
+    faux.setResponses([callTool("save_manual", proposal("review"))]);
+    const accepted = await stages.synthesize(input);
+    assert.ok(accepted.ok, accepted.ok ? "" : accepted.detail);
+    assert.deepEqual(accepted.value.questions.map((question) => question.defaultOutcome), ["review", "review", "review"]);
+  });
+});
+
+// ---------------------------------------------------------------------------------------------------------------
+// The interpreted brief is every later stage's limit
+
+test("interpret rejects a brief that drops review from the permitted actions or reply from the forbidden ones", { skip }, async () => {
+  await withStages(async (stages, pool) => {
+    const seed = await seedStageJob(pool, "research.interpret");
+    const input = interpretInput(seed.scope);
+
+    faux.setResponses([callTool("save_brief", brief({ permittedActions: ["forward"] }))]);
+    const noReview = await stages.interpret(input);
+    assert.ok(!noReview.ok);
+    assert.equal(noReview.reason, "invalid_result");
+    assert.equal(noReview.detail, 'the brief must permit "review"');
+
+    faux.setResponses([callTool("save_brief", brief({ forbiddenActions: ["forward attachments"] }))]);
+    const noReplyBan = await stages.interpret(input);
+    assert.ok(!noReplyBan.ok);
+    assert.equal(noReplyBan.detail, 'the brief must forbid "reply"');
+
+    faux.setResponses([callTool("save_brief", brief({ permittedActions: ["review", "forward"], forbiddenActions: ["reply", "forward attachments"] }))]);
+    const fine = await stages.interpret(input);
+    assert.ok(fine.ok, fine.ok ? "" : fine.detail);
+    assert.deepEqual((await attemptsOf(pool, seed.jobId)).map((row) => row.status), ["failed", "failed", "settled"]);
+  });
+});
+
+// ---------------------------------------------------------------------------------------------------------------
+// What a failed attempt may keep
+
+test("a provider error that quotes mail and secrets never reaches the attempt row or the result", { skip }, async () => {
+  await withStages(async (stages, pool, events) => {
+    const seed = await seedStageJob(pool);
+    const fragments = ["Please wire $50,000 from account 12345", "Authorization: Bearer AIzaSyABCDEFGHIJKLMNOPQRSTUVWXYZ012345", "api_key=abc123def456ghi789", "sk-proj-abcdefghijklmnop0123"];
+    const providerText = `400 invalid_request: messages.0.content: "${fragments.join(" ")}"`;
+    faux.setResponses([fauxAssistantMessage("", { stopReason: "error", errorMessage: providerText } as never)]);
+
+    const result = await stages.classify(classifyInput(seed.scope));
+    assert.ok(!result.ok);
+    assert.equal(result.reason, "model_error");
+    const [row] = await attemptsOf(pool, seed.jobId);
+    assert.equal(row.status, "failed");
+
+    const submissionId: string = row.receipt.submissionId;
+    const expected = `the model call failed (operation_failed); the provider's message is not kept here, see the Flue runtime under ${submissionId}`;
+    assert.equal(result.detail, expected);
+    assert.equal(row.error, `model_error: ${expected}`);
+    for (const text of [result.detail, row.error, JSON.stringify(events)]) {
+      for (const fragment of [...fragments, "invalid_request", "messages.0"]) assert.ok(!text.includes(fragment), `${fragment} leaked into ${text}`);
+    }
+
+    // The text the detail points to is still in Flue's own settlement record for that submission.
+    await assert.rejects(
+      init(platformAgent("platform-classify-mail"), { id: row.instance_id }).read(submissionId, { signal: AbortSignal.timeout(10_000) }),
+      (error: unknown) => error instanceof AgentRunError && error.outcome === "failed" && JSON.stringify(error.cause).includes("invalid_request"),
+    );
+  });
+});
+
+test("a caller's invalid input is reported by path, without repeating the value the caller sent", { skip }, async () => {
+  await withStages(async (stages, pool) => {
+    const seed = await seedStageJob(pool);
+    const bad = "secret-token-value-9f8e7d6c";
+    await assert.rejects(stages.classify({ ...classifyInput(seed.scope), eventId: bad }), (error: Error) => {
+      assert.ok(error instanceof StageInputError);
+      assert.match(error.message, /^Invalid classify stage input: eventId: Invalid UUID/);
+      assert.ok(!error.message.includes(bad));
+      return true;
+    });
   });
 });

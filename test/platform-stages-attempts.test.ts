@@ -4,7 +4,8 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { after, test } from "node:test";
-import { init, SubmissionConflictError } from "@flue/runtime";
+import { AgentInstanceExistsError, AgentRunError, init, SubmissionConflictError, type AgentReply } from "@flue/runtime";
+import type { Pool } from "pg";
 import * as v from "valibot";
 import { digestOf } from "../lib/platform/digest";
 import { platformAgent, startPlatformFlue } from "../lib/platform/flue";
@@ -30,6 +31,30 @@ async function insertFrozen(pool: import("pg").Pool, seed: { agentId: string; jo
   );
   return { id, instanceId: `classify-${id}`, key: attemptKey("classify", seed.jobId, digest, seq) };
 }
+
+/** The Flue submission as the runtime recorded it: resolves with its reply, or rejects with the AgentRunError that settled it. */
+const settlementOf = (instanceId: string, submissionId: string): Promise<AgentReply> =>
+  init(platformAgent("platform-classify-mail"), { id: instanceId }).read(submissionId, { signal: AbortSignal.timeout(10_000) });
+
+const isAborted = (error: unknown) => error instanceof AgentRunError && error.outcome === "aborted";
+
+/** The same pool, except that `before` runs ahead of every statement: the way to make something happen between two statements of a call. */
+function withHook(pool: Pool, before: (sql: string, params: unknown[]) => Promise<void>): Pool {
+  return new Proxy(pool, {
+    get(target, property) {
+      if (property === "query") {
+        return async (sql: string, params: unknown[]) => {
+          await before(sql, params);
+          return target.query(sql, params);
+        };
+      }
+      const value = Reflect.get(target, property, target);
+      return typeof value === "function" ? value.bind(target) : value;
+    },
+  });
+}
+
+const stageSignal = (body: string) => ({ kind: "signal" as const, type: "aqd.stage", body });
 
 test("the default budgets are 25 s for classify, 4 min for research, 6 min for synthesis, 2 min for interpret", () => {
   assert.deepEqual({ ...DEFAULT_STAGE_BUDGETS }, { classify: 25_000, research: 240_000, synthesis: 360_000, interpret: 120_000 });
@@ -168,7 +193,8 @@ test("a call that finds an attempt whose receipt was lost redispatches the same 
     assert.ok(first.ok);
     const [original] = await attemptsOf(pool, seed.jobId);
 
-    // As after a crash between Flue admitting the dispatch and the receipt being saved.
+    // As after a crash between Flue admitting the dispatch and the receipt being saved. Flue's keyed replay answers the
+    // first dispatch (create-only, same key) with the existing submission; the AgentInstanceExistsError path is the next test.
     await pool.query("update stage_attempts set status = 'frozen', receipt = null, result = null where id = $1", [first.attemptId]);
     const again = await stages.classify(input);
     assert.ok(again.ok, again.ok ? "" : again.detail);
@@ -272,6 +298,8 @@ test("cancelAttempt supersedes the attempt and aborts its Flue instance, and onl
 
     assert.equal(await stages.cancelAttempt(row.id, seed.agentId), true);
     release.open();
+    // The abort reached Flue: the submission settles as aborted, not as the completed reply the released model produced.
+    await assert.rejects(settlementOf(row.instance_id, row.receipt.submissionId), isAborted);
     const result = await pending;
     assert.ok(!result.ok);
     assert.equal(result.reason, "superseded");
@@ -285,6 +313,72 @@ test("cancelAttempt supersedes the attempt and aborts its Flue instance, and onl
     const retry = await stages.classify(input);
     assert.ok(retry.ok, retry.ok ? "" : retry.detail);
     assert.notEqual(retry.attemptId, row.id);
+  });
+});
+
+test("an attempt cancelled while its dispatch is in flight aborts the late submission and never saves its receipt", { skip }, async () => {
+  await withStages(async (_stages, pool) => {
+    const seed = await seedStageJob(pool);
+    const input = classifyInput(seed.scope);
+    const release = gate();
+    faux.setResponses([
+      async () => {
+        await release.wait;
+        return classified();
+      },
+    ]);
+    let submissionId = "";
+    let instanceId = "";
+    // Between Flue admitting the dispatch and the runner saving the receipt, something else supersedes the attempt.
+    const racing = withHook(pool, async (sql, params) => {
+      if (!sql.includes("set status = 'dispatched'")) return;
+      submissionId = (JSON.parse(params[2] as string) as { submissionId: string }).submissionId;
+      instanceId = (await pool.query<{ instance_id: string }>("select instance_id from stage_attempts where id = $1", [params[0]])).rows[0]!.instance_id;
+      await pool.query("update stage_attempts set status = 'superseded' where id = $1", [params[0]]);
+    });
+    const result = await createPlatformStages({ db: racing, budgets: { classify: 10_000 } }).classify(input);
+    assert.ok(!result.ok);
+    assert.equal(result.reason, "superseded");
+    const [row] = await attemptsOf(pool, seed.jobId);
+    assert.equal(row.status, "superseded");
+    assert.equal(row.receipt, null, "a receipt for a closed attempt is not saved");
+    assert.match(submissionId, /^sub_/);
+
+    // The late submission was told to stop: once the model answers, Flue settles it as aborted.
+    release.open();
+    await assert.rejects(settlementOf(instanceId, submissionId), isAborted);
+  });
+});
+
+test("a create-only dispatch that finds the instance already there redispatches the same request under the same key", { skip }, async () => {
+  await withStages(async (stages, pool) => {
+    const seed = await seedStageJob(pool);
+    const input = classifyInput(seed.scope);
+    const frozen = await insertFrozen(pool, seed, input);
+    const agent = platformAgent("platform-classify-mail");
+    await startPlatformFlue();
+
+    // Something else created this attempt's instance first, under a key of its own, with the attempt's frozen data.
+    const initialData = { attemptId: frozen.id, scope: seed.scope, eventId: input.eventId, versionId: input.versionId, categoryIds: ["invoice"] };
+    faux.setResponses([classified(), classified()]);
+    const before = faux.state.callCount;
+    const earlier = await init(agent, { id: frozen.instanceId, uid: null }).dispatch({ message: stageSignal('{"task":"earlier"}'), initialData, idempotencyKey: "created-by-someone-else" });
+    await settlementOf(frozen.instanceId, earlier.submissionId);
+
+    // That is the case Flue refuses a create-only dispatch for, so the runner has to take the second branch.
+    await assert.rejects(
+      init(agent, { id: frozen.instanceId, uid: null }).dispatch({ message: stageSignal('{"task":"probe"}'), initialData, idempotencyKey: "a-key-the-instance-has-not-seen" }),
+      (error: unknown) => error instanceof AgentInstanceExistsError,
+    );
+
+    const result = await stages.classify(input);
+    assert.ok(result.ok, result.ok ? "" : result.detail);
+    assert.equal(result.attemptId, frozen.id);
+    const rows = await attemptsOf(pool, seed.jobId);
+    assert.equal(rows.length, 1, "the same attempt row");
+    assert.equal(rows[0].status, "settled");
+    assert.notEqual(rows[0].receipt.submissionId, earlier.submissionId, "a submission of its own, on the existing instance");
+    assert.equal(faux.state.callCount - before, 2, "the earlier submission and this one");
   });
 });
 

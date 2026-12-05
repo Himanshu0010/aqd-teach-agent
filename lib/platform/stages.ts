@@ -111,7 +111,10 @@ export function classificationProblem(input: ClassifyInput, result: Classificati
   return unknown.length === 0 ? null : `unknown category ids: ${listOf(unknown)}`;
 }
 
-/** Every evidence and counterexample id of every finding must be an item of the batch. */
+/**
+ * Every evidence and counterexample id of every finding must be an item of the batch, and a pattern or an exception must
+ * cite at least one item: a regularity nothing shows is not a finding. A gap is what the batch cannot show, so it may cite none.
+ */
 export function findingsProblem(input: EvidenceBatchInput, result: EvidenceFindings): string | null {
   const batch = new Set(input.items.map((item) => item.id));
   const problems: string[] = [];
@@ -119,8 +122,26 @@ export function findingsProblem(input: EvidenceBatchInput, result: EvidenceFindi
     for (const finding of findings) {
       const unknown = [...finding.evidenceIds, ...finding.counterexampleIds].filter((id) => !batch.has(id));
       if (unknown.length > 0) problems.push(`${kind} "${finding.id}" cites evidence outside the batch: ${listOf(unknown)}`);
+      if (kind !== "gap" && finding.evidenceIds.length === 0) problems.push(`${kind} "${finding.id}" cites no evidence`);
     }
   }
+  return joined(problems);
+}
+
+/** Commit-time form of research findings: `support` is the platform's count of the items a finding cites, not the model's claim. */
+export function settleFindings(result: EvidenceFindings): EvidenceFindings {
+  const counted = (findings: EvidenceFindings["patterns"]) => findings.map((finding) => ({ ...finding, support: finding.evidenceIds.length }));
+  return { ...result, patterns: counted(result.patterns), exceptions: counted(result.exceptions), gaps: counted(result.gaps) };
+}
+
+/**
+ * The brief is the hard limit of every later stage, so it must keep the two safeguards the interpret prompt demands:
+ * handing a message to the owner stays possible, and replying to anyone stays forbidden.
+ */
+export function briefProblem(brief: GoalBrief): string | null {
+  const problems: string[] = [];
+  if (!brief.permittedActions.includes("review")) problems.push('the brief must permit "review"');
+  if (!brief.forbiddenActions.some((action) => action.trim().toLowerCase() === "reply")) problems.push('the brief must forbid "reply"');
   return joined(problems);
 }
 
@@ -131,9 +152,12 @@ const addressOf = (destination: string): string => {
 };
 
 /**
- * A proposal may cite only evidence of the index, use only the actions and recipients the owner allowed, and ask 3 to 7
- * questions on the first pass. Cross-references inside the proposal (categories, recipient ids, rule ids) are the
- * ManualProposal schema's job and are already enforced when this runs.
+ * A proposal may cite only evidence of the index, use only the actions and recipients the owner allowed, ground every rule
+ * that moves mail away from the owner (forward, skip) in at least one item, leave every unanswered question defaulting to
+ * review, and ask 3 to 7 questions on the first pass. A review rule may cite nothing: it is the safe outcome, and the
+ * safety rules (bank details, sensitive attachments) are wanted even when the history holds no example. Cross-references
+ * inside the proposal (categories, recipient ids, rule ids) are the ManualProposal schema's job and are already enforced
+ * when this runs.
  */
 export function manualProblem(input: SynthesisInput, proposal: ManualProposal): string | null {
   const problems: string[] = [];
@@ -150,6 +174,10 @@ export function manualProblem(input: SynthesisInput, proposal: ManualProposal): 
   const permitted = new Set<string>(input.brief.permittedActions);
   for (const rule of proposal.rules) {
     if (!permitted.has(rule.action)) problems.push(`rule "${rule.id}" uses the action "${rule.action}", which the brief does not permit`);
+    if (rule.action !== "review" && rule.evidenceIds.length === 0) problems.push(`rule "${rule.id}" uses the action "${rule.action}" without citing any evidence`);
+  }
+  for (const question of proposal.questions) {
+    if (question.defaultOutcome !== "review") problems.push(`question "${question.id}" defaults to "${question.defaultOutcome}"; an unanswered question defaults to review`);
   }
   const widened = proposal.brief.permittedActions.filter((action) => !permitted.has(action));
   if (widened.length > 0) problems.push(`the brief was widened with ${listOf(widened)}`);
@@ -172,6 +200,27 @@ export function manualProblem(input: SynthesisInput, proposal: ManualProposal): 
   const firstPass = input.previousQuestions.length === 0 && Object.keys(input.answers).length === 0;
   if (firstPass && proposal.questions.length < 3) problems.push("the first pass needs 3 to 7 questions");
   return joined(problems);
+}
+
+/**
+ * Commit-time form of a validated proposal. The numbers the platform can count replace the model's: coverage comes from
+ * the input, and a rule's `support` is the number of items it cites. Reviewer notes survive only when the reviewer the
+ * attempt froze is still enabled now.
+ */
+export async function finalizeManual(input: SynthesisInput, proposal: ManualProposal): Promise<ManualProposal> {
+  const settled: ManualProposal = {
+    ...proposal,
+    coverage: { ...input.coverage },
+    rules: proposal.rules.map((rule) => ({ ...rule, support: rule.evidenceIds.length })),
+  };
+  if (settled.reviewerNotes === undefined) return settled;
+  const attachment = reviewerAttachmentFor("synthesis", input.attachments);
+  const current =
+    attachment !== undefined &&
+    (await isAttachmentStillCurrent({ agentId: input.scope.agentId, attachmentId: attachment.id, revision: attachment.revision, stage: "synthesis" }));
+  if (current) return settled;
+  const { reviewerNotes: _dropped, ...withoutNotes } = settled;
+  return withoutNotes;
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -245,6 +294,7 @@ const researchSpec: StageSpec<EvidenceBatchInput, EvidenceFindings> = {
   }),
   body: (input) => ({ task: "research_batch", batchId: input.batchId, brief: input.brief, items: input.items }),
   problem: findingsProblem,
+  finalize: async (_input, result) => settleFindings(result),
 };
 
 const synthesisSpec: StageSpec<SynthesisInput, ManualProposal> = {
@@ -275,19 +325,7 @@ const synthesisSpec: StageSpec<SynthesisInput, ManualProposal> = {
     recipients: input.recipients,
   }),
   problem: manualProblem,
-  async finalize(input, proposal) {
-    // The coverage numbers come from the platform, not from the model.
-    const settled = { ...proposal, coverage: input.coverage };
-    if (settled.reviewerNotes === undefined) return settled;
-    // Reviewer notes survive only when the reviewer the attempt froze is still enabled at commit time.
-    const attachment = reviewerAttachmentFor("synthesis", input.attachments);
-    const current =
-      attachment !== undefined &&
-      (await isAttachmentStillCurrent({ agentId: input.scope.agentId, attachmentId: attachment.id, revision: attachment.revision, stage: "synthesis" }));
-    if (current) return settled;
-    const { reviewerNotes: _dropped, ...withoutNotes } = settled;
-    return withoutNotes;
-  },
+  finalize: finalizeManual,
 };
 
 const interpretSpec: StageSpec<InterpretInput, GoalBrief> = {
@@ -299,7 +337,7 @@ const interpretSpec: StageSpec<InterpretInput, GoalBrief> = {
   attachments: () => undefined,
   initialData: (input, attemptId) => ({ attemptId, scope: input.scope, runId: input.runId }),
   body: (input) => ({ task: "interpret_goal", title: input.title, goal: input.goal, narration: input.narration, answers: input.answers }),
-  problem: () => null,
+  problem: (_input, brief) => briefProblem(brief),
 };
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -346,16 +384,41 @@ function failureFrom(error: string | null): { reason: FailureReason; detail: str
   return reason && match ? { reason, detail: match[2]! } : { reason: "model_error", detail: error ?? "The attempt failed." };
 }
 
-/** A short, secret-free reason for a failed model run, as far as Flue lets us see it (it redacts the provider's own error). */
+/** Flue error types are lowercase snake_case codes; anything else is not safe to copy into a row. */
+const SAFE_CODE = /^[a-z][a-z0-9_.-]{0,63}$/;
+const SAFE_SUBMISSION_ID = /^[A-Za-z0-9_-]{1,100}$/;
+const codeOf = (value: unknown): string | undefined => (typeof value === "string" && SAFE_CODE.test(value) ? value : undefined);
+
+/**
+ * A fixed-form reason for a failed model run, built only from structured fields: Flue's error type and the submission id.
+ * The text of the error is never stored or returned. For `operation_failed` it is the provider's own message, which can
+ * quote the prompt (so the mail) or echo a key, and no redaction list can promise to catch every shape of secret. The
+ * full text stays in the Flue runtime, in the settlement record of the submission named here.
+ */
 function reasonOf(error: unknown): string {
-  const err = error as { message?: string; cause?: { message?: unknown; type?: unknown } | string; submissionId?: string } | null;
-  const cause = err?.cause;
-  const causeMessage = typeof cause === "string" ? cause : typeof cause?.message === "string" ? cause.message : "";
-  const text =
-    typeof cause === "object" && cause?.type === "internal_error"
-      ? `the model call failed (${causeMessage}); the provider's message is in the runtime log${err?.submissionId ? ` under ${err.submissionId}` : ""}`
-      : causeMessage || err?.message || String(error);
-  return text.replace(/\b(?:sk|key|token|secret)[-_][A-Za-z0-9_-]{12,}/gi, "[redacted]").slice(0, 300);
+  const err = error as { type?: unknown; cause?: { type?: unknown } | string | null; submissionId?: unknown } | null;
+  const type = codeOf(typeof err?.cause === "object" ? err.cause?.type : undefined) ?? codeOf(err?.type);
+  const submission = typeof err?.submissionId === "string" && SAFE_SUBMISSION_ID.test(err.submissionId) ? err.submissionId : undefined;
+  return `the model call failed${type ? ` (${type})` : ""}; the provider's message is not kept here, see the Flue runtime${submission ? ` under ${submission}` : ""}`;
+}
+
+/** What Flue refused, by type and status only: its message can quote the request, which carries the evidence. */
+function refusalReason(error: FlueError): string {
+  const status = (error as { status?: unknown }).status;
+  return `Flue refused the stage request (${codeOf(error.type) ?? "unknown"}${typeof status === "number" ? `, status ${status}` : ""}).`;
+}
+
+/**
+ * What a schema rejected, without the rejected values: they are the model's words (or the input's) and can quote the
+ * mail. Valibot's messages end in the value (`... but received "<value>"`, `Invalid UUID: Received "<value>"`), so
+ * everything from "received" on is cut, and the path says where.
+ */
+export function schemaProblem(issues: readonly v.BaseIssue<unknown>[]): string {
+  return issues
+    .slice(0, 5)
+    .map((issue) => `${issue.path?.map((item) => String(item.key)).join(".") || "result"}: ${issue.message.replace(/:? (?:but )?[Rr]eceived\b[\s\S]*$/, "")}`)
+    .join("; ")
+    .slice(0, 300);
 }
 
 /** A 4xx FlueError is a request Flue refused (a conflicting key, invalid initial data): retrying the same request cannot succeed. */
@@ -465,7 +528,7 @@ export function createPlatformStages(options: PlatformStagesOptions): PlatformSt
   async function run<I, O>(spec: StageSpec<I, O>, raw: unknown): Promise<StageResult<O>> {
     const started = now().getTime();
     const parsed = v.safeParse(spec.inputSchema, raw);
-    if (!parsed.success) throw new StageInputError(`Invalid ${spec.stage} stage input: ${v.summarize(parsed.issues).slice(0, 300)}`);
+    if (!parsed.success) throw new StageInputError(`Invalid ${spec.stage} stage input: ${schemaProblem(parsed.issues)}`);
     const input = parsed.output;
     const scope = spec.scope(input);
     const inputDigest = digestOf(input);
@@ -524,7 +587,7 @@ export function createPlatformStages(options: PlatformStagesOptions): PlatformSt
           dispatched = await init(agent, { id: row.instance_id }).dispatch(request);
         }
       } catch (error) {
-        if (isRefusal(error)) return fail(row, parseSettled, "model_error", `Flue refused the stage request (${error.type}): ${reasonOf(error)}`);
+        if (isRefusal(error)) return fail(row, parseSettled, "model_error", refusalReason(error));
         throw error;
       }
       const { rows } = await query<{ receipt: unknown }>(
@@ -570,11 +633,14 @@ export function createPlatformStages(options: PlatformStagesOptions): PlatformSt
     const raw = reply.data[STAGE_PARTS[spec.stage]]?.at(-1);
     if (raw === undefined) return fail(row, parseSettled, "missing_result", `The model finished without calling the ${spec.stage} result tool.`);
     const checked = v.safeParse(spec.outputSchema, raw);
-    if (!checked.success) return fail(row, parseSettled, "invalid_result", `The result does not match its schema: ${v.summarize(checked.issues).slice(0, 300)}`);
+    if (!checked.success) return fail(row, parseSettled, "invalid_result", `The result does not match its schema: ${schemaProblem(checked.issues)}`);
     const problem = spec.problem(input, checked.output);
     if (problem !== null) return fail(row, parseSettled, "invalid_result", problem);
 
-    const value = spec.finalize ? await spec.finalize(input, checked.output) : checked.output;
+    // The committed value must parse again: a settled result is replayed through the same schema (see `acquire`).
+    const finalized = v.safeParse(spec.outputSchema, spec.finalize ? await spec.finalize(input, checked.output) : checked.output);
+    if (!finalized.success) return fail(row, parseSettled, "invalid_result", `The settled result does not match its schema: ${schemaProblem(finalized.issues)}`);
+    const value = finalized.output;
     const { rowCount } = await query(
       `update stage_attempts set status = 'settled', result = $3::jsonb, error = null, updated_at = $4
        where id = $1 and agent_id = $2 and status = 'dispatched'`,

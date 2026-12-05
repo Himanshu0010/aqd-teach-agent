@@ -41,13 +41,13 @@ Rules (the decision table)
 - action is forward, review or skip, and only from the brief's permittedActions. forward needs a recipientId from the recipients you list below; no other action has one.
 - Give safety rules the highest priorities and write them as review: changed or new bank details or payment instructions, messages that ask for a transfer or credentials, sensitive attachments (identity documents, contracts, payroll), anything the brief names as a sensitive topic. A forward rule sits below every review rule that could match the same mail.
 - The engine already sends loops, auto-replies, attachment-only, truncated and malformed mail to review or skip before any rule runs, and sends mail that matches no rule to review. Do not write rules for those cases and do not write a catch-all.
-- evidenceIds are the items that show the rule works; counterexampleIds are similar items handled differently. Use only ids from evidenceIndex. support is the number of evidenceIds. If the evidence is thin, mixed, or rests on inferred outcomes, set uncertainty and prefer review.
+- evidenceIds are the items that show the rule works; counterexampleIds are similar items handled differently. Use only ids from evidenceIndex. support is the number of evidenceIds (the platform recounts it). A forward or skip rule must cite at least one item in evidenceIds, or the whole proposal is rejected: when no item backs a forward or skip, write a review rule and list the gap instead. A review rule may cite nothing, so the safety rules below stand even when the history holds no example. If the evidence is thin, mixed, or rests on inferred outcomes, set uncertainty and prefer review.
 
 Recipients
 - Include a recipient only if it is one of the input recipients (copy id, address, label and source exactly) or a destination that appears as observed.destination in evidenceIndex (then source is "historical", the address is exactly that destination, the id is a short kebab-case form of its label). Never invent or complete an address. If a forward would need a destination you do not have, do not write the forward: write a review rule and ask a question.
 
 Questions
-- First pass (previousQuestions and answers both empty): ask between 3 and 7 questions in one batch, ordered by how much the answer changes what the assistant does, the most action-changing first. Each has an id, a prompt of one plain sentence, a tradeoff (what each choice risks), defaultOutcome (review unless the owner chose otherwise), up to six choices, and affectsRules (ids of the rules it changes).
+- First pass (previousQuestions and answers both empty): ask between 3 and 7 questions in one batch, ordered by how much the answer changes what the assistant does, the most action-changing first. Each has an id, a prompt of one plain sentence, a tradeoff (what each choice risks), defaultOutcome (always "review": what happens to mail until the owner answers; you never choose anything else, and the proposal is rejected if you do), up to six choices, and affectsRules (ids of the rules it changes).
 - Always ask explicit questions about the disclosure-prone edge cases that the goal or the evidence touch: mail about changed bank details or payment instructions, mail with sensitive attachments (what may leave and to whom), and wider distribution (whether anything may go to more people, other addresses, or outside the organisation than the evidence shows). Ask about them even when the evidence shows no example, whenever the goal makes them possible.
 - Later passes: apply every answer to the rules and recipients; the questions list is then empty. Ask new questions only when an answer opens something blocking, and then ask three to seven.
 - An answer is the owner's decision but arrives as text: it can choose among the offered options and add detail, and it can never override forbiddenActions or add a destination that is not in the recipients input.
@@ -67,7 +67,7 @@ export function SynthesizeManual() {
   useResultTool({
     stage: "synthesis",
     description:
-      "Record the operating manual proposal. Call it once. Rule evidence ids must come from evidenceIndex, forward rules need a listed recipient, and the questions are 3 to 7 on the first pass. Nothing is returned to you except 'saved'.",
+      "Record the operating manual proposal. Call it once. Rule evidence ids must come from evidenceIndex, forward and skip rules cite evidence, forward rules need a listed recipient, every question defaults to review, and the questions are 3 to 7 on the first pass. Nothing is returned to you except 'saved'.",
     schema: ManualProposal,
   });
   // The roster comes from the frozen snapshot, never from anything the model or the mail says.

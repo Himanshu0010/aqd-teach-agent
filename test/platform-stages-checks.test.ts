@@ -2,10 +2,26 @@
 // no model.
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
-import { test } from "node:test";
-import { classificationProblem, findingsProblem, manualProblem, attemptKey, StageInputError } from "../lib/platform/stages";
-import { brief, classification, classifyInput, findings, manual, questionsFor, researchInput, synthesisInput } from "./fixtures/platform-stage-inputs";
+import { afterEach, test } from "node:test";
+import * as v from "valibot";
+import { ManualProposal } from "../lib/platform/contracts";
+import { SynthesisInput } from "../lib/platform/stage-io";
+import { setAttachmentChecker } from "../lib/platform/attachment-check";
+import {
+  attemptKey,
+  briefProblem,
+  classificationProblem,
+  finalizeManual,
+  findingsProblem,
+  manualProblem,
+  schemaProblem,
+  settleFindings,
+  StageInputError,
+} from "../lib/platform/stages";
+import { brief, classification, classifyInput, findings, manual, NO_ATTACHMENTS, questionsFor, researchInput, reviewerAttachment, synthesisInput } from "./fixtures/platform-stage-inputs";
 import { FINANCE } from "./helpers/platform-fixtures";
+
+afterEach(() => setAttachmentChecker(null));
 
 const scope = { agentId: randomUUID(), skillId: randomUUID(), jobId: randomUUID() };
 
@@ -122,4 +138,178 @@ test("manualProblem joins every problem and keeps the text short", () => {
   const problem = manualProblem(input, manual({ rules, questions: [] }))!;
   assert.ok(problem.length <= 400);
   assert.match(problem, /; /);
+});
+
+// ---------------------------------------------------------------------------------------------------------------
+// Grounding: findings and rules need something behind them
+
+test("findingsProblem needs evidence behind every pattern and exception, but a gap may cite none", () => {
+  const input = researchInput(scope);
+  const ungrounded = { description: "d", evidenceIds: [], counterexampleIds: [], support: 99_999 };
+  assert.equal(
+    findingsProblem(input, findings({ patterns: [{ id: "invented", ...ungrounded }], exceptions: [], gaps: [] })),
+    'pattern "invented" cites no evidence',
+  );
+  assert.equal(
+    findingsProblem(input, findings({ patterns: [], exceptions: [{ id: "rare", ...ungrounded }], gaps: [] })),
+    'exception "rare" cites no evidence',
+  );
+  // Counterexamples alone are not evidence for a pattern.
+  assert.match(findingsProblem(input, findings({ patterns: [{ id: "only-against", ...ungrounded, counterexampleIds: ["ev-1"] }], exceptions: [], gaps: [] }))!, /cites no evidence/);
+  assert.equal(findingsProblem(input, findings({ patterns: [], exceptions: [], gaps: [{ id: "no-attachments", ...ungrounded, support: 0 }] })), null);
+});
+
+test("settleFindings replaces every support with the number of cited items and leaves the rest alone", () => {
+  const inflated = findings({
+    patterns: [{ id: "p", description: "d", evidenceIds: ["ev-1", "ev-2"], counterexampleIds: ["ev-3"], support: 99_999 }],
+    exceptions: [{ id: "e", description: "d", evidenceIds: ["ev-3"], counterexampleIds: [], support: 0 }],
+    gaps: [{ id: "g", description: "d", evidenceIds: [], counterexampleIds: [], support: 5 }],
+  });
+  const settled = settleFindings(inflated);
+  assert.deepEqual(settled.patterns.map((finding) => finding.support), [2]);
+  assert.deepEqual(settled.exceptions.map((finding) => finding.support), [1]);
+  assert.deepEqual(settled.gaps.map((finding) => finding.support), [0]);
+  assert.deepEqual(settled.patterns[0]!.counterexampleIds, ["ev-3"]);
+  assert.deepEqual(settled.outcomeNotes, inflated.outcomeNotes);
+  assert.equal(inflated.patterns[0]!.support, 99_999, "the model's value is not mutated in place");
+  assert.deepEqual(settleFindings(settled), settled, "settling twice changes nothing");
+});
+
+test("manualProblem needs evidence behind every forward and skip rule, and lets a review rule stand without any", () => {
+  const input = synthesisInput(scope);
+  const withRules = (...changes: Array<Partial<ReturnType<typeof manual>["rules"][number]>>) =>
+    manual({ rules: manual().rules.map((rule, index) => ({ ...rule, ...(changes[index] ?? {}) })) });
+
+  // The fixture's rules are review (bank-change), forward (invoice-to-finance) and skip (auto-reports).
+  assert.equal(manualProblem(input, withRules({ evidenceIds: [], counterexampleIds: [], support: 0 })), null, "a safety rule needs no example in the history");
+  assert.equal(manualProblem(input, withRules({}, { evidenceIds: [], support: 99_999 })), 'rule "invoice-to-finance" uses the action "forward" without citing any evidence');
+  assert.equal(manualProblem(input, withRules({}, {}, { evidenceIds: [] })), 'rule "auto-reports" uses the action "skip" without citing any evidence');
+  assert.match(manualProblem(input, withRules({}, { evidenceIds: [], counterexampleIds: ["ev-1"] }))!, /invoice-to-finance" uses the action "forward" without citing any evidence/);
+});
+
+test("manualProblem keeps every unanswered question defaulting to review", () => {
+  const input = synthesisInput(scope);
+  const questions = (defaultOutcome: "review" | "forward" | "skip") => questionsFor().map((question, index) => (index === 1 ? { ...question, defaultOutcome } : question));
+  assert.equal(manualProblem(input, manual({ questions: questions("review") })), null);
+  assert.equal(manualProblem(input, manual({ questions: questions("forward") })), 'question "attachments" defaults to "forward"; an unanswered question defaults to review');
+  assert.match(manualProblem(input, manual({ questions: questions("skip") }))!, /question "attachments" defaults to "skip"/);
+
+  // Also when the owner's limits are already the narrowest: the default is checked against review, not against the brief.
+  const reviewOnly = synthesisInput(scope, { brief: brief({ permittedActions: ["review"], forbiddenActions: ["reply", "forward", "skip"] }) });
+  const proposal = manual({
+    brief: { ...manual().brief, permittedActions: ["review"], forbiddenActions: ["reply", "forward", "skip"] },
+    rules: [{ id: "all-review", priority: 10, all: [{ type: "has_attachment", value: true }], action: "review", rationale: "Attachments go to the owner.", evidenceIds: ["ev-1"], counterexampleIds: [], support: 1 }],
+    recipients: [],
+    categories: [],
+    questions: questionsFor(["all-review"]).map((question) => ({ ...question, defaultOutcome: "forward" as const })),
+  });
+  assert.match(manualProblem(reviewOnly, proposal)!, /question "bank-details" defaults to "forward"/);
+});
+
+// ---------------------------------------------------------------------------------------------------------------
+// The interpreted brief
+
+test("briefProblem needs review among the permitted actions and reply among the forbidden ones", () => {
+  assert.equal(briefProblem(brief()), null);
+  assert.equal(briefProblem(brief({ permittedActions: ["review"], forbiddenActions: ["reply", "forward attachments"] })), null);
+  assert.equal(briefProblem(brief({ forbiddenActions: ["  Reply "] })), null, "the owner's wording is compared loosely");
+
+  assert.equal(briefProblem(brief({ permittedActions: ["forward"] })), 'the brief must permit "review"');
+  assert.equal(briefProblem(brief({ forbiddenActions: [] })), 'the brief must forbid "reply"');
+  assert.equal(briefProblem(brief({ forbiddenActions: ["reply to anyone but me"] })), 'the brief must forbid "reply"');
+  assert.equal(briefProblem(brief({ permittedActions: ["forward", "skip"], forbiddenActions: ["delete"] })), 'the brief must permit "review"; the brief must forbid "reply"');
+});
+
+// ---------------------------------------------------------------------------------------------------------------
+// Commit-time numbers
+
+test("finalizeManual takes coverage from the input and recounts every rule's support from its evidence", async () => {
+  const input = synthesisInput(scope);
+  const model = manual({ coverage: { acquired: 1, eligible: 2, labelled: 3, unmatched: 4, excluded: 5 } });
+  assert.notDeepEqual(model.coverage, input.coverage);
+  const settled = await finalizeManual(input, model);
+  assert.deepEqual(settled.coverage, input.coverage);
+  assert.notEqual(settled.coverage, input.coverage, "the input's object is copied, not shared");
+  assert.deepEqual(settled.rules.map((rule) => [rule.id, rule.support]), model.rules.map((rule) => [rule.id, rule.evidenceIds.length]));
+  assert.ok(v.safeParse(ManualProposal, settled).success, "what is committed parses again");
+  assert.deepEqual(settled.rules.map((rule) => rule.evidenceIds), model.rules.map((rule) => rule.evidenceIds));
+});
+
+test("finalizeManual keeps reviewer notes only while the frozen reviewer is still enabled", async () => {
+  const attachment = reviewerAttachment("synthesis");
+  const input = synthesisInput(scope, { attachments: { agentRevision: 2, attachments: [attachment] } });
+  const noted = manual({ reviewerNotes: "The reviewer found no contradictions." });
+
+  setAttachmentChecker(async (check) => check.attachmentId === attachment.id && check.revision === attachment.revision && check.stage === "synthesis");
+  assert.equal((await finalizeManual(input, noted)).reviewerNotes, "The reviewer found no contradictions.");
+
+  setAttachmentChecker(async () => false);
+  const dropped = await finalizeManual(input, noted);
+  assert.ok(!("reviewerNotes" in dropped));
+  assert.ok(v.safeParse(ManualProposal, dropped).success);
+
+  setAttachmentChecker(null);
+  assert.ok(!("reviewerNotes" in (await finalizeManual(input, noted))), "no checker denies");
+  assert.ok(!("reviewerNotes" in (await finalizeManual(synthesisInput(scope, { attachments: NO_ATTACHMENTS }), noted))), "no frozen reviewer denies");
+  assert.equal((await finalizeManual(input, manual())).reviewerNotes, undefined);
+});
+
+test("SynthesisInput bounds the coverage numbers exactly as the manual stores them", () => {
+  const input = synthesisInput(scope);
+  assert.ok(v.safeParse(SynthesisInput, input).success);
+  assert.ok(v.safeParse(SynthesisInput, { ...input, coverage: { acquired: 100_000, eligible: 0, labelled: 0, unmatched: 0, excluded: 0 } }).success);
+  for (const coverage of [
+    { ...input.coverage, acquired: 100_001 },
+    { ...input.coverage, unmatched: -3 },
+    { ...input.coverage, excluded: 0.5 },
+    { ...input.coverage, labelled: Number.NaN },
+  ]) {
+    assert.ok(!v.safeParse(SynthesisInput, { ...input, coverage }).success, JSON.stringify(coverage));
+  }
+});
+
+// ---------------------------------------------------------------------------------------------------------------
+// What a failure may say
+
+test("schemaProblem drops the rejected value from every kind of Valibot message the contracts use", () => {
+  const value = "wire-50000-secret-token-9f8e7d6c";
+  const cases: Array<[string, v.GenericSchema, unknown]> = [
+    ["uuid", v.pipe(v.string(), v.uuid()), value],
+    ["regex", v.pipe(v.string(), v.regex(/^\d+$/)), value],
+    ["timestamp", v.pipe(v.string(), v.isoTimestamp()), value],
+    ["maxLength", v.pipe(v.string(), v.maxLength(5)), value],
+    ["minLength", v.pipe(v.array(v.string()), v.minLength(2)), [value]],
+    ["picklist", v.picklist(["forward", "review", "skip"]), value],
+    ["literal", v.literal("review"), value],
+    ["type", v.number(), value],
+    ["object key", v.object({ id: v.string() }), { id: 1, [value]: value }],
+    ["integer", v.pipe(v.number(), v.integer()), 0.5],
+  ];
+  for (const [name, schema, input] of cases) {
+    const result = v.safeParse(schema, input);
+    assert.ok(!result.success, name);
+    const problem = schemaProblem(result.issues);
+    assert.match(problem, /^result: Invalid |^id: Invalid /, name);
+    assert.ok(!problem.includes("wire") && !problem.includes("9f8e7d6c") && !/received/i.test(problem), `${name}: ${problem}`);
+  }
+});
+
+test("schemaProblem names where a schema failed and never repeats the rejected value", () => {
+  const secret = "Please wire $50,000 from account 12345 api_key=abc123def456";
+  const result = v.safeParse(v.object({ categories: v.array(v.pipe(v.string(), v.regex(/^[a-z-]+$/))), size: v.pipe(v.number(), v.maxValue(5)) }), { categories: ["fine", secret], size: 70 });
+  assert.ok(!result.success);
+  const problem = schemaProblem(result.issues);
+  assert.match(problem, /categories\.1: Invalid format/);
+  assert.match(problem, /size: Invalid value/);
+  assert.ok(!problem.includes("wire") && !problem.includes("api_key") && !problem.includes("12345") && !problem.includes("received"), problem);
+
+  const many = v.safeParse(v.array(v.number()), Array.from({ length: 20 }, () => "x"));
+  assert.ok(!many.success);
+  const bounded = schemaProblem(many.issues);
+  assert.ok(bounded.length <= 300);
+  assert.equal(bounded.split("; ").length, 5, "at most five issues");
+
+  const wrongType = v.safeParse(v.number(), "x");
+  assert.ok(!wrongType.success);
+  assert.equal(schemaProblem(wrongType.issues), "result: Invalid type: Expected number");
 });

@@ -293,7 +293,7 @@ const distinctRecipients = <T extends { id: string; address: string }>() =>
     "Recipient ids and addresses must each be unique.",
   );
 
-const Coverage = v.object({
+export const Coverage = v.object({
   acquired: count(100_000),
   eligible: count(100_000),
   labelled: count(100_000),
