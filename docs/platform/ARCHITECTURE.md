@@ -1,0 +1,251 @@
+# Personal agent platform: implementation spec
+
+This is the build contract for [AGENT_PLATFORM_EXECUTION_PLAN.md](../../AGENT_PLATFORM_EXECUTION_PLAN.md). The plan explains why. This file pins names, boundaries, wire formats, and conventions so separate pull requests fit together. If code and this file disagree, fix one of them in the same PR.
+
+## The loop we are building
+
+From the product discussion that started this work:
+
+1. A person has **one personal agent**. They add skills (and specialist subagents) to it.
+2. They describe a task in their own words, typed or narrated: "this is my inbox, this is how I want you to triage it".
+3. The agent studies past data (an import, or read-only Gmail they connect), finds the patterns and the human caveats, and proposes a rule table.
+4. It asks the clarifying questions **in one batch**, then produces a **succinct operating manual** the person signs off.
+5. The person clicks start in **shadow mode** (log what it would do) and later **live**. They can limit it, for example "never reply, only triage".
+6. They add the shared agent address to the mailing group. From the next email, the skill handles mail on its own, auditable and pausable.
+
+The pilot has one shared WhatsApp number and one shared email address. Inbound traffic is routed to the right person's agent by verified sender (WhatsApp) or verified enrolled source (email).
+
+## Processes
+
+| Process | Entry | Owns |
+| --- | --- | --- |
+| Next app (`npm run dev`, port 4310) | `app/` | Dashboard, owner-scoped APIs, signed mail ingress endpoint, WhatsApp loopback RPC. Never runs platform Flue agents. Writes jobs to PostgreSQL. |
+| Platform worker (`npm run platform:worker`) | `scripts/platform-worker.ts` | Leased jobs: research stages, mail decisions, outbox sends, replay. Starts its **own** Flue runtime with the platform agents and its own SQLite file. |
+| WhatsApp worker (`npm run whatsapp`) | `scripts/whatsapp.ts` | Unchanged transport. Talks to the app over loopback RPC. |
+| Email Worker (Cloudflare) | `workers/email-ingress/` | SMTP reception for the shared address. Signs and POSTs each message to the app ingress. Also exposes a signed `/send` endpoint that sends through the `send_email` binding (verified destinations only). |
+
+Migrations run outside request handlers: `npm run platform:migrate`.
+
+## Environment
+
+| Variable | Used by | Meaning |
+| --- | --- | --- |
+| `AQD_PLATFORM_DATABASE_URL` | app, worker | PostgreSQL for all platform state. When unset, the dashboard shows the platform as not configured and legacy browser features keep working. |
+| `PLATFORM_FLUE_DB` | worker | Flue SQLite path. Default `$AQD_RUNS_DIR/platform-flue.db`. Tests use `:memory:`. |
+| `PLATFORM_MODEL` | worker | Default model for platform stages. Default `anthropic/claude-sonnet-5-5`. |
+| `PLATFORM_SYNTH_MODEL`, `PLATFORM_CLASSIFY_MODEL` | worker | Per-stage overrides. Fall back to `PLATFORM_MODEL`. |
+| `AQD_AGENT_EMAIL_ADDRESS` | app, worker | The shared agent address, for example `agent@agents.suomoto.law`. |
+| `AQD_EMAIL_INGRESS_SECRET`, `AQD_EMAIL_INGRESS_KEY_ID` | app, Email Worker | HMAC secret (at least 32 bytes) and key id for Worker → app ingress. |
+| `AQD_EMAIL_SEND_URL`, `AQD_EMAIL_SEND_SECRET`, `AQD_EMAIL_SEND_KEY_ID` | worker, Email Worker | Worker `/send` endpoint and its separate HMAC credential. |
+| `CLOUDFLARE_EMAIL_API_TOKEN`, `CLOUDFLARE_ACCOUNT_ID` | worker | Optional Cloudflare Email Sending REST transport. |
+| `AQD_MAIL_TRANSPORT` | worker | `fake` (default), `cloudflare-worker`, or `cloudflare-rest`. |
+| `AQD_OUTBOUND_DISABLED` | worker | `1` blocks every outbound send (global stop) in addition to the database control. |
+| `COMPOSIO_API_KEY` (alias `COMPOSION_API_KEY`) | app, worker | Composio key. Accept both spellings. If both are set with different values, fail at startup with a clear error. A `ck_` key is a Composio Connect consumer key used against `https://connect.composio.dev/mcp` with header `x-consumer-api-key`. |
+| `AQD_TEST_PLATFORM_DB_URL` | tests | Enables the PostgreSQL lane. Local default container: `postgresql://postgres:aqd@127.0.0.1:55432/aqd_platform`. |
+
+Add every new variable to `.env.example` with a one-line comment.
+
+## Directory layout
+
+```text
+lib/platform/
+  config.ts            env parsing (Composio alias rule, transport choice, models)
+  db.ts                pg Pool, withTransaction, migration runner
+  migrations/NNN_*.sql forward-only SQL, applied in order, recorded in platform_migrations
+  contracts.ts         Valibot schemas and TS types shared by every module below
+  digest.ts            canonical JSON + sha256 helpers (approval digests, effect keys)
+  agents.ts            personal agents: provision, resolve by owner/phone, legacy skill projection
+  subagents.ts         subagent templates registry + owner attachments
+  skills.ts            email skills, authoring state machine, immutable versions, SKILL.md rendering
+  activations.ts       activation state machine, generations, trigger bindings
+  connections.ts       data connections (Composio Connect, import)
+  audit.ts             audit_events writer
+  jobs.ts              enqueue, lease (FOR UPDATE SKIP LOCKED), complete, fail with backoff
+  flue.ts              platform Flue runtime boot (worker only)
+  stages.ts            keyed Flue stage attempts: freeze, dispatch, recover, read, CAS commit
+  mail/mime.ts         MIME → NormalizedMail (postal-mime), bounded, sanitized
+  mail/source.ts       source identity candidates from headers + Cloudflare Authentication-Results
+  mail/ingress.ts      signature verification + admission transaction
+  mail/signing.ts      HMAC request signing/verification shared with the Email Worker
+  policy.ts            deterministic rule evaluation over NormalizedMail + Classification
+  decide.ts            mail.decide job: pinned version → classify (if needed) → decision (+ outbox row)
+  outbox.ts            authorize + send + reconcile; effect ledger
+  transport/{types,fake,cloudflare-worker,cloudflare-rest}.ts
+  sources/import.ts    .eml batch and CSV import into evidence_refs
+  sources/gmail.ts     GmailEvidenceSource interface + Composio Connect implementation + fake
+  research.ts          research run orchestration across stages
+  replay.ts            policy replay and fresh simulation
+  activity.ts          owner-scoped activity queries
+  worker.ts            job loop wiring all handlers
+agents/platform/
+  interpret-goal.ts    'platform-interpret-goal'
+  research-evidence.ts 'platform-research-evidence'
+  synthesize-manual.ts 'platform-synthesize-manual'
+  classify-mail.ts     'platform-classify-mail'
+  evidence-reviewer.ts subagent template (defineSubagent), mounted only when attached and enabled
+workers/email-ingress/
+  wrangler.jsonc, src/index.ts, src/signing.ts (byte-identical algorithm to lib/platform/mail/signing.ts), test/
+app/api/agent/...      owner-scoped APIs (below)
+app/api/platform/ingress/email/route.ts   public, signed
+app/components/agent/  personal agent home UI
+scripts/platform-worker.ts, scripts/platform-migrate.ts, scripts/platform-e2e.ts, scripts/platform-eval.ts
+test/platform-*.test.ts
+```
+
+## Data model
+
+PostgreSQL is the source of truth. Use `uuid` primary keys generated in SQL (`gen_random_uuid()`), `timestamptz` times, and `jsonb` for structured payloads. Every owner-linked table carries `agent_id` and is read through owner-scoped queries (`where agent_id = $1`). Tests run each file in its own random schema through `search_path`.
+
+| Table | Key columns and invariants |
+| --- | --- |
+| `platform_migrations` | `name` primary key, `applied_at`. |
+| `personal_agents` | `id`, `owner_id text unique not null` (equals `AuthUser.id`), `display_name`, `revision int` (bumps on any attachment or capability change), timestamps. Provisioning is `insert … on conflict (owner_id) do nothing` then select, so concurrent first use yields one row. |
+| `agent_revisions` | `(agent_id, revision)` primary key, `change jsonb`, `actor`, `created_at`. One row per revision bump. |
+| `subagent_attachments` | `id`, `agent_id`, `template_id`, `template_version int`, `display_name`, `allowed_stages text[]`, `scope jsonb`, `skill_ids uuid[]` (null means all skills), `enabled bool`, `revision int`, `removed_at`, timestamps. Partial unique `(agent_id, template_id) where removed_at is null`. |
+| `skills` | `id`, `agent_id`, `kind` (`email_triage` or `browser_legacy`), `title`, `goal`, `authoring_state` (`draft`, `researching`, `needs_answers`, `ready_for_review`, `approved`), `legacy_procedure_id text`, `intent jsonb` (raw intent or reviewed transcript), timestamps. Unique `(agent_id, legacy_procedure_id)`. |
+| `skill_versions` | `id`, `skill_id`, `agent_id`, `version int`, `manual jsonb` (approved `ManualProposal`), `recipients jsonb` (approved destinations), `skill_md text`, `evaluator_version text`, `research_run_id`, `capability_revision int`, `digest text`, `approved_by`, `approved_at`. Unique `(skill_id, version)`. A trigger rejects `update` and `delete`. |
+| `connections` | `id`, `agent_id`, `vendor` (`composio_connect`, `import`), `account_label`, `mailbox`, `status` (`pending`, `active`, `revoked`), `scope jsonb`, `secret_ref text` (env var name or encrypted reference, never the secret), timestamps, `revoked_at`. |
+| `evidence_sources` | `id`, `agent_id`, `skill_id`, `kind` (`import`, `gmail`), `connection_id`, `query jsonb` (bounds: query, after, before, max_messages), `status`, `counters jsonb` (listed, fetched, accepted, skipped, errored, excluded). |
+| `research_runs` | `id`, `agent_id`, `skill_id`, `revision int`, `status` (`queued`, `interpreting`, `awaiting_scope`, `acquiring`, `researching`, `synthesizing`, `needs_answers`, `ready_for_review`, `failed`, `cancelled`), `brief jsonb`, `findings jsonb`, `proposal jsonb`, `answers jsonb`, `recipients jsonb`, `metrics jsonb`, `attachment_revision int`, `model_config jsonb`, `error text`, timestamps. |
+| `evidence_refs` | `id`, `agent_id`, `source_id`, `external_id`, `thread_key`, `received_at`, `from_addr`, `to_addrs text[]`, `subject`, `excerpt text` (bounded, sanitized), `has_attachments bool`, `observed jsonb` (`{action, destination, basis}` with basis `labelled`, `sent_copy`, `owner_verified`, `inferred`, `unknown`), `cohort` (`train`, `holdout`), `content_hash`, `expires_at`. Unique `(source_id, external_id)`. |
+| `replay_items` | `id`, `agent_id`, `skill_id`, `version_id` or `research_run_id`, `evidence_id`, `kind` (`policy`, `fresh`), `predicted jsonb`, `expected jsonb`, `agrees bool`, `created_at`. |
+| `trigger_bindings` | `id`, `agent_id`, `skill_id`, `shared_address`, `source_identity`, `source_kind` (`list`, `sender`), `verification jsonb`, `enabled bool`, timestamps. Partial unique `(shared_address, source_identity) where enabled` across all agents. |
+| `activations` | `skill_id` primary key, `agent_id`, `version_id`, `mode` (`paused`, `shadow`, `live`), `generation int` (bumps on every mode, version, or recipient change), `allowed_recipients text[]`, `daily_cap int` (default 10), `updated_by`, `updated_at`. `live` requires a non-empty recipient list that is a subset of the version's approved recipients. |
+| `inbound_events` | `id`, `delivery_key text unique`, `shared_address`, `source_identity`, `binding_id`, `agent_id`, `skill_id`, `version_id`, `generation`, `mode` (all pinned at admission, null when unassigned), `status` (`admitted`, `unassigned`, `contested`, `duplicate_conflict`, `rejected`), `message_id`, `content_hash`, `mail jsonb` (bounded `NormalizedMail`), `review_reason`, `received_at`. |
+| `jobs` | `id`, `kind`, `agent_id`, `ref_id`, `payload jsonb`, `status` (`queued`, `leased`, `done`, `failed`, `cancelled`), `attempts int`, `max_attempts int`, `lease_owner`, `lease_until`, `run_after`, `last_error`, timestamps. Unique `(kind, ref_id)` where a job must exist once. |
+| `decisions` | `id`, `event_id unique`, `agent_id`, `skill_id`, `version_id`, `generation`, `mode`, `action` (`forward`, `review`, `skip`), `rule_id`, `recipient`, `reason`, `classification jsonb`, `stage_attempt_id`, `created_at`. |
+| `stage_attempts` | `id`, `job_id`, `agent_id`, `attachment_revision`, `stage`, `flue_agent`, `instance_id`, `idempotency_key unique`, `input_digest`, `receipt jsonb` (`uid`, `submissionId`), `status` (`frozen`, `dispatched`, `settled`, `failed`, `superseded`), `result jsonb`, `error`, timestamps. |
+| `outbox_effects` | `id`, `effect_key unique` (sha256 of trigger delivery key + skill + action + recipient), `agent_id`, `skill_id`, `decision_id`, `version_id`, `generation`, `recipient`, `payload jsonb`, `payload_hash`, `status` (`pending`, `authorized`, `sent`, `unknown`, `failed`, `suppressed`, `cancelled`), timestamps. |
+| `effect_attempts` | `id`, `effect_id`, `attempt int`, `status` (`started`, `accepted`, `rejected`, `unknown`), `provider_message_id`, `response jsonb`, `started_at`, `finished_at`. Unique `(effect_id, attempt)`. |
+| `send_counters` | `(skill_id, day date)` primary key, `count int`. Reserved atomically during authorization. |
+| `platform_controls` | `key text` primary key, `value jsonb`. `outbound_disabled` is the global stop. |
+| `audit_events` | `id`, `agent_id`, `actor`, `operation`, `target`, `detail jsonb` (redacted, no mail bodies), `created_at`. |
+
+## Contracts (`lib/platform/contracts.ts`)
+
+All model-facing and wire-facing shapes are Valibot schemas with exported inferred types.
+
+- `NormalizedMail`: `messageId`, `from {address, name}`, `to string[]`, `cc string[]`, `replyTo`, `subject` (≤ 500), `date`, `text` (plain text, ≤ 20 000 chars, HTML converted to text, scripts and remote resources dropped), `attachments [{filename, mimeType, size}]` (metadata only), `headers` (allowlisted: `list-id`, `list-post`, `x-google-group-id`, `auto-submitted`, `x-auto-response-suppress`, `precedence`, `x-aqd-effect`, `in-reply-to`, `references`, `return-path`, `delivered-to`, `x-original-from`), `authResults` (parsed `{dkim: [{result, domain}], spf, dmarc, issuer}` from the first Cloudflare-prepended `Authentication-Results`), `rawSha256`, `rawSize`, `truncated`.
+- `GoalBrief`: `objective`, `permittedActions` (subset of `forward`, `review`, `skip`), `forbiddenActions` (for example `reply`), `sources`, `sensitiveTopics`, `recipientCandidates`, `unknowns`, `assumptions`.
+- `EvidenceFindings`: per batch `patterns [{id, description, evidenceIds, counterexampleIds, support}]`, `exceptions [...]`, `gaps [...]`, `outcomeNotes`.
+- `Category`: `{id (kebab), description, examples evidenceIds}`. Semantic predicates refer to category ids.
+- `Predicate`: discriminated union on `type`:
+  - `from_domain {domains}`, `from_address {addresses}`, `subject_contains {terms}`, `body_contains {terms}`, `has_attachment {value}`, `header_present {name}`, `auto_generated {}` (Auto-Submitted, Precedence bulk/auto_reply, delivery status notifications), `category {id}` (semantic, needs classification).
+- `Rule`: `id` (kebab, stable), `priority int`, `all Predicate[]`, `action` (`forward`, `review`, `skip`), `recipientId?` (required for forward), `rationale`, `evidenceIds`, `counterexampleIds`, `support int`, `uncertainty?`.
+- `Question`: `id`, `prompt`, `tradeoff`, `defaultOutcome` (`review` unless the owner chose otherwise), `choices [{id, label}]`, `affectsRules string[]`.
+- `ManualProposal`: `brief GoalBrief`, `coverage {acquired, eligible, labelled, unmatched, excluded}`, `categories Category[]`, `rules Rule[]`, `recipients [{id, address, label, source: 'historical'|'owner'}]`, `gaps string[]`, `questions Question[]` (3–7 on the first pass, empty when all answered), `manualMarkdown` (readable in a minute), `reviewerNotes?` (from the Evidence reviewer, already validated).
+- `Classification`: `categories string[]` (ids from the pinned version only), `observations string[]` (short), `abstain bool`, `reason`.
+- `Decision`: `action`, `ruleId | null`, `recipient | null`, `reason`, `matchedRuleIds string[]`.
+
+## Policy semantics (`lib/platform/policy.ts`)
+
+`evaluate(version, mail, classification | null) → Decision` is pure and deterministic.
+
+1. Mandatory guards first, in this order, each yields `review` (or `skip` for loops) with a stable reason code:
+   - `loop`: mail carries `X-AQD-Effect`, comes from the shared agent address, or is a bounce or auto-reply to the agent → `skip` with reason `loop`.
+   - `attachment_only`: text under 40 non-whitespace characters and at least one attachment → `review`.
+   - `truncated` or `malformed` → `review`.
+2. Evaluate every rule. A rule matches when all predicates hold. A `category` predicate holds only if `classification` is present, not abstaining, and lists that id.
+3. If any rule needs a category and classification is missing, abstaining, or lists an id unknown to the version → `review` with reason `classification_unavailable`.
+4. Highest priority match wins. Two matches at the same top priority with different `(action, recipientId)` → `review` with reason `conflict`.
+5. No match → `review` with reason `no_rule` (the default row of the manual).
+6. `forward` resolves `recipientId` against the version's approved recipients. Unknown recipient → `review` with `unknown_recipient`.
+
+`decide.ts` adds live-only checks before creating an outbox row: recipient is in `activations.allowed_recipients`, recipient is not the shared address or the source list address, mode and generation still match the pinned values. A failed check records the decision with action `review` and reason, and no outbox row.
+
+Classification is needed only when the version has a `category` predicate that could change the outcome. Deterministic-only versions never call the model.
+
+## Email ingress protocol
+
+Shared by `workers/email-ingress/src/signing.ts` and `lib/platform/mail/signing.ts`.
+
+- Headers: `x-aqd-key-id`, `x-aqd-timestamp` (unix seconds), `x-aqd-signature` = lowercase hex `HMAC-SHA256(secret, canonical)`.
+- `canonical` = `${METHOD}\n${pathname}\n${timestamp}\n${keyId}\n${sha256hex(rawBody)}`.
+- Verifier: constant-time compare, key id must match, `|now − timestamp| ≤ 300`, body ≤ 1 MiB. Verify before JSON parsing.
+- `POST /api/platform/ingress/email` body (JSON): `{ v: 1, envelope: { from, to }, receivedAt, rawSize, rawSha256, raw: base64 | null, truncated: boolean, cfAuthenticationResults: string | null }`. The Worker reads at most 512 KiB of raw MIME. Over the cap it sends `raw: null, truncated: true` and the app records a review reason.
+- App responses: `200 { status: 'admitted' | 'duplicate' | 'unassigned' | 'contested' | 'rejected', eventId }` only after the transaction commits. `401` bad signature. `400` malformed body. `5xx` transient. The Worker throws on any non-2xx except 400/401 so Cloudflare returns a temporary SMTP failure and the sender retries. On 400/401 it calls `message.setReject()` with a short reason.
+- Delivery key: `sha256(source_identity + '\n' + normalized Message-ID)`, or a content fingerprint (from, to, subject, date, first 4 KiB of text) when Message-ID is missing. A repeat key with the same `content_hash` → `duplicate`. Same key with different content → `duplicate_conflict` and review.
+- Worker `/send` (outbound): `POST /send`, same signing scheme with the send credential, body `{ v: 1, effectKey, from, to, subject, text }`. The Worker builds a `text/plain; charset=utf-8` MIME message with header `X-AQD-Effect: <effectKey>` and sends through `env.SEND_EMAIL`. Response `200 { accepted: true, messageId }` or `4xx/5xx { accepted: false, error }`.
+
+### Source identity (`lib/platform/mail/source.ts`)
+
+Candidate identities, in priority order:
+
+1. `list:<list-id>` when a `List-Id` header is present and a DKIM pass exists for the list's domain or a known group relay domain.
+2. `sender:<lowercased envelope or From address>` when DKIM passes for the From domain (or SPF passes for the envelope domain) per the Cloudflare `Authentication-Results`.
+
+Admission resolves exactly one enabled binding at the shared address among the candidates. None → `unassigned` (kept out of owner activity and model input). More than one → `contested`. Failing authentication never produces a binding match.
+
+## Flue stage contract (`lib/platform/stages.ts`)
+
+- One Flue instance per stage attempt. `instance_id = ${stage}-${attemptId}`. Freeze the attempt row (input digest, agent revision, model config) before dispatch.
+- `init(agent, { id: instance_id, uid: null })`, then `handle.dispatch({ message: { kind: 'signal', type: 'aqd.stage', body: <bounded JSON>, attributes: { jobId, attemptId } }, initialData: <frozen opaque ids>, idempotencyKey: attempt.idempotency_key })`. Save the receipt.
+- Recovery: if a receipt exists, `init(agent, { id })` then `read(receipt.submissionId)`. If no receipt is saved and dispatch throws `AgentInstanceExistsError`, redispatch the exact frozen request with the same key on a handle without `uid` (Flue dedups on the key).
+- Read with a stage budget (classify 25 s, research batch 4 min, synthesis 6 min). A read timeout cancels only the wait. Deliberate cancellation calls `abort()`.
+- Each agent writes its single result through one named `useDataWriter` part from a terminating tool. Accept exactly the last write, validate with Valibot, then validate ids (rule, category, evidence, recipient) against the frozen packet. Commit with compare-and-set on `stage_attempts.status = 'dispatched'` and the job's current attempt. Superseded attempts never commit.
+- Tools resolve owner, job, source, consent, and version in code on every call. Evidence tools return bounded, redacted packets. No sandbox, no browser, no mail actions, no general-purpose delegate in platform agents.
+
+### Evidence reviewer subagent
+
+Template id `evidence-reviewer`, version 1. Defined once with `defineSubagent` in `agents/platform/evidence-reviewer.ts`. Allowed stages: `research`, `synthesis`. It receives a bounded brief (rules and the evidence ids/excerpts they cite) and returns contradictions, missing example types, and weak rules as text. The research or synthesis stage mounts it with `useSubagent` only when the frozen `initialData.attachments` snapshot includes an enabled attachment for that stage, and the stage tools recheck the attachment is still enabled at call time and at commit. Its findings go into `reviewerNotes` only after the parent stage validates them. Disabling or removing the attachment bumps the agent revision, so in-flight attempts frozen with the old revision cannot commit reviewer notes.
+
+## Jobs
+
+| Kind | `ref_id` | Handler |
+| --- | --- | --- |
+| `research.interpret` | research run | InterpretGoal → `awaiting_scope`. |
+| `research.acquire` | research run | Gmail pagination via adapter with bounds, or confirm import; split cohorts by thread and time. |
+| `research.evidence` | research run + batch | ResearchEvidence for one frozen batch (≤ 25 items). Concurrency cap 3 per run. |
+| `research.synthesize` | research run + revision | SynthesizeManual → `needs_answers` or `ready_for_review`, then policy replay on holdout. |
+| `mail.decide` | inbound event | Decision path above. |
+| `outbox.send` | outbox effect | Authorize, send once, record attempt. |
+| `replay.fresh` | skill version | Fresh simulation on holdout, read-only. |
+
+Leases are 60 s with heartbeat. Expired leases return to the queue with backoff for replay-safe work. `outbox.send` is never retried automatically after an attempt reached `started` without a proven rejection; it becomes `unknown` and needs an operator.
+
+## Owner APIs
+
+All under `app/api/agent/`, all use `requireUser` from `lib/api-auth.ts`, and all resolve the caller's personal agent from the session. IDs from the client are only looked up inside that agent. Not found and not owned look identical (404).
+
+| Route | Methods |
+| --- | --- |
+| `/api/agent` | `GET` profile (provisions on first use), catalog summary, platform status |
+| `/api/agent/skills` | `GET` list (browser + email), `POST` create email skill `{title, goal, narration?}` |
+| `/api/agent/skills/[id]` | `GET` detail (draft, run, proposal, versions, activation), `PATCH` title/goal |
+| `/api/agent/skills/[id]/narration` | `POST` audio → transcript via existing `lib/transcribe.ts` |
+| `/api/agent/skills/[id]/research` | `POST` start or confirm scope `{source: {kind:'import'} | {kind:'gmail', connectionId, query, after, before, maxMessages}}` |
+| `/api/agent/skills/[id]/imports` | `POST` multipart `.eml` files or one CSV |
+| `/api/agent/skills/[id]/answers` | `POST` `{answers: {questionId: choiceId | text}, recipients: [{id, address, label}]}` |
+| `/api/agent/skills/[id]/approve` | `POST` `{runId, revision, digest}` → immutable version |
+| `/api/agent/skills/[id]/activation` | `POST` `{mode, versionId, allowedRecipients?, dailyCap?}` |
+| `/api/agent/skills/[id]/bindings` | `GET`, `POST` enroll source `{sourceIdentity}` or from a captured test message `{eventId}`, `DELETE` |
+| `/api/agent/subagents` | `GET` templates + attachments, `POST` attach `{templateId, displayName, allowedStages, skillIds}` |
+| `/api/agent/subagents/[id]` | `PATCH` rename/scope/enable/disable, `DELETE` remove |
+| `/api/agent/connections` | `GET`, `POST` start Composio Connect link for Gmail |
+| `/api/agent/connections/[id]` | `GET` status refresh, `DELETE` revoke |
+| `/api/agent/activity` | `GET ?skill=&status=&mode=` decisions, effects, research events |
+| `/api/agent/effects/[id]` | `POST` resolve unknown effect `{resolution: 'sent'|'not_sent'}` |
+| `/api/platform/ingress/email` | `POST` public, signed (above) |
+
+## Dashboard
+
+The signed-in home becomes the personal agent with tabs **Skills**, **Subagents**, **Connections**, **Activity**. Skills lists existing browser skills (opening the current browser flow unchanged) and email skills. New email skill flow: name and goal, typed or narrated description, choose examples (import or Gmail), research progress with coverage, one batch of questions, manual review with rule table and evidence links and replay agreement, approve, enroll feed, shadow, live, pause. Activity shows source, version, mode, matched rule, reason, effect status, timestamps, with filters. Follow the existing CSS-module style and tokens in `app/components/tokens.ts`.
+
+## WhatsApp
+
+Resolve the verified sender to the user, then to their personal agent (provision if needed). The catalog given to the selector includes email skills as status-only entries. Selecting one returns its activation mode, last decisions summary, and the dashboard link. Browser skills keep the current flow. Email skills cannot be configured or approved over WhatsApp.
+
+## Testing
+
+- `npm test` runs `tsx --test lib/*.test.ts test/*.test.ts`. New tests live in `test/platform-*.test.ts`.
+- PostgreSQL tests skip when `AQD_TEST_PLATFORM_DB_URL` is unset and otherwise create a random schema, run migrations into it, and drop it at the end.
+- Flue tests use `fauxProvider` from `@earendil-works/pi-ai` with `setProvider`, `FLUE_DB=:memory:` or a temp file, and model ids like `faux/test`. One fresh instance per test case.
+- Crash and recovery tests run the worker in a child process.
+- Never put real mail, real addresses other than test fixtures, or secrets in fixtures.
+
+## Conventions for contributors
+
+- Read `AGENTS.md`. Next.js 16.4.6 differs from older versions: read the relevant guide in `node_modules/next/dist/docs/` before writing a route handler or page.
+- TypeScript strict, ESM, `.ts` imports without extensions as the repo does today. Valibot for runtime validation. No new dependency without a reason in the PR description.
+- Keep secrets out of logs, prompts, job payloads, and audit details.
+- `npm run typecheck`, `npm test`, and `npm run build` must pass before a PR merges.
