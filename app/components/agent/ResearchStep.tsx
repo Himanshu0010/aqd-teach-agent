@@ -1,8 +1,41 @@
 "use client";
 
-import { coverageItems, plural, researchProgress, RESEARCH_TEXT, sourceCounterItems } from "./format";
-import type { EmailSkillDetail } from "@/lib/platform/views";
+import { coverageItems, observedText, plural, researchProgress, RESEARCH_TEXT, sourceCounterItems } from "./format";
+import type { EmailSkillDetail, EvidenceView, FindingView } from "@/lib/platform/views";
 import styles from "./skill-page.module.css";
+
+function FindingList({ title, items, evidence, empty }: { title: string; items: readonly FindingView[]; evidence: Record<string, EvidenceView>; empty?: string }) {
+  if (items.length === 0) return empty ? <p className={styles.muted}>{empty}</p> : null;
+  return (
+    <div>
+      <h4 className={styles.citedTitle}>{title}</h4>
+      <ul className={styles.patterns}>
+        {items.map((finding) => {
+          const shown = finding.evidenceIds.flatMap((id) => (evidence[id] ? [evidence[id]!] : []));
+          return (
+            <li key={`${finding.id}:${finding.description}`}>
+              <strong>{finding.description}</strong>
+              <span>{plural(finding.support, "message")} behind it</span>
+              {shown.length > 0 && (
+                <details className={styles.details}>
+                  <summary>Example messages</summary>
+                  <ul className={styles.cited}>
+                    {shown.map((item) => (
+                      <li key={item.id}>
+                        <strong>{item.subject || "(no subject)"}</strong>
+                        <span>From {item.from || "an unknown sender"} · {observedText(item.observed)}</span>
+                      </li>
+                    ))}
+                  </ul>
+                </details>
+              )}
+            </li>
+          );
+        })}
+      </ul>
+    </div>
+  );
+}
 
 /**
  * Step 3: the agent studying the examples. Live progress while it works (the page refreshes every few seconds), then
@@ -65,21 +98,37 @@ export default function ResearchStep({ detail }: { detail: EmailSkillDetail }) {
       )}
 
       {proposal && (
-        <div>
-          <h3 className={styles.subhead}>Patterns it found</h3>
-          {proposal.categories.length === 0 ? (
-            <p className={styles.muted}>No repeating kinds of mail stood out. The rules rely on senders, subjects, and headers.</p>
+        <div className={styles.stack}>
+          <h3 className={styles.subhead}>What the agent found</h3>
+          {research.findings === null ? (
+            <p className={styles.muted}>The findings of this run are not available.</p>
           ) : (
-            <ul className={styles.patterns}>
-              {proposal.categories.map((category) => (
-                <li key={category.id}>
-                  <strong>{category.description}</strong>
-                  <span>{plural(category.examples.length, "example")} cited</span>
-                </li>
-              ))}
-            </ul>
+            <>
+              <FindingList title="Patterns" items={research.findings.patterns} evidence={research.evidence} empty="It found no repeating patterns in these messages." />
+              <FindingList title="Exceptions and cases handled differently" items={research.findings.exceptions} evidence={research.evidence} />
+              <FindingList title="What it could not settle" items={research.findings.gaps} evidence={research.evidence} />
+              {research.findings.outcomeNotes.length > 0 && (
+                <div>
+                  <h4 className={styles.citedTitle}>How far the history can be trusted</h4>
+                  <ul className={styles.bullets}>{research.findings.outcomeNotes.map((note) => <li key={note}>{note}</li>)}</ul>
+                </div>
+              )}
+            </>
           )}
-          <p className={styles.muted}>{plural(proposal.rules.length, "rule")} written from these patterns.</p>
+          {proposal.categories.length > 0 && (
+            <div>
+              <h4 className={styles.citedTitle}>Kinds of mail it will have to recognise</h4>
+              <ul className={styles.patterns}>
+                {proposal.categories.map((category) => (
+                  <li key={category.id}>
+                    <strong>{category.description}</strong>
+                    <span>{plural(category.examples.length, "example")} cited</span>
+                  </li>
+                ))}
+              </ul>
+            </div>
+          )}
+          <p className={styles.muted}>{plural(proposal.rules.length, "rule")} written from these findings. You review them in the Manual step.</p>
         </div>
       )}
 

@@ -72,6 +72,10 @@ export type ReplayMetrics = {
   wouldForwardUnlabelled: number;
   /** Evidence ids of labelled items whose decision differs from what was done. */
   disagreements: string[];
+  /** What the manual would do with each disagreeing message (at most MAX_DISAGREEMENT_DETAILS), so the owner can compare it with what was done. Absent in results stored before it existed. */
+  disagreementDecisions?: { evidenceId: string; action: Decision["action"]; ruleId: string | null; recipient: string | null; reason: string }[];
+  /** Labelled would-forward items where the destination was not compared because where the message actually went is not a destination the owner approved. */
+  destinationNotGraded?: number;
   /** Messages that needed a classification and how it went. */
   classification: { needed: number; used: number; missing: number };
 };
@@ -138,12 +142,27 @@ function context(sharedAddress: string | undefined): PolicyContext {
   return { sharedAddress: sharedAddress ?? agentEmailAddress() ?? "" };
 }
 
-/** The ground-truth judgement of one decision. `comparable` is false when what was done is not known for sure. */
-export function judge(decision: Decision, observed: ObservedOutcome): { comparable: boolean; agrees: boolean } {
-  if (observed.action === null || !AUTHORITATIVE_BASES.includes(observed.basis)) return { comparable: false, agrees: true };
-  const sameDestination = observed.action !== "forward" || observed.destination === null || decision.recipient === observed.destination.toLowerCase();
-  return { comparable: true, agrees: decision.action === observed.action && sameDestination };
+/** The address of a destination as history recorded it: `Finance <finance@example.com>` and `finance@example.com` are one. */
+const addressOfDestination = (value: string): string => (/<([^<>]+)>/.exec(value)?.[1] ?? value).trim().toLowerCase();
+
+/** The most disagreeing messages whose decision is stored with the metrics. */
+const MAX_DISAGREEMENT_DETAILS = 50;
+
+/**
+ * The ground-truth judgement of one decision. `comparable` is false when what was done is not known for sure. A forward is
+ * judged on its action and its destination, except when `destinations` (the addresses the manual may forward to) is given
+ * and where the message actually went is not among them: the owner chose another destination than history used, so the
+ * destination cannot match by construction and only the action is judged. `destinationGraded` says whether it was.
+ */
+export function judge(decision: Decision, observed: ObservedOutcome, destinations?: ReadonlySet<string>): { comparable: boolean; agrees: boolean; destinationGraded: boolean } {
+  if (observed.action === null || !AUTHORITATIVE_BASES.includes(observed.basis)) return { comparable: false, agrees: true, destinationGraded: false };
+  const went = observed.action === "forward" && observed.destination !== null ? addressOfDestination(observed.destination) : null;
+  const graded = went !== null && (destinations === undefined || destinations.has(went));
+  const sameDestination = !graded || decision.recipient === went;
+  return { comparable: true, agrees: decision.action === observed.action && sameDestination, destinationGraded: graded };
 }
+
+const approvedDestinations = (policy: PolicyVersion): ReadonlySet<string> => new Set(policy.recipients.map((recipient) => recipient.address.trim().toLowerCase()));
 
 // ---------------------------------------------------------------------------------------------------------------
 // Fresh simulation
@@ -159,6 +178,10 @@ export type FreshSimulationInput = ReplaySubject & {
   jobId: string;
   sharedAddress?: string;
   concurrency?: number;
+  /** Aborts when the job's lease is gone (it was cancelled, or taken over): no further message is classified and nothing is written. */
+  signal?: AbortSignal;
+  /** Asked before the items are stored: false means the work is no longer wanted (the run was cancelled or superseded), so nothing is written. */
+  stillWanted?: () => Promise<boolean>;
 };
 
 /**
@@ -175,6 +198,7 @@ export async function freshSimulation(db: Queryable, input: FreshSimulationInput
   const classifiable = hasCategoryRules(subject.policy);
 
   const predictions = await mapLimit(items, input.concurrency ?? DEFAULT_CLASSIFY_CONCURRENCY, async (ref): Promise<FreshPrediction> => {
+    if (input.signal?.aborted) throw new ReplayInterruptedError("The work was cancelled.");
     const mail = toNormalizedMail(ref);
     if (!classifiable || !needsClassification(subject.policy, mail, ctx)) {
       return { decision: evaluate(subject.policy, mail, null, ctx), classification: null, classifier: "not_needed" };
@@ -185,6 +209,7 @@ export async function freshSimulation(db: Queryable, input: FreshSimulationInput
     return { decision: evaluate(subject.policy, mail, null, ctx), classification: null, classifier: "failed", failure: `${result.reason}: ${result.detail}`.slice(0, 200) };
   });
 
+  if (input.signal?.aborted || (input.stillWanted !== undefined && !(await input.stillWanted()))) throw new ReplayInterruptedError("The work is no longer wanted.");
   await replaceItems(db, input.agentId, subject, "fresh", items.map((ref, index) => ({ ref, predicted: predictions[index]! })));
   const used = predictions.filter((prediction) => prediction.classifier === "used").length;
   const failed = predictions.filter((prediction) => prediction.classifier === "failed").length;
@@ -227,7 +252,7 @@ async function mapLimit<T, R>(items: readonly T[], limit: number, fn: (item: T) 
 // ---------------------------------------------------------------------------------------------------------------
 // Policy replay
 
-export type PolicyReplayInput = ReplaySubject & { agentId: string; sharedAddress?: string };
+export type PolicyReplayInput = ReplaySubject & { agentId: string; sharedAddress?: string; signal?: AbortSignal; stillWanted?: () => Promise<boolean> };
 
 /**
  * Decides every held-out message again with the pure evaluator and the classifications a fresh simulation saved,
@@ -260,8 +285,9 @@ export async function policyReplay(db: Queryable, input: PolicyReplayInput): Pro
     return { ref, decision, predicted: { decision, classification } };
   });
 
+  if (input.signal?.aborted || (input.stillWanted !== undefined && !(await input.stillWanted()))) throw new ReplayInterruptedError("The work is no longer wanted.");
   await replaceItems(db, input.agentId, subject, "policy", rows.map((row) => ({ ref: row.ref, predicted: row.predicted })));
-  const metrics = summarizeReplay(rows.map((row) => ({ evidenceId: row.ref.id, decision: row.decision, observed: row.ref.observed })), { needed, used, missing });
+  const metrics = summarizeReplay(rows.map((row) => ({ evidenceId: row.ref.id, decision: row.decision, observed: row.ref.observed })), { needed, used, missing }, approvedDestinations(subject.policy));
   return { metrics, repeatable: unstable.length === 0, unstable };
 }
 
@@ -285,7 +311,7 @@ async function replaceItems(db: Queryable, agentId: string, subject: Subject, ki
     await tx.query(`delete from replay_items where agent_id = $1 and kind = $2 and ${column} = $3`, [agentId, kind, subject.id]);
     for (const { ref, predicted } of rows) {
       const decision = (predicted as { decision: Decision }).decision;
-      const { agrees } = judge(decision, ref.observed);
+      const { agrees } = judge(decision, ref.observed, approvedDestinations(subject.policy));
       await tx.query(
         `insert into replay_items (agent_id, skill_id, ${column}, evidence_id, kind, predicted, expected, agrees)
          values ($1, $2, $3, $4, $5, $6::jsonb, $7::jsonb, $8)`,
@@ -304,10 +330,16 @@ const ratio = (part: number, whole: number): number | null => (whole === 0 ? nul
 const reasonCode = (reason: string): string => reason.split(":", 1)[0]!;
 
 /** The metrics of a set of replayed decisions. Pure, so the arithmetic can be checked on its own. */
-export function summarizeReplay(outcomes: readonly ReplayOutcome[], classification: ReplayMetrics["classification"] = { needed: 0, used: 0, missing: 0 }): ReplayMetrics {
+export function summarizeReplay(
+  outcomes: readonly ReplayOutcome[],
+  classification: ReplayMetrics["classification"] = { needed: 0, used: 0, missing: 0 },
+  destinations?: ReadonlySet<string>,
+): ReplayMetrics {
   const perRule: ReplayMetrics["perRule"] = {};
   const undecidedBy: Record<string, number> = {};
   const disagreements: string[] = [];
+  const disagreementDecisions: NonNullable<ReplayMetrics["disagreementDecisions"]> = [];
+  let destinationNotGraded = 0;
   let labelled = 0;
   let wouldForward = 0;
   let wouldReview = 0;
@@ -326,11 +358,17 @@ export function summarizeReplay(outcomes: readonly ReplayOutcome[], classificati
     else if (decision.action === "review") wouldReview++;
     else wouldSkip++;
 
-    const verdict = judge(decision, observed);
+    const verdict = judge(decision, observed, destinations);
     if (verdict.comparable) {
       labelled++;
       if (verdict.agrees) agreed++;
-      else disagreements.push(evidenceId);
+      else {
+        disagreements.push(evidenceId);
+        if (disagreementDecisions.length < MAX_DISAGREEMENT_DETAILS) {
+          disagreementDecisions.push({ evidenceId, action: decision.action, ruleId: decision.ruleId, recipient: decision.recipient, reason: decision.reason.slice(0, 120) });
+        }
+      }
+      if (decision.action === "forward" && observed.action === "forward" && observed.destination !== null && !verdict.destinationGraded) destinationNotGraded++;
     }
     if (decision.action === "forward") {
       if (verdict.comparable) {
@@ -354,6 +392,8 @@ export function summarizeReplay(outcomes: readonly ReplayOutcome[], classificati
     forwardPrecision: { predicted: forwardLabelled, correct: forwardCorrect, rate: ratio(forwardCorrect, forwardLabelled) },
     wouldForwardUnlabelled: forwardUnlabelled,
     disagreements,
+    disagreementDecisions,
+    destinationNotGraded,
     classification,
   };
 }

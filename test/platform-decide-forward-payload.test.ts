@@ -49,7 +49,7 @@ test("the payload is sent from the shared address to one recipient, with a fixed
       'This is a copy of an email, forwarded automatically by a personal agent (skill "Invoice triage", rule "invoice-to-finance").',
       "The text below was written by the original sender. It was not written by the agent or by the person who owns it.",
       "",
-      "Original from: Vendor Billing <billing@vendor.example.com>",
+      "Original from: Vendor Billing <billing@vendor.example.com> (sender not verified)",
       "Original date: 2026-03-02T09:15:00.000Z",
       "Original subject: Invoice INV-1001 for March services",
       "Agent rule: invoice-to-finance",
@@ -133,17 +133,17 @@ test("nothing the sender wrote can start a new line of the attribution block", (
   assert.equal(lines.length, 7, "the block is the same seven lines, whatever the sender wrote");
   assert.equal(lines.filter((line) => line.startsWith("Original from: ")).length, 1);
   assert.equal(lines.filter((line) => line.startsWith("Agent rule: ")).length, 1);
-  assert.match(lines[3]!, /^Original from: Vendor Original from: ceo@example\.com <billing@vendor\.example\.com>$/);
+  assert.match(lines[3]!, /^Original from: Vendor Original from: ceo@example\.com <billing@vendor\.example\.com> \(sender not verified\)$/);
 });
 
 test("a message with no sender address or no date is attributed honestly", () => {
   const nameless = buildForwardPayload(input({ mail: normalizedMail({ from: { address: "", name: "" }, date: null }) }));
-  assert.match(nameless.text, /^Original from: unknown sender$/m);
+  assert.match(nameless.text, /^Original from: unknown sender \(sender not verified\)$/m);
   assert.match(nameless.text, /^Original date: unknown$/m);
   const unaddressed = buildForwardPayload(input({ mail: normalizedMail({ from: { address: "", name: "Somebody" } }) }));
-  assert.match(unaddressed.text, /^Original from: Somebody \(no address\)$/m);
+  assert.match(unaddressed.text, /^Original from: Somebody \(no address\) \(sender not verified\)$/m);
   const bare = buildForwardPayload(input({ mail: normalizedMail({ from: { address: "x@vendor.example.com", name: "" } }) }));
-  assert.match(bare.text, /^Original from: x@vendor\.example\.com$/m);
+  assert.match(bare.text, /^Original from: x@vendor\.example\.com \(sender not verified\)$/m);
 });
 
 test("attachments are never carried, and the text says how many were left behind", () => {
@@ -197,4 +197,17 @@ test("an effect key refuses parts that could blur the boundaries between them", 
   assert.throws(() => effectKey(DELIVERY_KEY, "not-a-uuid", "forward", "finance@example.com"), TypeError);
   assert.throws(() => effectKey(DELIVERY_KEY, SKILL_ID, "forward", "finance@example.com\nforward"));
   assert.throws(() => effectKey(DELIVERY_KEY, SKILL_ID, "forward", ""));
+});
+
+test("the attribution says the sender is not verified unless the receiving server authenticated the From address", () => {
+  const authenticated = { dkim: [{ result: "pass", domain: "vendor.example.com" }], spf: null, dmarc: { result: "pass", domain: "vendor.example.com" }, issuer: "mx.cloudflare.net" };
+  const fromLine = (overrides: Parameters<typeof normalizedMail>[0]) => /^Original from: .*$/m.exec(buildForwardPayload(input({ mail: normalizedMail(overrides) })).text)![0];
+  assert.equal(fromLine({ authResults: authenticated }), "Original from: Billing <billing@vendor.example.com>");
+  assert.match(fromLine({ authResults: { ...authenticated, dmarc: { result: "fail", domain: "vendor.example.com" } } }), /\(sender not verified\)$/, "a failing DMARC verdict");
+  assert.match(fromLine({ authResults: { ...authenticated, dkim: [{ result: "pass", domain: "relay.example.net" }] } }), /\(sender not verified\)$/, "a signature by someone else's domain");
+  assert.match(fromLine({ authResults: null }), /\(sender not verified\)$/, "no authentication results at all");
+  assert.match(fromLine({ authResults: { ...authenticated, issuer: "mx.unknown.example" } }), /\(sender not verified\)$/, "an issuer nobody trusts");
+  assert.match(fromLine({ authResults: authenticated, malformed: true }), /\(sender not verified\)$/, "a malformed message is never verified");
+  // A domain with no DMARC policy still counts when a signature by that very domain passed.
+  assert.doesNotMatch(fromLine({ authResults: { ...authenticated, dmarc: { result: "none", domain: "vendor.example.com" } } }), /not verified/);
 });

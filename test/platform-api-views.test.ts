@@ -18,6 +18,8 @@ import {
   agentView,
   bindingItem,
   bindingView,
+  diffManuals,
+  findingsView,
   capturedMessages,
   connectionView,
   effectView,
@@ -313,4 +315,67 @@ test("bindings, imports, effects, and the detail of a skill that is not the agen
     assert.equal((await agentView(pool, agent, { isOperator: false, browserProcedureIds: [] })).counts.browserSkills, 0, "only procedures the caller verified are counted");
     assert.equal(profile.createdAt, agent.createdAt.toISOString());
   });
+});
+
+// ---------------------------------------------------------------------------------------------------------------
+// What the research found, and what a new manual changes
+
+const finding = (id: string, support: number, extra: Partial<{ description: string; evidenceIds: string[] }> = {}) => ({
+  id,
+  description: extra.description ?? `Description of ${id}`,
+  evidenceIds: extra.evidenceIds ?? ["e1", "e2", "e3", "e4"],
+  counterexampleIds: [],
+  support,
+});
+
+test("findingsView merges every batch into patterns, exceptions, gaps and caveats, strongest first, without repeating one", () => {
+  assert.equal(findingsView([]), null, "before any batch there is nothing to show");
+  const view = findingsView([
+    { patterns: [finding("vendor-invoices", 5), finding("statements", 2)], exceptions: [finding("bank-change", 3)], gaps: [], outcomeNotes: ["Most forwards here are inferred, not confirmed."] },
+    { patterns: [finding("vendor-invoices", 5), finding("receipts", 9)], exceptions: [], gaps: [finding("no-examples-of-refunds", 1)], outcomeNotes: ["Most forwards here are inferred, not confirmed.", "Few labelled examples."] },
+  ])!;
+  assert.deepEqual(view.patterns.map((entry) => entry.id), ["receipts", "vendor-invoices", "statements"], "strongest first, the same finding once");
+  assert.deepEqual(view.exceptions.map((entry) => entry.id), ["bank-change"]);
+  assert.deepEqual(view.gaps.map((entry) => entry.id), ["no-examples-of-refunds"]);
+  assert.deepEqual(view.outcomeNotes, ["Most forwards here are inferred, not confirmed.", "Few labelled examples."]);
+  assert.deepEqual(view.patterns[0]!.evidenceIds, ["e1", "e2", "e3"], "at most three example messages per finding");
+  const many = findingsView([{ patterns: Array.from({ length: 30 }, (_, index) => finding(`p${index}`, index)), exceptions: [], gaps: [], outcomeNotes: [] }])!;
+  assert.equal(many.patterns.length, 20, "bounded");
+});
+
+test("diffManuals says which rules and destinations a proposed manual adds, drops and changes against the running one", () => {
+  const rule = (id: string, extra: Record<string, unknown> = {}) => ({ id, priority: 50, all: [{ type: "from_domain" as const, domains: ["vendor.example.com"] }], action: "forward" as const, recipientId: "finance", rationale: "Because.", evidenceIds: [], counterexampleIds: [], support: 0, ...extra });
+  const finance = { id: "finance", address: "finance@example.com", label: "Finance", source: "owner" as const };
+  const current = { version: 2, rules: [rule("keep"), rule("drop"), rule("retarget"), rule("repriority"), rule("reword"), rule("rewire")], recipients: [finance] };
+  const audit = { id: "audit", address: "audit@example.com", label: "Audit", source: "owner" as const };
+  const next = diffManuals(current, {
+    rules: [
+      rule("keep"),
+      rule("new-rule"),
+      rule("retarget", { action: "review", recipientId: undefined }),
+      rule("repriority", { priority: 90 }),
+      rule("reword", { all: [{ type: "from_domain" as const, domains: ["other.example.com"] }] }),
+      rule("rewire", { recipientId: "audit" }),
+    ] as never,
+    recipients: [finance, audit],
+  });
+  assert.equal(next.fromVersion, 2);
+  assert.deepEqual([next.rulesAdded, next.rulesRemoved], [["new-rule"], ["drop"]]);
+  assert.deepEqual(next.rulesChanged, [
+    { id: "retarget", what: ["action", "destination"] },
+    { id: "repriority", what: ["priority"] },
+    { id: "reword", what: ["conditions"] },
+    { id: "rewire", what: ["destination"] },
+  ]);
+  assert.deepEqual([next.destinationsAdded, next.destinationsRemoved, next.destinationsChanged], [["Audit <audit@example.com>"], [], []]);
+  assert.equal(next.unchanged, false);
+
+  // A destination whose address changed moves every rule that forwards to it, and is said once as a destination.
+  const moved = diffManuals({ version: 2, rules: [rule("keep")], recipients: [finance] }, { rules: [rule("keep")] as never, recipients: [{ ...finance, address: "finance+new@example.com" }] });
+  assert.deepEqual(moved.destinationsChanged, ["Finance <finance+new@example.com>"]);
+  assert.deepEqual(moved.rulesChanged, [{ id: "keep", what: ["destination"] }]);
+
+  const same = diffManuals({ version: 1, rules: [rule("keep")], recipients: [finance] }, { rules: [rule("keep")] as never, recipients: [finance] });
+  assert.equal(same.unchanged, true);
+  assert.deepEqual(diffManuals({ version: 1, rules: [rule("keep")], recipients: [finance] }, { rules: [rule("keep")] as never, recipients: [] }).destinationsRemoved, ["Finance <finance@example.com>"]);
 });

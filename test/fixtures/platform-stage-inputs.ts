@@ -115,6 +115,7 @@ export function synthesisInput(scope: StageScope, overrides: Partial<SynthesisIn
     ],
     coverage: { acquired: 120, eligible: 100, labelled: 80, unmatched: 10, excluded: 20 },
     previousQuestions: [],
+    previousRules: [],
     answers: {},
     recipients: [FINANCE],
     attachments: NO_ATTACHMENTS,

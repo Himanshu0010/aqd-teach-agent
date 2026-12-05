@@ -304,18 +304,25 @@ const labelled = (action: ObservedOutcome["action"], destination: string | null 
 
 test("judge compares an authoritative outcome with a decision, destination included", () => {
   const forward = decision({ action: "forward", ruleId: "r", recipient: "finance@example.com", reason: "matched:r" });
-  assert.deepEqual(judge(forward, labelled("forward", "finance@example.com")), { comparable: true, agrees: true });
-  assert.deepEqual(judge(forward, labelled("forward", "Finance@Example.com")), { comparable: true, agrees: true }, "destinations compare ignoring case");
-  assert.deepEqual(judge(forward, labelled("forward", "audit@example.com")), { comparable: true, agrees: false });
-  assert.deepEqual(judge(forward, labelled("forward", null)), { comparable: true, agrees: true }, "a labelled forward with no destination only needs a forward");
-  assert.deepEqual(judge(forward, labelled("review")), { comparable: true, agrees: false });
-  assert.deepEqual(judge(decision({}), labelled("review")), { comparable: true, agrees: true });
-  assert.deepEqual(judge(decision({}), labelled("skip")), { comparable: true, agrees: false });
+  assert.deepEqual(judge(forward, labelled("forward", "finance@example.com")), { comparable: true, agrees: true, destinationGraded: true });
+  assert.deepEqual(judge(forward, labelled("forward", "Finance@Example.com")), { comparable: true, agrees: true, destinationGraded: true }, "destinations compare ignoring case");
+  assert.deepEqual(judge(forward, labelled("forward", "Finance Team <Finance@Example.com>")), { comparable: true, agrees: true, destinationGraded: true }, "a display name around the address does not matter");
+  assert.deepEqual(judge(forward, labelled("forward", "audit@example.com")), { comparable: true, agrees: false, destinationGraded: true });
+  // When history sent it somewhere the owner did not approve, the destination cannot match by construction: only the action is judged.
+  const approved = new Set(["finance@example.com"]);
+  assert.deepEqual(judge(forward, labelled("forward", "audit@example.com"), approved), { comparable: true, agrees: true, destinationGraded: false }, "an unapproved historical destination is not graded");
+  assert.deepEqual(judge(forward, labelled("forward", "Finance@Example.com"), approved), { comparable: true, agrees: true, destinationGraded: true });
+  assert.deepEqual(judge(decision({ recipient: "other@example.com" }), labelled("forward", "finance@example.com"), new Set(["finance@example.com", "other@example.com"])), { comparable: true, agrees: false, destinationGraded: true }, "an approved destination that differs still disagrees");
+  assert.deepEqual(judge(decision({}), labelled("forward", "audit@example.com"), approved), { comparable: true, agrees: false, destinationGraded: false }, "the action still has to match");
+  assert.deepEqual(judge(forward, labelled("forward", null)), { comparable: true, agrees: true, destinationGraded: false }, "a labelled forward with no destination only needs a forward");
+  assert.deepEqual(judge(forward, labelled("review")), { comparable: true, agrees: false, destinationGraded: false });
+  assert.deepEqual(judge(decision({}), labelled("review")), { comparable: true, agrees: true, destinationGraded: false });
+  assert.deepEqual(judge(decision({}), labelled("skip")), { comparable: true, agrees: false, destinationGraded: false });
   for (const basis of ["sent_copy", "owner_verified"] as const) assert.equal(judge(forward, { action: "forward", destination: "finance@example.com", basis }).comparable, true);
   for (const basis of ["inferred", "unknown"] as const) {
-    assert.deepEqual(judge(forward, { action: "forward", destination: "x@y.io", basis }), { comparable: false, agrees: true }, basis);
+    assert.deepEqual(judge(forward, { action: "forward", destination: "x@y.io", basis }), { comparable: false, agrees: true, destinationGraded: false }, basis);
   }
-  assert.deepEqual(judge(forward, { action: null, destination: null, basis: "labelled" }), { comparable: false, agrees: true });
+  assert.deepEqual(judge(forward, { action: null, destination: null, basis: "labelled" }), { comparable: false, agrees: true, destinationGraded: false });
 });
 
 test("summarizeReplay counts rules, actions, agreement, precision and disagreements", () => {
@@ -347,4 +354,34 @@ test("summarizeReplay counts rules, actions, agreement, precision and disagreeme
 test("summarizeReplay of nothing has zeroes and null rates", () => {
   const metrics = summarizeReplay([]);
   assert.deepEqual([metrics.items, metrics.reviewRate, metrics.agreement, metrics.forwardPrecision, metrics.disagreements, metrics.perRule, metrics.undecidedBy], [0, null, { compared: 0, agreed: 0, rate: null }, { predicted: 0, correct: 0, rate: null }, [], {}, {}]);
+});
+
+test("summarizeReplay names what the manual would do with each disagreement, and does not grade a destination the owner replaced", () => {
+  const forward = (recipient: string, ruleId = "invoices") => decision({ action: "forward", ruleId, recipient, reason: `matched:${ruleId}`, matchedRuleIds: [ruleId] });
+  // History forwarded to the old finance address. The owner approved only the new one.
+  const approved = new Set(["finance+new@example.com"]);
+  const metrics = summarizeReplay(
+    [
+      { evidenceId: "a", decision: forward("finance+new@example.com"), observed: labelled("forward", "finance@example.com") },
+      { evidenceId: "b", decision: forward("finance+new@example.com"), observed: labelled("forward", "Finance <finance@example.com>") },
+      { evidenceId: "c", decision: forward("finance+new@example.com"), observed: labelled("review") },
+      { evidenceId: "d", decision: decision({}), observed: labelled("forward", "finance@example.com") },
+    ],
+    undefined,
+    approved,
+  );
+  assert.deepEqual(metrics.forwardPrecision, { predicted: 3, correct: 2, rate: 0.6667 }, "the changed destination is not held against the forwards");
+  assert.deepEqual(metrics.agreement, { compared: 4, agreed: 2, rate: 0.5 });
+  assert.equal(metrics.destinationNotGraded, 2);
+  assert.deepEqual(metrics.disagreements, ["c", "d"]);
+  assert.deepEqual(metrics.disagreementDecisions, [
+    { evidenceId: "c", action: "forward", ruleId: "invoices", recipient: "finance+new@example.com", reason: "matched:invoices" },
+    { evidenceId: "d", action: "review", ruleId: null, recipient: null, reason: "no_rule" },
+  ]);
+  // Without the set of approved destinations the old behaviour holds: the destination is always compared.
+  const strict = summarizeReplay([{ evidenceId: "a", decision: forward("finance+new@example.com"), observed: labelled("forward", "finance@example.com") }]);
+  assert.deepEqual([strict.forwardPrecision.correct, strict.destinationNotGraded], [0, 0]);
+  const many = summarizeReplay(Array.from({ length: 80 }, (_, index) => ({ evidenceId: `e${index}`, decision: decision({}), observed: labelled("skip") })));
+  assert.equal(many.disagreements.length, 80);
+  assert.equal(many.disagreementDecisions!.length, 50, "the stored detail is bounded");
 });

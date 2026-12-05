@@ -6,6 +6,7 @@
 import * as v from "valibot";
 import { EmailAddress, isUuid, Sha256Hex, type DecisionAction, type NormalizedMail } from "./contracts";
 import { digestOf, sha256Hex } from "./digest";
+import { senderIsVerified } from "./mail/source";
 
 /** The part of the subject taken from the original message. `Fwd: ` comes on top, well under the `/send` subject bound. */
 export const MAX_FORWARD_SUBJECT_CHARS = 300;
@@ -55,7 +56,8 @@ export function buildForwardPayload(input: BuildForwardInput): ForwardPayload {
     `This is a copy of an email, forwarded automatically by a personal agent (skill "${oneLine(input.skillTitle, MAX_TITLE_CHARS)}", rule "${oneLine(input.ruleId, 64)}").`,
     "The text below was written by the original sender. It was not written by the agent or by the person who owns it.",
     "",
-    `Original from: ${author}`,
+    // A From that no check vouched for (mail that came through a list, say) is only what its poster wrote.
+    `Original from: ${author}${senderIsVerified(mail) ? "" : " (sender not verified)"}`,
     `Original date: ${mail.date ?? "unknown"}`,
     `Original subject: ${oneLine(mail.subject, MAX_ATTRIBUTION_SUBJECT_CHARS) || "(no subject)"}`,
     `Agent rule: ${oneLine(input.ruleId, 64)}`,

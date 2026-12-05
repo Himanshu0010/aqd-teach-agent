@@ -54,8 +54,12 @@ const CLEAN_ENV = { COMPOSIO_API_KEY: undefined, COMPOSION_API_KEY: undefined, A
 // Pieces
 
 test("the health line carries the queue, the oldest due job, unknown sends, recent failures, and what is running", () => {
-  assert.equal(formatHealthLine({ queued: 3, oldestQueuedAgeMs: 12_400, unknownEffects: 1, failedJobs: 2, inFlight: 4 }), "health queued=3 oldest_queued_age=12s unknown_effects=1 failed_jobs_24h=2 in_flight=4");
-  assert.equal(formatHealthLine({ queued: 0, oldestQueuedAgeMs: null, unknownEffects: 0, failedJobs: 0, inFlight: 0 }), "health queued=0 oldest_queued_age=none unknown_effects=0 failed_jobs_24h=0 in_flight=0");
+  assert.equal(formatHealthLine({ queued: 3, oldestQueuedAgeMs: 12_400, unknownEffects: 1, failedJobs: 2, inFlight: 4, alerts: [] }), "health queued=3 oldest_queued_age=12s unknown_effects=1 failed_jobs_24h=2 in_flight=4");
+  assert.equal(formatHealthLine({ queued: 0, oldestQueuedAgeMs: null, unknownEffects: 0, failedJobs: 0, inFlight: 0, alerts: [] }), "health queued=0 oldest_queued_age=none unknown_effects=0 failed_jobs_24h=0 in_flight=0");
+  assert.equal(
+    formatHealthLine({ queued: 9, oldestQueuedAgeMs: 90_000, unknownEffects: 1, failedJobs: 0, inFlight: 4, alerts: ["the oldest due job has waited 90 s", "1 send(s) with an unknown outcome need a person"] }),
+    "health queued=9 oldest_queued_age=90s unknown_effects=1 failed_jobs_24h=0 in_flight=4 ALERT: the oldest due job has waited 90 s; 1 send(s) with an unknown outcome need a person",
+  );
 });
 
 test("research reads Gmail through Composio Connect, one reader per call, and only for an active connection with an approved mailbox", () => {
@@ -124,7 +128,7 @@ test("the process migrates an empty database, runs the real handlers, and stops 
   try {
     await withEnv({ ...CLEAN_ENV, AQD_PLATFORM_DATABASE_URL: urlFor(schema) }, async () => {
       const running = await startWorkerProcess(log.logger, (line) => lines.push(line));
-      assert.match(lines[0]!, /^Applied platform migrations: 001_platform, 002_research$/);
+      assert.match(lines[0]!, /^Applied platform migrations: 001_platform, 002_research, 003_question_log$/);
       assert.match(lines[1]!, /^Platform worker started as platform-worker:\d+:[0-9a-f]{12} \(mail transport: fake\)\.$/);
 
       // A job the real handlers know how to finish (a decision for a message that does not exist has nothing to decide).

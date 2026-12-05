@@ -100,7 +100,12 @@ test("every mutation that does not come from the app is refused, signed in or no
 
 test("an unconfigured platform answers 503 with a plain message and what the dashboard needs to show it", async () => {
   const { alice } = await signedInUsers();
-  await withEnv({ AQD_PLATFORM_DATABASE_URL: undefined, AQD_AGENT_EMAIL_ADDRESS: "Agent@Agents.Example.com", COMPOSIO_API_KEY: "ck_present_dddddddd", OPENAI_API_KEY: undefined, AQD_PLATFORM_OPERATOR_PHONES: undefined }, async () => {
+  // Gmail is offered to a person only when the operator approved them as well as set a key.
+  await withEnv({ AQD_PLATFORM_DATABASE_URL: undefined, AQD_AGENT_EMAIL_ADDRESS: "Agent@Agents.Example.com", COMPOSIO_API_KEY: "ck_present_dddddddd", AQD_GMAIL_OWNER_PHONES: undefined, OPENAI_API_KEY: undefined, AQD_PLATFORM_OPERATOR_PHONES: undefined }, async () => {
+    const unapproved = await call(ROUTES[0]!, alice);
+    assert.equal(unapproved.body.platform.gmailAvailable, false, "a key alone does not make Gmail available");
+  });
+  await withEnv({ AQD_PLATFORM_DATABASE_URL: undefined, AQD_AGENT_EMAIL_ADDRESS: "Agent@Agents.Example.com", COMPOSIO_API_KEY: "ck_present_dddddddd", AQD_GMAIL_OWNER_PHONES: alice.user.phone, OPENAI_API_KEY: undefined, AQD_PLATFORM_OPERATOR_PHONES: undefined }, async () => {
     for (const entry of ROUTES) {
       const reply = await call(entry, alice);
       assert.equal(reply.status, 503, entry.name);

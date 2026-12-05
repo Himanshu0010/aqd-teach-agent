@@ -458,3 +458,29 @@ test("synthesis input with answered questions may produce a manual with no quest
     assert.deepEqual(result.value.questions, []);
   });
 });
+
+test("a settled attempt records what the model used, as numbers and never any content, and cancelling a whole job aborts its open attempts", { skip }, async () => {
+  await withStages(async (stages, pool) => {
+    const seed = await seedStageJob(pool);
+    const input = classifyInput(seed.scope, { mail: { ...classifyInput(seed.scope).mail, text: "Wire EUR 640 to IBAN DE00 CANARY-USAGE" } });
+    faux.setResponses([() => classified()]);
+    const result = await stages.classify(input);
+    assert.ok(result.ok);
+
+    const usage = (await pool.query("select usage from stage_attempts where job_id = $1", [seed.jobId])).rows[0].usage as Record<string, unknown>;
+    assert.ok(usage, "usage was recorded on the attempt");
+    assert.deepEqual(Object.keys(usage).sort(), ["cacheRead", "cacheWrite", "cost", "failedTurns", "input", "modelMs", "output", "totalTokens", "turns"]);
+    assert.ok(Object.values(usage).every((value) => typeof value === "number" && Number.isFinite(value)), "numbers only");
+    assert.ok((usage.turns as number) >= 1, "at least the one model call");
+    assert.ok(!JSON.stringify(usage).includes("CANARY-USAGE"));
+
+    // Cancelling a job supersedes every open attempt it has and reports how many; one that is already settled is left alone.
+    const other = await seedStageJob(pool);
+    const frozen = await insertFrozen(pool, other, classifyInput(other.scope));
+    assert.equal(await stages.cancelJobAttempts(other.jobId, other.agentId), 1);
+    assert.equal((await pool.query("select status from stage_attempts where id = $1", [frozen.id])).rows[0].status, "superseded");
+    assert.equal(await stages.cancelJobAttempts(other.jobId, other.agentId), 0, "nothing left open");
+    assert.equal(await stages.cancelJobAttempts(seed.jobId, seed.agentId), 0, "a settled attempt is not cancelled");
+    assert.equal(await stages.cancelJobAttempts(other.jobId, (await newAgent(pool)).id), 0, "another agent cannot cancel it");
+  });
+});

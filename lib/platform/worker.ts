@@ -192,7 +192,23 @@ export type WorkerHealth = {
   failedJobs: number;
   /** Handlers running in this process right now. */
   inFlight: number;
+  /** What is over its target right now, in a sentence each (see healthAlerts). Empty when nothing is. */
+  alerts: string[];
 };
+
+/** A due job that has waited this long means the worker is behind (the plan's target: 60 seconds from accepted event to decision). */
+export const QUEUE_WAIT_ALERT_MS = 60_000;
+
+/** The alert sentences for a health reading. Pure. */
+export function healthAlerts(health: Omit<WorkerHealth, "alerts">): string[] {
+  const alerts: string[] = [];
+  if (health.oldestQueuedAgeMs !== null && health.oldestQueuedAgeMs > QUEUE_WAIT_ALERT_MS) {
+    alerts.push(`the oldest due job has waited ${Math.round(health.oldestQueuedAgeMs / 1000)} s`);
+  }
+  if (health.unknownEffects > 0) alerts.push(`${health.unknownEffects} send(s) with an unknown outcome need a person`);
+  if (health.failedJobs > 0) alerts.push(`${health.failedJobs} job(s) failed for good in the last 24 hours`);
+  return alerts;
+}
 
 export interface PlatformWorker {
   /** The lease owner this worker records on every job it leases. */
@@ -574,6 +590,7 @@ class Worker implements PlatformWorker {
             running.lost = true;
             running.abort.abort(new Error("The job lease was lost."));
             this.logger.warn("job.lease_lost", { kind: running.job.kind, jobId: running.job.id, agentId: running.job.agentId, attempt: running.job.attempts });
+            void this.stopModelWork(running.job);
           }
         })
         .catch((error: unknown) => this.logger.warn("job.heartbeat_failed", { kind: running.job.kind, jobId: running.job.id, error: describeFailure(error) }))
@@ -581,6 +598,24 @@ class Worker implements PlatformWorker {
           running.beating = false;
         });
     }, every);
+  }
+
+  /**
+   * When a job was cancelled (a research run the owner cancelled), stops the model work it had open instead of letting it
+   * run to the end for a result nobody wants. A lease that was merely taken over by another worker is left alone: that
+   * worker re-attaches to the same attempts.
+   */
+  private async stopModelWork(job: Job): Promise<void> {
+    const cancel = this.options.stages.cancelJobAttempts;
+    if (cancel === undefined) return;
+    try {
+      const { rows } = await this.pool.query<{ status: string }>("select status from jobs where id = $1 and agent_id = $2", [job.id, job.agentId]);
+      if (rows[0]?.status !== "cancelled") return;
+      const stopped = await cancel.call(this.options.stages, job.id, job.agentId);
+      if (stopped > 0) this.logger.info("job.model_work_stopped", { kind: job.kind, jobId: job.id, attempts: stopped });
+    } catch (error) {
+      this.logger.warn("job.model_work_stop_failed", { kind: job.kind, jobId: job.id, error: describeFailure(error) });
+    }
   }
 
   private abandon(running: Running): void {
@@ -595,10 +630,10 @@ class Worker implements PlatformWorker {
     const { pool, stages, transport, gmailFor } = this.options;
     const research = createResearchHandlers({ stages, gmailFor });
     const defaults: Record<JobKind, JobHandler> = {
-      "research.interpret": (job) => research["research.interpret"](pool, job),
-      "research.acquire": (job) => research["research.acquire"](pool, job),
-      "research.evidence": (job) => research["research.evidence"](pool, job),
-      "research.synthesize": (job) => research["research.synthesize"](pool, job),
+      "research.interpret": (job, context) => research["research.interpret"](pool, job, { signal: context.signal }),
+      "research.acquire": (job, context) => research["research.acquire"](pool, job, { signal: context.signal }),
+      "research.evidence": (job, context) => research["research.evidence"](pool, job, { signal: context.signal }),
+      "research.synthesize": (job, context) => research["research.synthesize"](pool, job, { signal: context.signal }),
       "mail.decide": (job, context) => handleMailDecide(pool, job, { stages, sharedAddress: leasedAddress(context) }),
       "outbox.send": (job) =>
         handleOutboxSend(pool, job, {
@@ -606,7 +641,7 @@ class Worker implements PlatformWorker {
           sendDeadlineMs: this.sendDeadlineMs,
           ...(this.options.backoffMs === undefined ? {} : { backoffMs: this.options.backoffMs }),
         }),
-      "replay.fresh": (job) => this.replayFresh(job),
+      "replay.fresh": (job, context) => this.replayFresh(job, context.signal),
     };
     return { ...defaults, ...this.options.handlers };
   }
@@ -629,7 +664,7 @@ class Worker implements PlatformWorker {
     else this.logger.info("mail.decide_resumed", {});
   }
 
-  private async replayFresh(job: Job): Promise<"done" | "retry"> {
+  private async replayFresh(job: Job, signal?: AbortSignal): Promise<"done" | "retry"> {
     const { versionId } = parseJobPayload("replay.fresh", job.payload);
     try {
       await freshSimulation(this.pool, {
@@ -637,6 +672,7 @@ class Worker implements PlatformWorker {
         versionId,
         stages: this.options.stages,
         jobId: job.id,
+        ...(signal === undefined ? {} : { signal }),
         ...(this.options.sharedAddress === undefined ? {} : { sharedAddress: this.options.sharedAddress }),
       });
       return "done";
@@ -781,13 +817,14 @@ class Worker implements PlatformWorker {
          (select count(*) from jobs where status = 'failed' and updated_at > now() - interval '24 hours')::int as failed_jobs`,
     );
     const row = rows[0]!;
-    return {
+    const reading = {
       queued: row.queued,
       oldestQueuedAgeMs: row.oldest_ms === null ? null : Math.max(0, Math.round(row.oldest_ms)),
       unknownEffects: row.unknown_effects,
       failedJobs: row.failed_jobs,
       inFlight: this.running.size,
     };
+    return { ...reading, alerts: healthAlerts(reading) };
   }
 }
 

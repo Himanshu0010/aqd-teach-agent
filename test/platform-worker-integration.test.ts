@@ -564,7 +564,7 @@ test("retention runs on the first tick and then at most once an hour, and a fail
     assert.equal(await stored(early), 0, "the first tick purges");
     assert.equal(await stored(later), 2);
     assert.equal(log.named("retention.purged").length, 1);
-    assert.deepEqual(log.named("retention.purged")[0]!.fields, { evidenceRefs: 2, replayItems: 0, mailsCleared: 0, payloadsCleared: 0, classificationsCleared: 0 });
+    assert.deepEqual(log.named("retention.purged")[0]!.fields, { evidenceRefs: 2, replayItems: 0, mailsCleared: 0, payloadsCleared: 0, classificationsCleared: 0, unroutedDeleted: 0 });
 
     clock = new Date(clock.getTime() + 30 * MINUTE);
     await worker.tickOnce();
@@ -601,7 +601,7 @@ test("health reports the queue, the oldest due job, unknown sends, and recent fa
   await withTestSchema(async (pool) => {
     const worker = testWorker(pool, { handlers: { "mail.decide": async () => "done" } });
     const empty = await worker.health();
-    assert.deepEqual(empty, { queued: 0, oldestQueuedAgeMs: null, unknownEffects: 0, failedJobs: 0, inFlight: 0 });
+    assert.deepEqual(empty, { queued: 0, oldestQueuedAgeMs: null, unknownEffects: 0, failedJobs: 0, inFlight: 0, alerts: [] });
 
     const agent = await newAgent(pool);
     await enqueueJob(pool, { kind: "mail.decide", agentId: agent.id, refId: "due", payload: { eventId: randomUUID() }, runAfter: new Date(Date.now() - 5_000) });
@@ -621,6 +621,9 @@ test("health reports the queue, the oldest due job, unknown sends, and recent fa
     assert.equal(health.unknownEffects, 1);
     assert.equal(health.failedJobs, 1, "only failures of the last day");
     assert.equal(health.inFlight, 0);
+    assert.deepEqual(health.alerts, ["1 send(s) with an unknown outcome need a person", "1 job(s) failed for good in the last 24 hours"], "the queue wait is within its target, the other two are not");
+    await pool.query("update jobs set run_after = now() - interval '2 minutes' where ref_id = 'due'");
+    assert.match((await worker.health()).alerts[0]!, /^the oldest due job has waited 1[2-9]\d s$/);
   });
 });
 

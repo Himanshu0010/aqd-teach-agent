@@ -87,6 +87,22 @@ export function sourceCandidates(mail: NormalizedMail, envelope: Envelope, optio
 }
 
 /**
+ * Whether the From address of a message is one the receiving mail server authenticated (a DKIM pass aligned with the From
+ * domain plus DMARC, or strictly aligned DKIM where the domain publishes no DMARC policy). Mail that came through a mailing
+ * list or an envelope-sender match can carry any From the poster chose, so a rule that trusts the From of such mail, and the
+ * `Original from:` line of its forward, should say the sender is not verified. A malformed message is never verified.
+ */
+export function senderIsVerified(mail: NormalizedMail, options: SourceOptions = {}): boolean {
+  const auth = mail.authResults;
+  const issuers = options.trustedIssuers ?? DEFAULT_TRUSTED_ISSUERS;
+  if (mail.malformed || auth === null || auth.issuer === null || !issuers.includes(auth.issuer)) return false;
+  const fromDomain = domainOf(mail.from.address.trim().toLowerCase());
+  if (fromDomain === null) return false;
+  const dkimDomains = auth.dkim.flatMap((result) => (result.result === "pass" && result.domain !== null ? [result.domain] : []));
+  return fromIsAuthenticated(auth, dkimDomains, fromDomain);
+}
+
+/**
  * Whether a trusted issuer reported a transient failure (`temperror`, a DNS timeout during a check) for DKIM, SPF or
  * DMARC. Such a verdict is not final: the same message redelivered a little later may authenticate, so a delivery that
  * could not be attributed because of it should be asked to retry rather than acknowledged and dropped.

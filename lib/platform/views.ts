@@ -47,6 +47,7 @@ import { agentEmailAddress, composioApiKey, trustedListRelayDomains } from "./co
 import type { Connection } from "./connections";
 import {
   isUuid,
+  ManualProposal,
   SourceIdentity,
   type ActivationMode,
   type AuthoringState,
@@ -56,8 +57,8 @@ import {
   type EffectStatus,
   type EvidenceCohort,
   type EvidenceSourceKind,
+  type EvidenceFindings,
   type GoalBrief,
-  type ManualProposal,
   type ObservedOutcome,
   type Question,
   type Recipient,
@@ -70,7 +71,7 @@ import {
 import type { Queryable } from "./db";
 import { isOutboundDisabled } from "./controls";
 import { EVALUATOR_VERSION } from "./policy";
-import { latestResearchRun, type ResearchRun, type StoredReplayMetrics } from "./research";
+import { askedQuestionsOf, latestResearchRun, type ResearchRun, type StoredReplayMetrics } from "./research";
 import { getSkill, listVersions, proposalDigest, SkillNotFoundError, type Skill, type SkillVersion } from "./skills";
 import type { SubagentAttachment, SubagentTemplate } from "./subagents";
 
@@ -424,6 +425,92 @@ export type EvidenceView = {
   observed: ObservedOutcome;
 };
 
+/** One thing the research found: a pattern, an exception, or a gap, with up to three messages that show it. */
+export type FindingView = { id: string; description: string; support: number; evidenceIds: string[] };
+
+/** What the research found across all its batches, for the owner to read before the manual: patterns, exceptions, gaps, and caveats about the outcomes. */
+export type FindingsView = {
+  patterns: FindingView[];
+  exceptions: FindingView[];
+  gaps: FindingView[];
+  /** Notes on how far the history can be trusted, such as "most forwards here are inferred". */
+  outcomeNotes: string[];
+};
+
+/** How a proposed manual differs from the version that is running: what the owner is about to change by approving it. */
+export type ManualChanges = {
+  /** The version it is compared with. */
+  fromVersion: number;
+  rulesAdded: string[];
+  rulesRemoved: string[];
+  rulesChanged: { id: string; what: string[] }[];
+  destinationsAdded: string[];
+  destinationsRemoved: string[];
+  destinationsChanged: string[];
+  /** Nothing differs. */
+  unchanged: boolean;
+};
+
+const MAX_FINDINGS = { patterns: 20, exceptions: 12, gaps: 12, outcomeNotes: 8 } as const;
+const MAX_CITED_PER_FINDING = 3;
+
+/** The findings of every batch merged into one list per kind, strongest first and bounded, with their caveats once each. Pure. */
+export function findingsView(batches: readonly EvidenceFindings[]): FindingsView | null {
+  if (batches.length === 0) return null;
+  const merge = (pick: (batch: EvidenceFindings) => EvidenceFindings["patterns"], limit: number): FindingView[] => {
+    const seen = new Set<string>();
+    const merged: FindingView[] = [];
+    for (const finding of batches.flatMap(pick)) {
+      const key = `${finding.id}\n${finding.description}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      merged.push({ id: finding.id, description: finding.description, support: finding.support, evidenceIds: finding.evidenceIds.slice(0, MAX_CITED_PER_FINDING) });
+    }
+    return merged.sort((a, b) => b.support - a.support).slice(0, limit);
+  };
+  return {
+    patterns: merge((batch) => batch.patterns, MAX_FINDINGS.patterns),
+    exceptions: merge((batch) => batch.exceptions, MAX_FINDINGS.exceptions),
+    gaps: merge((batch) => batch.gaps, MAX_FINDINGS.gaps),
+    outcomeNotes: [...new Set(batches.flatMap((batch) => batch.outcomeNotes))].slice(0, MAX_FINDINGS.outcomeNotes),
+  };
+}
+
+type ManualSide = { rules: readonly Rule[]; recipients: readonly Recipient[] };
+
+/** What changes between the running manual and a proposed one: rules by id (priority, action, destination, conditions) and destinations by id. Pure. */
+export function diffManuals(current: ManualSide & { version: number }, proposed: ManualSide): ManualChanges {
+  const before = new Map(current.rules.map((rule) => [rule.id, rule] as const));
+  const after = new Map(proposed.rules.map((rule) => [rule.id, rule] as const));
+  const addressOf = (side: ManualSide, id: string | undefined) => (id === undefined ? null : (side.recipients.find((recipient) => recipient.id === id)?.address ?? id));
+  const rulesChanged: ManualChanges["rulesChanged"] = [];
+  for (const [id, next] of after) {
+    const previous = before.get(id);
+    if (previous === undefined) continue;
+    const what: string[] = [];
+    if (previous.priority !== next.priority) what.push("priority");
+    if (previous.action !== next.action) what.push("action");
+    if (addressOf(current, previous.recipientId) !== addressOf(proposed, next.recipientId)) what.push("destination");
+    if (JSON.stringify(previous.all) !== JSON.stringify(next.all)) what.push("conditions");
+    if (what.length > 0) rulesChanged.push({ id, what });
+  }
+  const label = (recipient: Recipient) => `${recipient.label} <${recipient.address}>`;
+  const oldRecipients = new Map(current.recipients.map((recipient) => [recipient.id, recipient] as const));
+  const newRecipients = new Map(proposed.recipients.map((recipient) => [recipient.id, recipient] as const));
+  const changes: ManualChanges = {
+    fromVersion: current.version,
+    rulesAdded: [...after.keys()].filter((id) => !before.has(id)),
+    rulesRemoved: [...before.keys()].filter((id) => !after.has(id)),
+    rulesChanged,
+    destinationsAdded: [...newRecipients.values()].filter((recipient) => !oldRecipients.has(recipient.id)).map(label),
+    destinationsRemoved: [...oldRecipients.values()].filter((recipient) => !newRecipients.has(recipient.id)).map(label),
+    destinationsChanged: [...newRecipients.values()].filter((recipient) => oldRecipients.has(recipient.id) && oldRecipients.get(recipient.id)!.address !== recipient.address).map(label),
+    unchanged: false,
+  };
+  changes.unchanged = [changes.rulesAdded, changes.rulesRemoved, changes.rulesChanged, changes.destinationsAdded, changes.destinationsRemoved, changes.destinationsChanged].every((list) => list.length === 0);
+  return changes;
+}
+
 /** What the run is reading, with the platform's own counts (never the stage's). */
 export type ResearchSourceView = {
   kind: EvidenceSourceKind;
@@ -451,8 +538,14 @@ export type ResearchView = {
   brief: GoalBrief | null;
   /** How much of the evidence the manual rests on. Present with the proposal. */
   coverage: ManualProposal["coverage"] | null;
+  /** What the research found across its batches; null before any batch was researched. */
+  findings: FindingsView | null;
   /** The one batch of questions, in a proposal that is waiting for answers; empty otherwise. */
   questions: Question[];
+  /** Every question the owner has been asked in this run, answered or open, so an answer can be shown next to its question and choice. */
+  askedQuestions: Question[];
+  /** How this manual differs from the version already running, when the skill has one that did not come from this run. */
+  changes: ManualChanges | null;
   /** The owner's answers so far. */
   answers: Record<string, string>;
   /** The destinations the owner approved. Forward rules need theirs among these before the manual can be approved. */
@@ -499,8 +592,9 @@ async function sourceView(db: Queryable, agentId: string, sourceId: string | nul
   return { kind: source.kind, status: source.status, counters: numbers(source.counters), excludedBy: numbers(source.counters.excludedBy) };
 }
 
-function citedEvidenceIds(proposal: ManualProposal, metrics: StoredReplayMetrics | null): string[] {
+function citedEvidenceIds(proposal: ManualProposal, metrics: StoredReplayMetrics | null, findings: FindingsView | null = null): string[] {
   const ids = new Set<string>();
+  for (const finding of [...(findings?.patterns ?? []), ...(findings?.exceptions ?? []), ...(findings?.gaps ?? [])]) for (const id of finding.evidenceIds) ids.add(id);
   for (const rule of proposal.rules) for (const id of [...rule.evidenceIds, ...rule.counterexampleIds]) ids.add(id);
   for (const category of proposal.categories) for (const id of category.examples) ids.add(id);
   for (const id of metrics?.disagreements ?? []) ids.add(id);
@@ -532,6 +626,21 @@ export async function researchView(db: Queryable, agent: Pick<PersonalAgent, "id
   const { rows } = await db.query<{ version: number }>("select version from skill_versions where research_run_id = $1 and agent_id = $2", [run.id, agent.id]);
   const approvedVersion = rows[0]?.version ?? null;
 
+  const findings = proposal === null ? null : findingsView(run.findings);
+  let changes: ManualChanges | null = null;
+  if (proposal !== null && approvedVersion === null) {
+    const running = await db.query<{ version: number; manual: unknown; recipients: Recipient[] }>(
+      `select version, manual, recipients from skill_versions
+       where skill_id = $1 and agent_id = $2 and research_run_id <> $3 order by version desc limit 1`,
+      [run.skillId, agent.id, run.id],
+    );
+    const current = running.rows[0];
+    const manual = current === undefined ? undefined : v.safeParse(ManualProposal, current.manual);
+    if (current !== undefined && manual?.success) {
+      changes = diffManuals({ version: current.version, rules: manual.output.rules, recipients: current.recipients }, { rules: proposal.rules, recipients: run.recipients.length > 0 ? run.recipients : proposal.recipients });
+    }
+  }
+
   let digest: string | null = null;
   if (proposal !== null && run.status === "ready_for_review" && approvedVersion === null) {
     try {
@@ -553,12 +662,15 @@ export async function researchView(db: Queryable, agent: Pick<PersonalAgent, "id
     source: await sourceView(db, agent.id, run.sourceId),
     brief: run.brief,
     coverage: proposal?.coverage ?? null,
+    findings,
     questions: proposal?.questions ?? [],
+    askedQuestions: askedQuestionsOf(run),
+    changes,
     answers: run.answers,
     recipients: run.recipients,
     proposal,
     metrics,
-    evidence: proposal === null ? {} : await evidenceViews(db, agent.id, run.sourceId, citedEvidenceIds(proposal, metrics)),
+    evidence: proposal === null ? {} : await evidenceViews(db, agent.id, run.sourceId, citedEvidenceIds(proposal, metrics, findings)),
     digest,
     approvedVersion,
     approvable: digest !== null,

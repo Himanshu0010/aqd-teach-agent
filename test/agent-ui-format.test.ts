@@ -253,7 +253,7 @@ test("sourceCounterItems labels the known counters in a fixed order and skips th
 test("coverageItems gives five labelled counts", () => {
   const items = coverageItems({ acquired: 100, eligible: 90, labelled: 70, unmatched: 12, excluded: 10 });
   assert.deepEqual(items.map((item) => item.value), [100, 90, 70, 12, 10]);
-  assert.equal(items[3]!.label, "Not covered by a rule");
+  assert.equal(items[3]!.label, "No known outcome");
 });
 
 test("skillSteps: the current step moves with the stage", () => {

@@ -532,7 +532,7 @@ export async function acquireFromGmail(db: Queryable, input: AcquireFromGmailInp
     }
 
     // 3. Store what is evidence, with outcomes from the owner's forwards.
-    const counters = await store(db, { agentId, runId, sourceId, owner: profile.emailAddress.toLowerCase(), fetched, listed: listed.size, skipped, errored });
+    const counters = await store(db, { agentId, runId, sourceId, fetched, listed: listed.size, skipped, errored });
     return { counters, pages, stoppedBy };
   } catch (error) {
     // A failure that no retry can cure leaves the source unusable; say so.
@@ -582,10 +582,13 @@ async function readableSource(db: Queryable, agentId: string, runId: string, sou
 
 async function store(
   db: Queryable,
-  input: { agentId: string; runId: string; sourceId: string; owner: string; fetched: readonly FetchedGmailMessage[]; listed: number; skipped: number; errored: number },
+  input: { agentId: string; runId: string; sourceId: string; fetched: readonly FetchedGmailMessage[]; listed: number; skipped: number; errored: number },
 ): Promise<GmailCounters> {
-  const { agentId, sourceId, owner, fetched } = input;
-  const ownerSent = (message: FetchedGmailMessage) => message.from === owner || message.labelIds.includes("SENT");
+  const { agentId, sourceId, fetched } = input;
+  // Only Gmail's own SENT label says a message was sent by the owner. A From header equal to the owner's address proves
+  // nothing: anyone can write it, and a forged "Fwd:" with a From of the owner's address and a To of the attacker's would
+  // otherwise make that address look like a destination the owner has used.
+  const ownerSent = (message: FetchedGmailMessage) => message.labelIds.includes("SENT");
 
   // The owner's forwards by thread, earliest first.
   const forwards = new Map<string, { at: number; destination: string | null }[]>();

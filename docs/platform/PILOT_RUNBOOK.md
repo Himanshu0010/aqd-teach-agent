@@ -50,6 +50,15 @@ For anything longer than a demo, use a named tunnel or the app's hosted HTTPS ad
 
 A feed can be enrolled by only one skill across all people. A message from an already enrolled feed is routed to its owner and cannot be captured by anyone else.
 
+### What a feed matches
+
+A feed is one authenticated identity at the shared address, and the dashboard says so next to every feed before and after it is connected.
+
+- **A sender feed** (`sender:owner@example.com`) matches only mail whose authenticated sender is that address. This is what the deployment offers by default. If the owner adds the agent to a mailing group and sends the test message through it, the feed is the owner's address and nothing else: mail from vendors and colleagues in the group has a different authenticated sender, and mail a group re-sends with a footer has a broken DKIM signature. Both end up `unassigned` with no text kept. The dashboard warns of this before the owner connects the feed.
+- **A group feed** (`list:finance-team.example.org`) matches every message the group delivers. It is offered only when the operator has set `AQD_TRUSTED_LIST_RELAY_DOMAINS` to the relay whose DKIM signature covers `List-Id` (for Google Groups, `googlegroups.com`) and the relay's own signature passed. A Google Workspace domain's own signature does not prove that. Until the operator decides how the group is attributed (a trusted relay, an admin copy rule that sends the group's mail to the agent address, or a From rewrite), treat a group as one sender.
+- The enrollment code goes in the **body** of the test message. A Subject carrying it is ignored: anyone holding one genuine signed message from a sender could place a Subject above the signed one and take that sender's feed.
+- Mail that reached the address and matched no feed is counted for the owner under Connected feeds (last 7 days, no senders named), so a skill that handles less mail than expected is visible. Records of such mail are deleted after 30 days.
+
 ## Live verification, 5 December 2026
 
 All mail below was real mail sent through Gmail (`himanshu@aqd.law`) to `agent@agents.suomoto.law`. It arrived through Cloudflare Email Routing and the Worker, was decided by the platform worker with a real model, and was sent back out through the Worker.
@@ -71,6 +80,9 @@ All mail below was real mail sent through Gmail (`himanshu@aqd.law`) to `agent@a
 
 Not verified live:
 
+- **Delivery through a real Google Group or Workspace group.** The live run sent mail from Gmail straight to the agent address, never through a group, so which authenticated identity a group's mail carries is unknown. Before promising "add the agent to the group and it picks up the next email", capture one real group delivery (inspect `inbound_events` metadata: `source_identity`, and the `Authentication-Results` Cloudflare wrote) and record the result here. See "What a feed matches".
+- **Flue journal rotation, the new retention rules and the usage figures.** They are covered by automated tests (a canary through the real Flue runtime) and take effect when the worker is restarted; they were not exercised against the live worker.
+- **Gmail through Composio for a second person.** Gmail is now off until the operator names who may connect it (`AQD_GMAIL_OWNER_PHONES`), and a mailbox stays with the first agent that connected it.
 - **WhatsApp:** no bot is paired on this machine. Routing to personal agents and status-only email skills are covered by the automated WhatsApp tests.
 - **Gmail research through Composio:** the Composio key in `.env` is a Composio Connect consumer key, and its Gmail consent requests full `mail.google.com` scope. The pilot used imports, per the plan's fallback, until a read-only scope is approved.
 - **Held-out "forward precision" after the destination changes:** the 0% shown in the v2 manual is an artifact. Historical forwards went to the old finance address, while the owner's new destination is graded against them.
@@ -88,4 +100,31 @@ All changes are on the `suomoto.law` zone and the Cloudflare account that owns i
 
 - **Abnormal sends:** set `AQD_OUTBOUND_DISABLED=1` and restart the worker, or use the operator stop. Pause the skill. Then read `outbox_effects` and `effect_attempts` for the affected versions.
 - **Unknown effects** (timeout or lost reply): the worker never resends. Check the destination inbox, then mark the effect sent or not sent in Activity.
-- **Malformed or misrouted mail:** it stays `unassigned` or `contested`, outside every agent's activity. Inspect `inbound_events` metadata. Mail text is cleared after 7 days.
+- **Malformed or misrouted mail:** stays `unassigned` or `contested`, outside every agent's activity. Inspect `inbound_events` metadata (no text is kept for it; after 30 days not even the row). A message with a second copy of a header that may appear once (Subject, Date, To, ...) is malformed and is attributed only by its envelope sender.
+
+## What is kept, and for how long
+
+The worker clears content on a schedule (hourly sweep for the database, daily rotation for the Flue journal). Nothing below depends on the owner remembering to delete anything.
+
+| What | How long |
+| --- | --- |
+| Evidence the research read (`evidence_refs`, held-out `replay_items`) | 7 days from storing; answering questions extends it. Evidence of a run that is waiting for its owner (questions or review) is kept up to 30 days from the run's last activity, so a slow answer still works. After that, answering says to start a new run. |
+| Text of received mail (`inbound_events.mail`) | 7 days, then only metadata (sender, subject, headers, verdicts, sizes) |
+| Original text inside a finished forward (`outbox_effects.payload.text`) | 7 days after the send ended; `payload_hash`, recipient, subject and status stay as the audit proof |
+| What the classifier wrote about a message (decision and stage attempt: observations, reason) | 7 days; categories and the decision stay |
+| Record of mail nobody owned (`unassigned`, `contested`, `rejected`) | 30 days |
+| The Flue SQLite journal (`runs/platform-flue.db` and its `-wal`, `-shm`) | Deleted and recreated at most 24 hours after it was created, at worker start and by the worker when idle (at once when 48 hours old). The new file is readable by its owner only. A stage that was open at that moment fails once and its job starts a fresh attempt. |
+| Research findings and the manual, approved versions, audit events | Kept: they are the product and the audit trail, and hold derived analysis, not mail text beyond short quotes the model chose |
+
+Imported example sets and skills have no owner-facing delete yet; they age out as above. `PLATFORM_FLUE_DB=:memory:` keeps nothing on disk at all, at the price that a crash fails the open attempts.
+
+## Measuring the pilot
+
+`npm run platform:report -- --days 7` (add `--json`) prints, from counts, times and cost only: decision latency (p50, p95, max) from the moment mail arrived, review rate per mode, send attempts, model failure rate and cost per stage, research cost per run, and the alerts that follow (p95 over 60 s, a due job waiting over 60 s, unknown sends, held decisions, failed jobs). The worker's minute-by-minute health line prints `ALERT:` when the queue wait, unknown sends or failed jobs are over target. Model usage is recorded per stage attempt from the first run after the worker restarts.
+
+## Deploying this version
+
+1. Run `npm run platform:migrate` (migration `003_question_log` adds `research_runs.question_log` and `stage_attempts.usage`; the worker also applies it when it starts). Do it before restarting the app: saving answers writes the new column.
+2. Restart the worker, then the app.
+3. Gmail stays off until `AQD_GMAIL_OWNER_PHONES` names the person who owns the mailbox the Composio key is connected to.
+4. Expose only `POST /api/platform/ingress/email` through the tunnel. A quick tunnel publishes the whole app; for anything beyond a demo use a named tunnel with an ingress rule (or a WAF rule) that allows only that path, so the dashboard and the owner APIs are not on the public internet.

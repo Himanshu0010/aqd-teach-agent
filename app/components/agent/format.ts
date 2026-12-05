@@ -353,7 +353,7 @@ const COVERAGE_TEXT: ReadonlyArray<readonly [key: keyof CoverageInput, label: st
   ["acquired", "Messages read", "Everything the agent collected."],
   ["eligible", "Usable examples", "Messages it could learn from."],
   ["labelled", "With a known outcome", "Messages where what you did with them is known."],
-  ["unmatched", "Not covered by a rule", "No rule decides these yet."],
+  ["unmatched", "No known outcome", "Usable messages where what you did with them is not known, so they cannot be used to check the rules."],
   ["excluded", "Left out", "Not used for the manual."],
 ];
 
@@ -708,6 +708,22 @@ export const HELD_TEXT: Record<"arrived_while_paused" | "message_id_reused", str
   message_id_reused: "A message with the same ID but different content arrived again, so it was kept for you to read and nothing was decided or sent.",
 };
 
+/** Fewer labelled test messages than this is too few to trust a percentage from (the plan asks for at least 30 where there is that much history). */
+export const REPLAY_TRUST_THRESHOLD = 30;
+
+/** What a person (or the manual) did with a message, as a short phrase: "forwarded to a@b", "flagged for review", "skipped". */
+export function actionPhrase(action: DecisionAction | null, destination: string | null): string {
+  if (action === "forward") return destination ? `forward it to ${destination}` : "forward it";
+  if (action === "review") return "flag it for review";
+  if (action === "skip") return "skip it";
+  return "do something not recorded";
+}
+
+/** The label of the choice an answer names, when the answer is a choice id of its question; null when it is free text or the question is unknown. */
+export function answerLabel(question: { choices: readonly { id: string; label: string }[] } | undefined, answer: string): string | null {
+  return question?.choices.find((choice) => choice.id === answer)?.label ?? null;
+}
+
 /** A rule id such as `vendor-invoice-forward` as a name the owner can read and find in the rule table: "Vendor invoice forward". */
 export function ruleName(id: string): string {
   const words = id.replace(/[-_]+/g, " ").trim();
@@ -768,7 +784,9 @@ export function describeReason(reason: string): string {
  */
 export function describeFeedScope(identity: string | null): string {
   if (identity === null) return "";
-  if (identity.startsWith("list:")) return `Every message the mailing list ${identity.slice(5)} delivers to the agent reaches this skill.`;
+  if (identity.startsWith("list:")) {
+    return `Every message the mailing list ${identity.slice(5)} delivers to the agent reaches this skill. The sender names on that mail are whatever each poster wrote, so a rule that trusts a sender is only as safe as who may post to the list; forwards say "sender not verified" when nothing vouched for the name.`;
+  }
   if (identity.startsWith("sender:")) {
     return `Only mail sent by ${identity.slice(7)} reaches this skill. Mail from other senders in the group, such as vendors or colleagues, does not.`;
   }

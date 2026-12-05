@@ -38,7 +38,8 @@ export function gmailFor(connection: Connection): GmailEvidenceSource {
 /** One line for the log: the queue, the oldest due job, sends nobody has settled, recent failures, and what is running. */
 export function formatHealthLine(health: WorkerHealth): string {
   const oldest = health.oldestQueuedAgeMs === null ? "none" : `${Math.round(health.oldestQueuedAgeMs / 1000)}s`;
-  return `health queued=${health.queued} oldest_queued_age=${oldest} unknown_effects=${health.unknownEffects} failed_jobs_24h=${health.failedJobs} in_flight=${health.inFlight}`;
+  const line = `health queued=${health.queued} oldest_queued_age=${oldest} unknown_effects=${health.unknownEffects} failed_jobs_24h=${health.failedJobs} in_flight=${health.inFlight}`;
+  return health.alerts.length === 0 ? line : `${line} ALERT: ${health.alerts.join("; ")}`;
 }
 
 export type WorkerProcess = {

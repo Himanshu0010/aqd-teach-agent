@@ -4,7 +4,7 @@ import type pg from "pg";
 import * as v from "valibot";
 import { NormalizedMail } from "../lib/platform/contracts";
 import { importCsv } from "../lib/platform/sources/import";
-import { MAIL_RETENTION_DAYS, purgeExpiredEvidence } from "../lib/platform/retention";
+import { MAIL_RETENTION_DAYS, purgeExpiredEvidence, UNROUTED_RETENTION_DAYS } from "../lib/platform/retention";
 import { fixtures, normalizedMail } from "./fixtures/mail";
 import { ACTOR, invoiceCsv, seedOwner } from "./fixtures/research-data";
 import { testDatabaseUrl, withTestSchema } from "./helpers/platform-db";
@@ -17,7 +17,7 @@ import { BODY, seedEffect, seedLiveSkill } from "./platform-outbox-fixtures";
 const skip = !testDatabaseUrl();
 const DAY = 24 * 60 * 60 * 1000;
 /** The counts of what the purge did not remove, so a test names only what it expects to be removed. */
-const NOTHING_ELSE = { payloadsCleared: 0, classificationsCleared: 0 };
+const NOTHING_ELSE = { payloadsCleared: 0, classificationsCleared: 0, unroutedDeleted: 0 };
 const NOW = new Date("2026-06-15T12:00:00.000Z");
 const daysAgo = (days: number) => new Date(NOW.getTime() - days * DAY);
 
@@ -26,7 +26,7 @@ async function seedEvidence(pool: pg.Pool, count = 6) {
   const owner = await seedOwner(pool);
   const imported = await importCsv(pool, { agentId: owner.agent.id, skillId: owner.skill.id, csv: invoiceCsv(count), actor: ACTOR });
   const run = await pool.query<{ id: string }>(
-    "insert into research_runs (agent_id, skill_id, status, source_id) values ($1, $2, 'ready_for_review', $3) returning id",
+    "insert into research_runs (agent_id, skill_id, status, source_id) values ($1, $2, 'failed', $3) returning id",
     [owner.agent.id, owner.skill.id, imported.sourceId],
   );
   const runId = run.rows[0]!.id;
@@ -301,4 +301,29 @@ test("an invalid date is refused", { skip }, async () => {
 
 test("the retention window for mail is seven days", () => {
   assert.equal(MAIL_RETENTION_DAYS, 7);
+});
+
+test("the bare record of mail nobody owned is deleted after thirty days, and an owner's events never are", { skip }, async () => {
+  await withIngressEnv(() =>
+    withTestSchema(async (pool) => {
+      const feed = await seedFeed(pool, { sender: "billing@vendor.example.com", mode: "shadow" });
+      const owned = await deliver(pool, feed.mail({ messageId: "<owned-1@vendor.example.com>" }));
+      const stranger = (id: string, status: string, ageDays: number) =>
+        pool.query("insert into inbound_events (delivery_key, shared_address, status, content_hash, review_reason, received_at) values ($1, 'agent@agents.example.com', $2, $3, 'no_binding', $4)", [id, status, "0".repeat(64), daysAgo(ageDays)]);
+      for (const status of ["unassigned", "contested", "rejected"]) await stranger(`old-${status}`, status, UNROUTED_RETENTION_DAYS + 1);
+      await stranger("recent", "unassigned", UNROUTED_RETENTION_DAYS - 1);
+      await pool.query("update inbound_events set received_at = $2 where id = $1", [owned.eventId, daysAgo(UNROUTED_RETENTION_DAYS + 5)]);
+      await pool.query("update jobs set status = 'done' where kind = 'mail.decide'");
+      const enrolled = (await pool.query("select count(*)::int as n from inbound_events where agent_id is null")).rows[0].n as number;
+      assert.ok(enrolled >= 4);
+
+      const counts = await purgeExpiredEvidence(pool, NOW);
+      assert.equal(counts.unroutedDeleted, 3 + (enrolled - 5), "the three old strangers, and any old enrollment test message");
+      const left = (await pool.query("select delivery_key from inbound_events where agent_id is null order by delivery_key")).rows.map((row) => row.delivery_key);
+      assert.ok(left.includes("recent"), "a recent one stays");
+      assert.ok(!left.some((key) => key.startsWith("old-")));
+      assert.equal(await countRows(pool, "select 1 from inbound_events where id = $1", [owned.eventId]), 1, "an event that belongs to a skill stays however old");
+      assert.equal((await purgeExpiredEvidence(pool, NOW)).unroutedDeleted, 0, "idempotent");
+    }),
+  );
 });

@@ -10,6 +10,7 @@ import {
   initialRecipientRows,
   missingDestinations,
   plural,
+  ruleName,
   toRecipientInput,
   validateRecipients,
   type Destination,
@@ -23,6 +24,25 @@ import RuleTable from "./RuleTable";
 import type { EmailSkillDetail, ResearchView, VersionView } from "@/lib/platform/views";
 import "../procedure.css";
 import styles from "./skill-page.module.css";
+
+/** What approving this manual changes in the one that is running, so the owner does not have to compare two tables by eye. */
+function ManualChangesList({ changes }: { changes: NonNullable<ResearchView["changes"]> }) {
+  if (changes.unchanged) return <p className={styles.muted}>Compared with version {changes.fromVersion}, which is running now, nothing changes: the same rules and destinations.</p>;
+  const line = (items: readonly string[]) => items.join(", ");
+  return (
+    <div>
+      <h3 className={styles.subhead}>What changes from version {changes.fromVersion}, which is running now</h3>
+      <ul className={styles.bullets}>
+        {changes.rulesAdded.length > 0 && <li>New rules: {line(changes.rulesAdded.map(ruleName))}</li>}
+        {changes.rulesRemoved.length > 0 && <li>Rules dropped: {line(changes.rulesRemoved.map(ruleName))}</li>}
+        {changes.rulesChanged.map((rule) => <li key={rule.id}>“{ruleName(rule.id)}” changes its {line(rule.what)}</li>)}
+        {changes.destinationsAdded.length > 0 && <li>New destinations: {line(changes.destinationsAdded)}</li>}
+        {changes.destinationsRemoved.length > 0 && <li>Destinations dropped: {line(changes.destinationsRemoved)}</li>}
+        {changes.destinationsChanged.length > 0 && <li>Destinations with a new address: {line(changes.destinationsChanged)}</li>}
+      </ul>
+    </div>
+  );
+}
 
 /**
  * Step 5: the operating manual, the rule table, the gaps the agent could not close, and how it did on a test. Approving
@@ -78,6 +98,8 @@ export default function ManualStep({ detail, reload }: { detail: EmailSkillDetai
         <Markdown source={markdown} />
       </div>
 
+      {research?.changes && <ManualChangesList changes={research.changes} />}
+
       <div>
         <h3 className={styles.subhead}>Rules</h3>
         <RuleTable rules={rules} categories={categories} destinations={destinations} evidence={research?.evidence ?? {}} />
@@ -99,7 +121,7 @@ export default function ManualStep({ detail, reload }: { detail: EmailSkillDetai
       {research && proposal && (
         <div>
           <h3 className={styles.subhead}>How it did on a test</h3>
-          <ReplayMetrics metrics={research.metrics} />
+          <ReplayMetrics metrics={research.metrics} rules={proposal.rules} evidence={research.evidence} />
         </div>
       )}
 

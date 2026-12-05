@@ -6,7 +6,7 @@
 // tests, never by anything under app/ and never by lib/flue.ts. start() throws if it is called twice, and the boot
 // promise and the exact agent functions passed to it live on globalThis so a second copy of this module (a bundler or a
 // hot reload) still shares them.
-import type { Agent } from "@flue/runtime";
+import { observe, type Agent } from "@flue/runtime";
 import { sqlite, start } from "@flue/runtime/node";
 import { ClassifyMail } from "../../agents/platform/classify-mail";
 import { PLATFORM_AGENT_NAMES, type PlatformAgentName } from "../../agents/platform/common";
@@ -21,8 +21,62 @@ export { PLATFORM_AGENT_NAMES, type PlatformAgentName };
 /** Every agent the platform runtime serves, in a fixed order. */
 export const PLATFORM_AGENTS: readonly Agent[] = Object.freeze([InterpretGoal, ResearchEvidence, SynthesizeManual, ClassifyMail]);
 
+/** What the model used for one stage attempt. Numbers only: never a prompt, a reply or any mail content. */
+export type StageUsage = {
+  /** Model calls made. */
+  turns: number;
+  /** Model calls that failed or were aborted. */
+  failedTurns: number;
+  input: number;
+  output: number;
+  cacheRead: number;
+  cacheWrite: number;
+  totalTokens: number;
+  /** Estimated cost in US dollars, from the model catalogue's rates. */
+  cost: number;
+  /** Time spent in model calls, in milliseconds. */
+  modelMs: number;
+};
+
+const MAX_TRACKED_INSTANCES = 1000;
+const usageByInstance = new Map<string, StageUsage>();
+const emptyUsage = (): StageUsage => ({ turns: 0, failedTurns: 0, input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: 0, modelMs: 0 });
+
+const finite = (value: unknown): number => (typeof value === "number" && Number.isFinite(value) ? value : 0);
+
+/** Adds one completed model call to the instance's running total. Only leaf `turn` events are summed, never their roll-ups. */
+function noteTurn(instanceId: string, turn: { durationMs?: unknown; isError?: unknown; response?: { usage?: Record<string, unknown> & { cost?: { total?: unknown } } } }): void {
+  let total = usageByInstance.get(instanceId);
+  if (total === undefined) {
+    if (usageByInstance.size >= MAX_TRACKED_INSTANCES) usageByInstance.delete(usageByInstance.keys().next().value!); // The oldest, whose attempt never reported back.
+    total = emptyUsage();
+    usageByInstance.set(instanceId, total);
+  }
+  const usage = turn.response?.usage;
+  total.turns += 1;
+  if (turn.isError === true) total.failedTurns += 1;
+  total.modelMs += finite(turn.durationMs);
+  total.input += finite(usage?.input);
+  total.output += finite(usage?.output);
+  total.cacheRead += finite(usage?.cacheRead);
+  total.cacheWrite += finite(usage?.cacheWrite);
+  total.totalTokens += finite(usage?.totalTokens);
+  total.cost += finite(usage?.cost?.total);
+}
+
+/** The usage of one stage attempt's Flue instance so far in this process; undefined when the instance made no model call here. */
+export function stageUsage(instanceId: string): StageUsage | undefined {
+  const total = usageByInstance.get(instanceId);
+  return total === undefined ? undefined : { ...total, cost: Math.round(total.cost * 1e6) / 1e6 };
+}
+
+/** Forgets an instance once its attempt is over. */
+export function forgetStageUsage(instanceId: string): void {
+  usageByInstance.delete(instanceId);
+}
+
 type FlueHandle = { stop(): Promise<void> };
-type FlueState = { boot?: Promise<void>; flue?: FlueHandle; agents?: Map<string, Agent>; rotation?: Promise<string[]> };
+type FlueState = { boot?: Promise<void>; flue?: FlueHandle; agents?: Map<string, Agent>; rotation?: Promise<string[]>; observing?: boolean };
 const g = globalThis as typeof globalThis & { __aqdPlatformFlue?: FlueState };
 const state: FlueState = (g.__aqdPlatformFlue ??= {});
 
@@ -36,6 +90,14 @@ export function startPlatformFlue(): Promise<void> {
   // A rotation is deleting the journal: wait for it, so nothing boots on the file that is about to go.
   if (state.rotation) return state.rotation.then(() => startPlatformFlue());
   state.boot ??= (async () => {
+    // Count what the model uses, per stage instance, once per process. The subscriber only adds numbers up and stays cheap.
+    if (!state.observing) {
+      state.observing = true;
+      observe((event) => {
+        if (event.type !== "turn" || event.purpose !== "agent" || event.instanceId === undefined) return;
+        noteTurn(event.instanceId, event as Parameters<typeof noteTurn>[1]);
+      });
+    }
     // Keep the very functions given to start(): registration is by identity.
     const agents = new Map(PLATFORM_AGENTS.map((agent) => [nameOf(agent), agent] as const));
     state.flue = await start({ agents: [...PLATFORM_AGENTS], db: sqlite(platformFlueDb()) });
