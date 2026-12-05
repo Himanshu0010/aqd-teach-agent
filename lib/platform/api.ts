@@ -13,7 +13,7 @@
 //   409  AuthoringTransitionError, StaleApprovalError, InvalidProposalError, ResearchStateError, SubagentConflictError,
 //        FeedAlreadyEnrolledError, ConnectionStateError, OutboxStateError, other GmailConnectionError
 //   400  invalid input (ValiError), ResearchScopeError, ResearchAnswerError, ActivationError, SubagentValidationError,
-//        ImportError, CsvFormatError
+//        ImportError, CsvFormatError, ProfileError (a profile value or a setting that is refused)
 //   413  an upload or body over its limit        415  an upload that is not multipart
 //   502  Composio failed                         503  platform or Gmail not configured, or the database is unreachable
 //   500  anything else; only the error's class and database code are logged, never its message, which can quote mail.
@@ -30,6 +30,7 @@ import { composioApiKey, gmailOwnerPhones, platformOperatorPhones } from "./conf
 import { ConnectionNotFoundError, ConnectionStateError } from "./connections";
 import { getPlatformPool, isPlatformConfigured } from "./db";
 import { OutboxEffectNotFoundError, OutboxStateError } from "./outbox";
+import { ProfileError } from "./owner/profile";
 import { ResearchAnswerError, ResearchScopeError, ResearchStateError } from "./research";
 import {
   AuthoringTransitionError,
@@ -101,6 +102,7 @@ const MAPPINGS: readonly Mapping[] = [
   [ActivationError, 400, INVALID],
   [SubagentValidationError, 400, INVALID],
   [CsvFormatError, 400, INVALID],
+  [ProfileError, 400, INVALID],
 ];
 
 const MAX_ISSUE_CHARS = 200;

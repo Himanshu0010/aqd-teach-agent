@@ -4,15 +4,19 @@ import path from "node:path";
 import { findUserByPhone } from "../auth";
 import { BrowserProfileError } from "../browser-profile";
 import { isOwner } from "../ownership";
-import { isPlatformConfigured } from "../platform/db";
-import { dashboardUrl, emailSkillsForPhone, emailSkillStatus } from "../platform/whatsapp";
+import type { PersonalAgent } from "../platform/agents";
+import { getPlatformPool, isPlatformConfigured, type Queryable } from "../platform/db";
+import { findOwnerCommand } from "../platform/owner/commands";
+import { ownerContext, renderOwnerContext } from "../platform/owner/context";
+import { describeError, recordOwnerTurnSafely, setTurnReply } from "../platform/owner/turns";
+import { dashboardUrl, emailSkillsForPhone, emailSkillStatus, personalAgentForPhone } from "../platform/whatsapp";
 import { getProcedure, listProcedures } from "../procedures";
 import { answer, approve, getRunView, reviseApproval, RunInputError, startRun, stopRun } from "../runs";
 import { runWaitingCheckpoint } from "../run-state";
 import { replaceFile } from "../skills";
 import { RUNS_DIR } from "../store";
 import type { ProcedureDetail, RunView } from "../types";
-import type { WhatsAppBackend, WhatsAppIntent, WhatsAppRun, WhatsAppSkill } from "./contracts";
+import type { ChatContext, ChatDecision, WhatsAppBackend, WhatsAppIntent, WhatsAppRun, WhatsAppSkill } from "./contracts";
 import { WhatsAppBackendError } from "./contracts";
 import { respondToWhatsApp, selectOwnedSkill } from "./selection";
 
@@ -45,6 +49,66 @@ async function emailSkills(phone: string): Promise<WhatsAppSkill[]> {
     console.warn(`WhatsApp could not read the email skills: ${error instanceof Error ? error.name : "Error"}${typeof code === "string" ? ` ${code}` : ""}.`);
     return [];
   }
+}
+
+/** The sender's personal agent and the database it lives in: the owner's side of the conversation. */
+type OwnerSide = { db: Queryable; agent: PersonalAgent };
+
+/**
+ * The sender's personal agent, or null when there is none to talk about: the platform is not configured (the browser flow then
+ * runs exactly as before), or it cannot be read. What the agent knows about the owner, the commands and the conversation log
+ * are additions to a reply, so a platform that fails is logged by class and code and left out rather than failing the turn.
+ */
+async function ownerSide(phone: string): Promise<OwnerSide | null> {
+  if (!isPlatformConfigured()) return null;
+  try {
+    const agent = await personalAgentForPhone(phone);
+    return agent ? { db: getPlatformPool(), agent } : null;
+  } catch (error) {
+    console.warn(`WhatsApp could not read the owner's agent: ${describeError(error)}.`);
+    return null;
+  }
+}
+
+const COMMAND_FAILED = "I couldn't do that just now. Try again in a moment.";
+
+/**
+ * A message that is exactly a registered owner command (HELP, PROFILE, ...) is answered here, by code, before any model is
+ * asked: the reply is the command's own text, so it is the same every time and works while the model is down. The message and
+ * its reply are kept in the owner's conversation log, but a command is nothing for the memory review to read.
+ */
+async function answerCommand(side: OwnerSide, phone: string, message: string): Promise<ChatDecision | undefined> {
+  const command = findOwnerCommand(message);
+  if (!command) return undefined;
+  let text: string;
+  try {
+    text = await command.run({ db: side.db, agent: side.agent, phone, text: message.trim(), now: new Date() });
+  } catch (error) {
+    console.warn(`The WhatsApp command ${command.name} failed: ${describeError(error)}.`);
+    text = COMMAND_FAILED;
+  }
+  await recordOwnerTurnSafely(side.db, { agentId: side.agent.id, channel: "whatsapp", kind: "message", ownerText: message, replyText: text }, { review: false });
+  return { kind: "reply", text };
+}
+
+/** What the agent knows about the owner, as the block the chat model reads; undefined when there is nothing or it cannot be read. */
+async function ownerBlock(side: OwnerSide): Promise<string | undefined> {
+  try {
+    const text = renderOwnerContext(await ownerContext(side.db, side.agent.id, { purpose: "whatsapp" }), "whatsapp");
+    return text === "" ? undefined : text;
+  } catch (error) {
+    console.warn(`WhatsApp could not read what the agent knows about the owner: ${describeError(error)}.`);
+    return undefined;
+  }
+}
+
+const CONTROL_REPLY = { approve: "Approved.", decline: "Declined.", revise: "Sent your changes.", answer: "Passed on your answer.", stop: "Asked the run to stop." } as const;
+
+/** What the agent said, as the log keeps it: a reply is its text, a start or a control decision gets a short rendered line. */
+function renderedReply(decision: ChatDecision, skills: readonly WhatsAppSkill[]): string {
+  if (decision.kind === "reply") return decision.text;
+  if (decision.kind === "start") return `Starting ${skills.find((skill) => skill.id === decision.skillId)?.title ?? "the skill"}.`;
+  return CONTROL_REPLY[decision.action];
 }
 
 function runView(run: RunView): WhatsAppRun {
@@ -125,11 +189,30 @@ export const whatsappServer: WhatsAppBackend = {
     return selectOwnedSkill(message, [...owned, ...email], skillId);
   },
 
-  async respond(phone, context) {
+  async respond(phone, context: ChatContext) {
     const owner = await userId(phone);
-    const [summaries, email] = await Promise.all([skills(owner), emailSkills(phone)]);
+    // The catalog is read alongside the owner's agent, so a slow platform costs one wait and not two. A command never needs it.
+    const catalogReads = Promise.all([skills(owner), emailSkills(phone)]);
+    void catalogReads.catch(() => undefined);
+    const side = await ownerSide(phone);
+    // A registered command (HELP, PROFILE, ...) is answered by code, before any model call.
+    if (side) {
+      const answered = await answerCommand(side, phone, context.message);
+      if (answered) return answered;
+    }
+    // The owner's words go in their conversation log before the model is asked, and the reply is added once it is known.
+    const [[summaries, email], turn, known] = await Promise.all([
+      catalogReads,
+      side ? recordOwnerTurnSafely(side.db, { agentId: side.agent.id, channel: "whatsapp", kind: "message", ownerText: context.message }) : null,
+      side ? ownerBlock(side) : undefined,
+    ]);
     const owned = (await Promise.all(summaries.filter(({ error }) => !error).map(({ id }) => ownSkill(owner, id)))).filter((detail) => detail !== undefined).map(skillView);
-    return respondToWhatsApp(context, [...owned, ...email]);
+    const catalog = [...owned, ...email];
+    // `owner` is filled here and only here: whatever the caller sent under that name is not what the agent knows about this person.
+    const { owner: _sent, ...asked } = context;
+    const decision = await respondToWhatsApp({ ...asked, ...(known === undefined ? {} : { owner: known }) }, catalog);
+    if (side && turn) await setTurnReply(side.db, side.agent.id, turn.id, renderedReply(decision, catalog));
+    return decision;
   },
 
   async startRun(phone, skillId, fields, requestId, intent) {

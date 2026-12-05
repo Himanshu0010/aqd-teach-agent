@@ -5,6 +5,7 @@ import { ApproveInput } from "@/lib/platform/contracts";
 import { json, readJsonBody, requireEmailSkill, withOwner } from "@/lib/platform/api";
 import { getActivation } from "@/lib/platform/activations";
 import { enqueueJob } from "@/lib/platform/jobs";
+import { recordApprovalTurn } from "@/lib/platform/owner/record";
 import { EVALUATOR_VERSION } from "@/lib/platform/policy";
 import { getResearchRun } from "@/lib/platform/research";
 import { approveVersion, ResearchRunNotFoundError } from "@/lib/platform/skills";
@@ -15,7 +16,7 @@ export const runtime = "nodejs";
 export async function POST(req: Request, ctx: RouteContext<"/api/agent/skills/[id]/approve">) {
   const { id } = await ctx.params;
   return withOwner(req, async ({ db, agent, actor }) => {
-    await requireEmailSkill(db, agent.id, id);
+    const skill = await requireEmailSkill(db, agent.id, id);
     const body = await readJsonBody(req, ApproveInput);
     // A run of another skill or another owner is as missing as one that never existed, whatever state the skill is in.
     if ((await getResearchRun(db, agent.id, id, body.runId)) === null) throw new ResearchRunNotFoundError();
@@ -31,6 +32,8 @@ export async function POST(req: Request, ctx: RouteContext<"/api/agent/skills/[i
     // Fresh simulation (read-only): classify the held-out examples with the pinned model under the new version and
     // record drift against the saved decisions and the owner's labels. Idempotent per version.
     await enqueueJob(db, { kind: "replay.fresh", agentId: agent.id, refId: version.id, payload: { versionId: version.id } });
+    // The approval goes in the owner's conversation log (rendered by the system, not their words). Never fails the approval.
+    await recordApprovalTurn(db, skill, version);
     return json(versionView(version, await getActivation(db, agent.id, id)), 201);
   });
 }

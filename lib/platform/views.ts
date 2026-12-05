@@ -30,6 +30,9 @@
 //   GET    /api/agent/connections/[id]                 ConnectionRefreshResponse
 //   DELETE /api/agent/connections/[id]                 ConnectionRevokeResponse
 //   GET    /api/agent/activity                         ActivityResponse
+//   GET    /api/agent/profile                          ProfileView
+//   PATCH  /api/agent/profile                          ProfileView
+//   GET    /api/agent/turns                            TurnsResponse
 //   POST   /api/agent/effects/[id]                     EffectView
 //   POST   /api/agent/controls/outbound                { outboundDisabled: boolean }
 // Errors are `{ error: string, code: string }` with the status the table in lib/platform/api.ts gives.
@@ -59,7 +62,12 @@ import {
   type EvidenceSourceKind,
   type EvidenceFindings,
   type GoalBrief,
+  type NotifyChannel,
   type ObservedOutcome,
+  type OwnerChannel,
+  type OwnerTurnKind,
+  type ProfileKey,
+  type ProfileSource,
   type Question,
   type Recipient,
   type ResearchStatus,
@@ -67,9 +75,13 @@ import {
   type SkillKind,
   type SourceKind,
   type SubagentStageName,
+  type Weekday,
 } from "./contracts";
 import type { Queryable } from "./db";
 import { isOutboundDisabled } from "./controls";
+import { getOwnerSettings, getProfileFields, MAX_DAILY_CAP, PROFILE_LIMITS } from "./owner/profile";
+import { zoneFor } from "./owner/time";
+import { OWN_WORDS_KINDS, type OwnerTurn } from "./owner/turns";
 import { EVALUATOR_VERSION } from "./policy";
 import { askedQuestionsOf, latestResearchRun, type ResearchRun, type StoredReplayMetrics } from "./research";
 import { getSkill, listVersions, proposalDigest, SkillNotFoundError, type Skill, type SkillVersion } from "./skills";
@@ -1218,3 +1230,87 @@ export type ConnectionRevokeResponse = {
 };
 
 export type NarrationResponse = { transcript: string };
+
+// ---------------------------------------------------------------------------------------------------------------
+// You: the profile, the notification settings, and the conversation log (docs/platform/PERSONAL_LAYER.md)
+
+export type ProfileFieldView = {
+  key: ProfileKey;
+  value: string;
+  /** Where the value came from: the owner typed it on the dashboard, or the agent picked it up from something they said. */
+  source: ProfileSource;
+  updatedAt: string;
+};
+
+export type OwnerSettingsView = {
+  notifyChannel: NotifyChannel;
+  notifyEmail: string | null;
+  /** The address was proved with a code. Choosing email needs it. */
+  notifyEmailVerified: boolean;
+  /** Minutes since local midnight: no message of the agent's own goes out from `quietStart` to `quietEnd` (past midnight when it is the later of the two). */
+  quietStart: number;
+  quietEnd: number;
+  weekend: Weekday[];
+  dailyCap: number;
+  maxDailyCap: number;
+};
+
+export type ProfileView = {
+  /** The fields that are set, in the order the form shows them. */
+  fields: ProfileFieldView[];
+  /** The most characters of each value. */
+  limits: Record<ProfileKey, number>;
+  settings: OwnerSettingsView;
+  /** The zone the agent reads the owner's clock in: their time zone when set, else the deployment's default. */
+  zone: string;
+  zoneIsDefault: boolean;
+};
+
+export async function profileView(db: Queryable, agentId: string): Promise<ProfileView> {
+  const [fields, settings] = await Promise.all([getProfileFields(db, agentId), getOwnerSettings(db, agentId)]);
+  const timezone = fields.find((field) => field.key === "timezone")?.value;
+  return {
+    fields: fields.map((field) => ({ key: field.key, value: field.value, source: field.source, updatedAt: iso(field.updatedAt) })),
+    limits: { ...PROFILE_LIMITS },
+    settings: { ...settings, maxDailyCap: MAX_DAILY_CAP },
+    zone: zoneFor(timezone),
+    zoneIsDefault: timezone === undefined,
+  };
+}
+
+/** One turn of the owner's conversation log. Another agent's turns, and anything before the owner's last forget, are never in it. */
+export type TurnView = {
+  id: string;
+  channel: OwnerChannel;
+  kind: OwnerTurnKind;
+  /** The turn is the owner's own words (what they typed, chose or said). An approval or an activation is rendered by the system. */
+  ownWords: boolean;
+  skillId: string | null;
+  skillTitle: string | null;
+  ownerText: string;
+  /** What the owner had been shown or asked (the question prompts of a batch of answers). Not their words. */
+  contextText: string | null;
+  /** What the agent replied, when it did. */
+  replyText: string | null;
+  createdAt: string;
+  /** Pass as `before` to read the turns older than this one. */
+  cursor: string;
+};
+
+export type TurnsResponse = { items: TurnView[]; next: string | null };
+
+export function turnView(turn: OwnerTurn): TurnView {
+  return {
+    id: turn.id,
+    channel: turn.channel,
+    kind: turn.kind,
+    ownWords: OWN_WORDS_KINDS.includes(turn.kind),
+    skillId: turn.skillId,
+    skillTitle: turn.skillTitle,
+    ownerText: turn.ownerText,
+    contextText: turn.contextText,
+    replyText: turn.replyText,
+    createdAt: iso(turn.createdAt),
+    cursor: turn.cursor,
+  };
+}

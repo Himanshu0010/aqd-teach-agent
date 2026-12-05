@@ -53,6 +53,11 @@ export type WhatsAppIntent = { request: string; emailRecipient?: string };
 export type ChatContext = {
   message: string;
   history: { role: "user" | "assistant"; text: string }[];
+  /**
+   * What the personal agent knows about this person (profile, memory, earlier skills, the rolling summary), as one block of text
+   * written by `renderOwnerContext`, or absent when there is nothing. The backend fills it; the chat model reads it as data.
+   */
+  owner?: string;
   pending?: { skillId?: string; request: string; inputs: Record<string, string> };
   run?: {
     title: string;

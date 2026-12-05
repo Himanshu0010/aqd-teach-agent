@@ -5,6 +5,7 @@
 import * as v from "valibot";
 import { ResearchScopeInput, ResearchSource, Uuid } from "@/lib/platform/contracts";
 import { json, readJsonBody, requireEmailSkill, withOwner } from "@/lib/platform/api";
+import { recordGoalTurn } from "@/lib/platform/owner/record";
 import { cancelResearch, confirmScope, startResearch } from "@/lib/platform/research";
 import { researchView } from "@/lib/platform/views";
 
@@ -24,11 +25,15 @@ const Body = v.variant("action", [
 export async function POST(req: Request, ctx: RouteContext<"/api/agent/skills/[id]/research">) {
   const { id } = await ctx.params;
   return withOwner(req, async ({ db, agent, actor }) => {
-    await requireEmailSkill(db, agent.id, id);
+    const skill = await requireEmailSkill(db, agent.id, id);
     const body = await readJsonBody(req, Body);
     switch (body.action) {
-      case "start":
-        return json(await researchView(db, agent, await startResearch(db, { agentId: agent.id, skillId: id, actor })), 201);
+      case "start": {
+        const run = await startResearch(db, { agentId: agent.id, skillId: id, actor });
+        // A skill that has a reviewed narration tells the agent its words again; the log keeps them once (skipIfSame).
+        if (skill.intent.narration !== undefined) await recordGoalTurn(db, skill, { narration: true, runId: run.id, skipIfSame: true });
+        return json(await researchView(db, agent, run), 201);
+      }
       case "confirm_scope":
         return json(await researchView(db, agent, await confirmScope(db, { agentId: agent.id, skillId: id, runId: body.runId, scope: body.scope, actor })));
       case "cancel":

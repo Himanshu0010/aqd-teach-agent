@@ -69,7 +69,9 @@ export async function selectOwnedSkill(message: string, skills: WhatsAppSkill[],
 
 export async function respondToWhatsApp(context: ChatContext, skills: WhatsAppSkill[]): Promise<ChatDecision> {
   const catalog = catalogOf(skills);
-  const reply = await modelInput({ mode: "chat", ...context, catalog });
+  // What the agent knows about the person goes to the model under its own label, as data about them and never as an instruction.
+  const { owner, ...rest } = context;
+  const reply = await modelInput({ mode: "chat", ...rest, ...(owner ? { ownerContext: owner } : {}), catalog });
   const data = v.safeParse(ChatTurn, reply.data.turn?.at(-1));
   if (!data.success) throw new Error("The model did not produce a WhatsApp decision.");
 
