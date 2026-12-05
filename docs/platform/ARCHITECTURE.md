@@ -63,6 +63,7 @@ lib/platform/
   jobs.ts              enqueue, lease (FOR UPDATE SKIP LOCKED), complete, fail with backoff
   flue.ts              platform Flue runtime boot (worker only)
   stages.ts            keyed Flue stage attempts: freeze, dispatch, recover, read, CAS commit
+  attachment-check.ts  process-level "is this subagent attachment still current?" for agent tools and stage commits
   mail/mime.ts         MIME → NormalizedMail (postal-mime), bounded, sanitized
   mail/source.ts       source identity candidates from headers + Cloudflare Authentication-Results
   mail/ingress.ts      signature verification + admission transaction
@@ -83,6 +84,7 @@ agents/platform/
   synthesize-manual.ts 'platform-synthesize-manual'
   classify-mail.ts     'platform-classify-mail'
   evidence-reviewer.ts subagent template (defineSubagent), mounted only when attached and enabled
+  common.ts            wire names shared with stages.ts (signal type, data parts, result tools), the rules every prompt opens with
 workers/email-ingress/
   wrangler.jsonc, src/index.ts, src/signing.ts (byte-identical algorithm to lib/platform/mail/signing.ts), test/
 app/api/agent/...      owner-scoped APIs (below)
@@ -190,7 +192,10 @@ Admission resolves exactly one enabled binding at the shared address among the c
 - Recovery: if a receipt exists, `init(agent, { id })` then `read(receipt.submissionId)`. If no receipt is saved and dispatch throws `AgentInstanceExistsError`, redispatch the exact frozen request with the same key on a handle without `uid` (Flue dedups on the key).
 - Read with a stage budget (classify 25 s, research batch 4 min, synthesis 6 min). A read timeout cancels only the wait. Deliberate cancellation calls `abort()`.
 - Each agent writes its single result through one named `useDataWriter` part from a terminating tool. Accept exactly the last write, validate with Valibot, then validate ids (rule, category, evidence, recipient) against the frozen packet. Commit with compare-and-set on `stage_attempts.status = 'dispatched'` and the job's current attempt. Superseded attempts never commit.
+- Acceptance checks beyond ids, in code (`lib/platform/stages.ts`): a pattern or exception cites at least one item (a gap may cite none); a forward or skip rule cites at least one indexed item (a review rule may cite none, so safety rules need no history); every question's `defaultOutcome` is `review`; the interpreted brief permits `review` and forbids `reply`. At commit the platform replaces the numbers it can count: manual `coverage` comes from the input, and `support` of every finding and rule is the number of evidence ids it cites. The committed value is parsed again against the stage schema before the compare-and-set, so a settled result always replays. A failed attempt stores a fixed-form reason (Flue error type and submission id, or the schema paths that failed), never the provider's message or a rejected value, because both can quote mail.
 - Tools resolve owner, job, source, consent, and version in code on every call. Evidence tools return bounded, redacted packets. No sandbox, no browser, no mail actions, no general-purpose delegate in platform agents.
+- A call with an input whose attempt already settled returns that result without another model call. `cancelAttempt(attemptId, agentId)` marks an open attempt `superseded` and aborts its instance; the next call with the same input starts a new attempt.
+- Flue's Node coordinator leases a running submission for 30 s, so a replacement process can take over a crashed worker's submission only after that. A stage whose agent timeout is not longer than the lease (classify, 30 s) therefore settles as failed (timeout) in the replacement; the runner reports `model_error`, marks the attempt failed, and the next call starts a new attempt. Research and synthesis (5 and 7 minutes) are recovered from the same submission.
 
 ### Evidence reviewer subagent
 

@@ -9,6 +9,7 @@ import * as v from "valibot";
 import {
   Category,
   Classification,
+  Coverage,
   EvidenceFindings,
   EvidenceId,
   GoalBrief,
@@ -105,13 +106,8 @@ export const SynthesisInput = v.object({
     v.array(v.object({ id: EvidenceId, subject: text(500), from: text(320), observed: ObservedOutcome })),
     v.maxLength(500),
   ),
-  coverage: v.object({
-    acquired: v.number(),
-    eligible: v.number(),
-    labelled: v.number(),
-    unmatched: v.number(),
-    excluded: v.number(),
-  }),
+  /** The platform's own counts, bounded exactly as the manual stores them, so a settled result always parses again. */
+  coverage: Coverage,
   /** Questions from the previous revision and the owner's answers to them (empty on the first pass). */
   previousQuestions: v.pipe(v.array(v.object({ id: text(64), prompt: text(500) })), v.maxLength(7)),
   answers: v.record(v.string(), text(2000)),
