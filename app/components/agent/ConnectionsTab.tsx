@@ -10,7 +10,7 @@ import type { ConnectionsResponse, ConnectionStartResponse } from "@/lib/platfor
 import styles from "./agent.module.css";
 
 /** Gmail through Composio, read only. Importing example messages always works without it. */
-export default function ConnectionsTab() {
+export default function ConnectionsTab({ onChanged }: { onChanged: () => void }) {
   const api = useAgentRequest();
   const connect = useAction();
   const [data, setData] = useState<ConnectionsResponse>();
@@ -31,6 +31,12 @@ export default function ConnectionsTab() {
     void load();
   }, [load]);
 
+  // The connection count above the tabs comes from the agent's catalog, so a change here refreshes that too.
+  const changed = useCallback(() => {
+    void load();
+    onChanged();
+  }, [load, onChanged]);
+
   async function startConnect() {
     setMissingLink(false);
     const result = await connect.run(() => api<ConnectionStartResponse>("/api/agent/connections", { method: "POST" }));
@@ -43,7 +49,7 @@ export default function ConnectionsTab() {
     } else {
       setMissingLink(true);
     }
-    await load();
+    changed();
   }
 
   const gmail = data?.connections.filter((connection) => connection.vendor === "composio_connect") ?? [];
@@ -77,7 +83,7 @@ export default function ConnectionsTab() {
                   connection={connection}
                   signInUrl={links[connection.id]}
                   onOpenSignIn={() => void startConnect()}
-                  onChanged={() => void load()}
+                  onChanged={changed}
                 />
               ))}
             </div>
@@ -108,7 +114,7 @@ export default function ConnectionsTab() {
           </div>
           <div className={styles.cards}>
             {past.map((connection) => (
-              <ConnectionCard key={connection.id} connection={connection} onOpenSignIn={() => undefined} onChanged={() => void load()} />
+              <ConnectionCard key={connection.id} connection={connection} onOpenSignIn={() => undefined} onChanged={changed} />
             ))}
           </div>
         </section>

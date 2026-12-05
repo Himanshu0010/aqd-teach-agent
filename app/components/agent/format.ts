@@ -445,11 +445,29 @@ export function skillSteps(input: {
   });
 }
 
-/** How often the skill page should refresh: quickly while the agent works, slowly while mail may arrive, never when it is the owner's turn. */
-export function pollIntervalMs(detail: Pick<EmailSkillDetail, "stage"> & { research: Pick<ResearchView, "status" | "inFlight"> | null }): number | null {
+/**
+ * How often the skill page should refresh: quickly while the agent works, slowly while mail may arrive, never when it is the
+ * owner's turn. Mail is decided on only in shadow and live, so those poll. An approved skill that is not started, or is
+ * paused, has one thing that can arrive from outside: the test message that enrolls a feed. It polls only while no feed
+ * is connected; once one is, nothing changes there except by the owner's own actions, which reload the page themselves.
+ */
+export function pollIntervalMs(
+  detail: Pick<EmailSkillDetail, "stage"> & {
+    research: Pick<ResearchView, "status" | "inFlight"> | null;
+    bindings: { bindings: readonly { enabled: boolean }[] };
+  },
+): number | null {
   if (detail.research?.inFlight && detail.research.status !== "awaiting_scope") return 2500;
-  if (OPERATING.includes(detail.stage)) return 6000;
+  if (detail.stage === "shadow" || detail.stage === "live") return 6000;
+  if ((detail.stage === "ready_to_start" || detail.stage === "paused") && !detail.bindings.bindings.some((binding) => binding.enabled)) return 6000;
   return null;
+}
+
+/** The notice under the run status when the approved version that runs is not the newest one. Says how it runs, never "running" for a paused skill. */
+export function newerVersionText(activation: { mode: ActivationMode; version: number }, latestVersion: number): string {
+  const state = activation.mode === "paused" ? "paused" : activation.mode === "shadow" ? "running in shadow mode" : "live";
+  const next = activation.mode === "paused" ? "start" : "switch to";
+  return `Version ${activation.version} is ${state}, but version ${latestVersion} is newer. Choose Shadow or Live to ${next} version ${latestVersion}.`;
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -616,6 +634,30 @@ export function toRecipientInput(rows: readonly RecipientRow[]): { id: string; a
   return rows.filter((row) => !isBlank(row)).map((row) => ({ id: row.id.trim(), address: row.address.trim().toLowerCase(), label: row.label.trim() }));
 }
 
+/**
+ * What the owner changed when revising answers at review: each answer whose new text is not blank and differs from the one
+ * on record. Answers merge on the platform and are never removed, so a blank box keeps the earlier answer.
+ */
+export function changedAnswers(current: Readonly<Record<string, string>>, drafts: Readonly<Record<string, string | undefined>>): Record<string, string> {
+  const changed: Record<string, string> = {};
+  for (const id of Object.keys(current)) {
+    const text = drafts[id]?.trim();
+    if (text && text !== current[id]) changed[id] = text;
+  }
+  return changed;
+}
+
+/**
+ * Whether the destinations in the editor differ from the approved ones (id, address, name; order does not matter). An empty
+ * list is never a change: the platform keeps the approved destinations when none are sent.
+ */
+export function recipientsChanged(current: readonly Pick<Recipient, "id" | "address" | "label">[], next: readonly Pick<Recipient, "id" | "address" | "label">[]): boolean {
+  if (next.length === 0) return false;
+  const key = (recipient: Pick<Recipient, "id" | "address" | "label">) => JSON.stringify([recipient.id, recipient.address.toLowerCase(), recipient.label]);
+  const before = new Set(current.map(key));
+  return next.length !== before.size || next.some((recipient) => !before.has(key(recipient)));
+}
+
 /** Ids that forward rules send to but that are not among `recipients`: the manual cannot be approved while any are missing. */
 export function missingDestinations(rules: readonly Pick<Rule, "action" | "recipientId">[], recipients: readonly Pick<Recipient, "id">[]): string[] {
   const known = new Set(recipients.map((recipient) => recipient.id));
@@ -728,11 +770,48 @@ export function attentionItems(counts: { awaitingOwner: number; unknownEffects: 
 
 export type ActivityFilters = { skill: string; mode: string; status: string };
 
+const EFFECT_PREFIX = "effect:";
+const RUN_PREFIX = "run:";
+
+/**
+ * The value of a Status option. A send and a research run can both be failed or cancelled, so the value says which one
+ * the owner chose: `effect:failed` or `run:failed`.
+ */
+export const effectStatusValue = (status: EffectStatus): string => `${EFFECT_PREFIX}${status}`;
+export const runStatusValue = (status: ResearchStatus): string => `${RUN_PREFIX}${status}`;
+
+/** A Status value as the route's `status` and `kind`. A bare status (no prefix) means either kind. */
+export function parseStatusFilter(value: string): { status?: string; kind?: "decision" | "research" } {
+  if (value === "") return {};
+  if (value.startsWith(EFFECT_PREFIX)) return { status: value.slice(EFFECT_PREFIX.length), kind: "decision" };
+  if (value.startsWith(RUN_PREFIX)) return { status: value.slice(RUN_PREFIX.length), kind: "research" };
+  return { status: value };
+}
+
+/** The activity filters an attention item opens the Activity tab with: the sends to check are the effects of unknown outcome. */
+export function attentionActivityFilters(key: Attention["key"]): Partial<ActivityFilters> | undefined {
+  return key === "effects" ? { status: effectStatusValue("unknown") } : undefined;
+}
+
 /** The query string for the activity route: empty filters are left out. */
 export function activityQuery(filters: ActivityFilters, before?: string | null, limit = 50): string {
   const params = new URLSearchParams();
-  for (const key of ["skill", "mode", "status"] as const) if (filters[key] !== "") params.set(key, filters[key]);
+  if (filters.skill !== "") params.set("skill", filters.skill);
+  if (filters.mode !== "") params.set("mode", filters.mode);
+  const { status, kind } = parseStatusFilter(filters.status);
+  if (status !== undefined) params.set("status", status);
+  if (kind !== undefined) params.set("kind", kind);
   if (before) params.set("before", before);
   params.set("limit", String(limit));
   return params.toString();
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Narration
+
+export const NO_SPEECH_TEXT = "We could not hear anything in that recording. Try again, or type the description.";
+
+/** Why a transcript cannot be used, or null when it has words: a silent or inaudible recording comes back blank. */
+export function transcriptProblem(transcript: string | null | undefined): string | null {
+  return typeof transcript === "string" && transcript.trim() !== "" ? null : NO_SPEECH_TEXT;
 }

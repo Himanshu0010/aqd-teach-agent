@@ -46,12 +46,17 @@ export type ResearchActivity = ItemBase & {
 
 export type ActivityItem = DecisionActivity | ResearchActivity;
 
+export const ACTIVITY_KINDS = ["decision", "research"] as const;
+export type ActivityKind = (typeof ACTIVITY_KINDS)[number];
+
 export type ActivityFilter = {
   skillId?: string;
   /** Decisions made in this mode. Research items have no mode, so they are left out. */
   mode?: ActivationMode;
-  /** A decision's effect status or a research run's status. */
+  /** A decision's effect status or a research run's status. `failed` and `cancelled` exist for both; `kind` tells them apart. */
   status?: EffectStatus | ResearchStatus;
+  /** Only decisions, or only research runs. Without it both are listed. */
+  kind?: ActivityKind;
   /** At most 200; defaults to 50. */
   limit?: number;
   /** The `cursor` of the last item of the previous page. */
@@ -109,6 +114,7 @@ select * from (
      and ($3::text is null or d.mode = $3)
      and ($4::text is null or o.status = $4)
      and ($5::timestamptz is null or (d.created_at, d.id) < ($5::timestamptz, $6::uuid))
+     and ($8::text is null or $8 = 'decision')
    order by d.created_at desc, d.id desc
    limit $7)
   union all
@@ -123,6 +129,7 @@ select * from (
      and $3::text is null
      and ($4::text is null or r.status = $4)
      and ($5::timestamptz is null or (r.updated_at, r.id) < ($5::timestamptz, $6::uuid))
+     and ($8::text is null or $8 = 'research')
    order by r.updated_at desc, r.id desc
    limit $7)
 ) activity
@@ -138,6 +145,7 @@ export async function listActivity(db: Queryable, agentId: string, filter: Activ
   if (!Number.isInteger(limit) || limit < 1 || limit > MAX_LIMIT) throw new RangeError(`limit must be an integer from 1 to ${MAX_LIMIT}.`);
   if (filter.mode !== undefined && !MODES.includes(filter.mode)) throw new Error(`Unknown mode "${filter.mode}".`);
   if (filter.status !== undefined && !STATUSES.includes(filter.status)) throw new Error(`Unknown status "${filter.status}".`);
+  if (filter.kind !== undefined && !ACTIVITY_KINDS.includes(filter.kind)) throw new Error(`Unknown kind "${filter.kind}".`);
   let before: [string, string] | [null, null] = [null, null];
   if (filter.before !== undefined) {
     const match = CURSOR.exec(filter.before);
@@ -147,7 +155,7 @@ export async function listActivity(db: Queryable, agentId: string, filter: Activ
   if (filter.skillId !== undefined && !isUuid(filter.skillId)) return [];
 
   const { rows } = await db.query<ActivityRow>(ACTIVITY_SQL, [
-    agentId, filter.skillId ?? null, filter.mode ?? null, filter.status ?? null, before[0], before[1], limit,
+    agentId, filter.skillId ?? null, filter.mode ?? null, filter.status ?? null, before[0], before[1], limit, filter.kind ?? null,
   ]);
   return rows.map(toItem);
 }

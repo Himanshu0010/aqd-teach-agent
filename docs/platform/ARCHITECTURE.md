@@ -258,7 +258,7 @@ All under `app/api/agent/`, all go through `withOwner` in `lib/platform/api.ts`,
 | `/api/agent/subagents/[id]` | `PATCH` rename/stages/skills/enable/disable, `DELETE` remove |
 | `/api/agent/connections` | `GET`, `POST` start Composio Connect link for Gmail (503 without a Composio key: import instead) |
 | `/api/agent/connections/[id]` | `GET` status refresh through `GMAIL_GET_PROFILE`, activating a pending connection with the mailbox Composio reports, `DELETE` revoke (settles the runs that were reading through it) |
-| `/api/agent/activity` | `GET ?skill=&status=&mode=&before=&limit=` decisions, effects, research events |
+| `/api/agent/activity` | `GET ?skill=&status=&kind=&mode=&before=&limit=` decisions, effects, research events (`kind` is `decision` or `research`: `failed` and `cancelled` are statuses of both) |
 | `/api/agent/effects/[id]` | `POST` resolve unknown effect `{resolution: 'sent'|'not_sent'}` |
 | `/api/agent/controls/outbound` | `POST` `{disabled: boolean}` global outbound stop; only for operators in `AQD_PLATFORM_OPERATOR_PHONES` (403 for anyone else) |
 | `/api/platform/ingress/email` | `POST` public, signed (above) |

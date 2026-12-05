@@ -258,6 +258,11 @@ test("the owner APIs carry a skill from a description to a live, auditable skill
     assert.equal((await send(activityRoute.GET, alice, "GET", `/api/agent/activity?skill=${skillId}&mode=shadow`)).body.items.length, 2);
     assert.equal((await send(activityRoute.GET, alice, "GET", "/api/agent/activity?mode=live")).body.items.length, 0);
     assert.equal((await send(activityRoute.GET, alice, "GET", "/api/agent/activity?status=ready_for_review")).body.items.length, 1);
+    assert.equal((await send(activityRoute.GET, alice, "GET", "/api/agent/activity?kind=decision")).body.items.length, 2);
+    assert.deepEqual((await send(activityRoute.GET, alice, "GET", "/api/agent/activity?kind=research")).body.items.map((item: { kind: string }) => item.kind), ["research"]);
+    assert.equal((await send(activityRoute.GET, alice, "GET", "/api/agent/activity?status=ready_for_review&kind=decision")).body.items.length, 0);
+    assert.equal((await send(activityRoute.GET, alice, "GET", "/api/agent/activity?kind=")).body.items.length, 3, "an empty kind is ignored");
+    assert.equal((await send(activityRoute.GET, alice, "GET", "/api/agent/activity?kind=send")).status, 400);
     assert.equal((await send(activityRoute.GET, alice, "GET", "/api/agent/activity?skill=&mode=&status=&before=")).body.items.length, 3, "empty filters are ignored");
     assert.equal((await send(activityRoute.GET, alice, "GET", "/api/agent/activity?mode=sometimes")).status, 400);
     assert.equal((await send(activityRoute.GET, alice, "GET", "/api/agent/activity?before=yesterday")).status, 400);

@@ -9,7 +9,7 @@ import type { EmailSkillDetail } from "@/lib/platform/views";
 
 /**
  * One email skill, kept fresh: loaded once, reloaded by the page after every action, and polled while the agent is working
- * (every 2.5 s) or mail may be arriving (every 6 s). A slow reply never overwrites a newer one, and a missing or foreign
+ * (every 2.5 s) or mail, or a feed's test message, may be arriving (every 6 s; see pollIntervalMs). A slow reply never overwrites a newer one, and a missing or foreign
  * id is `missing`, the same as one that never existed.
  */
 export function useSkillDetail(skillId: string) {

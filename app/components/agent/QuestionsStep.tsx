@@ -3,6 +3,7 @@
 import { useEffect, useMemo, useState } from "react";
 import { useAgentRequest } from "./api-context";
 import { skillPath } from "./client";
+import DiscardRun from "./DiscardRun";
 import {
   buildAnswers,
   initialRecipientRows,
@@ -110,6 +111,7 @@ export default function QuestionsStep({
           {answered > 0 ? `${plural(answered, "answer")} ready.` : "Answer a question or add a destination to continue."} The agent then writes the manual.
         </span>
       </div>
+      <DiscardRun detail={detail} reload={reload} />
     </div>
   );
 }

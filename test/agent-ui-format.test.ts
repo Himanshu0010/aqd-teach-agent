@@ -1,19 +1,28 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
+  ACTIVATION_MODES,
   activationChip,
   activityQuery,
+  attentionActivityFilters,
   attentionItems,
   buildAnswers,
   capabilityText,
+  changedAnswers,
   coverageItems,
   defaultGmailWindow,
+  DECISION_TONE,
   describeAction,
   describeConditions,
   describeIdentity,
   describePredicate,
   decisionLabel,
+  EFFECT_STATUSES,
+  EFFECT_TEXT,
   effectChip,
+  effectStatusValue,
+  formatDate,
+  formatDateTime,
   gmailScope,
   humanBytes,
   humanizeId,
@@ -24,16 +33,26 @@ import {
   joinWords,
   liveProblem,
   missingDestinations,
+  MODE_TEXT,
+  newerVersionText,
+  NO_SPEECH_TEXT,
   observedText,
   parseDailyCap,
+  parseStatusFilter,
   percent,
   permittedActionsText,
   plural,
   pollIntervalMs,
+  recipientFor,
+  recipientsChanged,
   relativeTime,
+  RESEARCH_STATUSES,
+  RESEARCH_TEXT,
   researchProgress,
+  RULE_ACTION_TEXT,
   ruleEvidence,
   ruleEvidenceText,
+  runStatusValue,
   safeHttpsUrl,
   skillStatusChip,
   skillSteps,
@@ -41,12 +60,13 @@ import {
   subagentScopeText,
   suggestRecipientId,
   toRecipientInput,
+  transcriptProblem,
   usableGmailConnections,
   validateGmailScope,
   validateRecipients,
   type RecipientRow,
 } from "../app/components/agent/format";
-import type { Predicate } from "../lib/platform/contracts";
+import { ActivationMode, DecisionAction, EffectStatus, ResearchStatus, type Predicate } from "../lib/platform/contracts";
 import type { ConnectionView } from "../lib/platform/views";
 
 const row = (over: Partial<RecipientRow> = {}): RecipientRow => ({ key: "k", id: "legal", address: "legal@example.test", label: "Legal", locked: false, ...over });
@@ -120,6 +140,30 @@ test("relativeTime reads as a person would say it", () => {
   assert.equal(relativeTime(ago(2 * 86_400_000), now), "2 d ago");
   assert.match(relativeTime(ago(30 * 86_400_000), now), /2026/, "after a week it is a date");
   assert.equal(relativeTime("not a date", now), "");
+});
+
+test("formatDateTime and formatDate give text for a real time and nothing for one that is not", () => {
+  const iso = "2026-06-10T12:34:56.000Z";
+  assert.notEqual(formatDateTime(iso), "");
+  assert.match(formatDateTime(iso), /2026/);
+  assert.notEqual(formatDate(iso), "");
+  assert.match(formatDate(iso), /2026/);
+  assert.doesNotMatch(formatDate(iso), /:/, "a date has no time of day");
+  for (const bad of ["", "not a date", "2026-13-45T99:99:99Z"]) {
+    assert.equal(formatDateTime(bad), "", `formatDateTime(${JSON.stringify(bad)})`);
+    assert.equal(formatDate(bad), "", `formatDate(${JSON.stringify(bad)})`);
+  }
+});
+
+test("recipientFor finds the destination a forward rule names, and nothing for other rules or unknown ids", () => {
+  const destinations = [
+    { id: "legal", label: "Legal team", address: "legal@example.test" },
+    { id: "ops", label: "Ops", address: "ops@example.test" },
+  ];
+  assert.deepEqual(recipientFor({ recipientId: "ops" }, destinations), destinations[1]);
+  assert.equal(recipientFor({ recipientId: undefined }, destinations), undefined, "review and skip rules name no destination");
+  assert.equal(recipientFor({ recipientId: "finance" }, destinations), undefined, "an id that is not a known destination");
+  assert.equal(recipientFor({ recipientId: "legal" }, []), undefined);
 });
 
 test("describePredicate puts every condition kind in plain words", () => {
@@ -253,8 +297,12 @@ test("skillSteps: a failed run marks the step where it stopped", () => {
   assert.equal(steps.slice(3).every((step) => step.state === "upcoming"), true);
 });
 
-test("pollIntervalMs: fast while the agent works, slow once running, never while it is the owner's turn", () => {
-  const detail = (stage: Parameters<typeof pollIntervalMs>[0]["stage"], research: { status: Parameters<typeof researchProgress>[0]["status"]; inFlight: boolean } | null) => ({ stage, research });
+test("pollIntervalMs: fast while the agent works, slow while mail or a test message may arrive, never while it is the owner's turn", () => {
+  const detail = (stage: Parameters<typeof pollIntervalMs>[0]["stage"], research: { status: Parameters<typeof researchProgress>[0]["status"]; inFlight: boolean } | null, feeds = 1) => ({
+    stage,
+    research,
+    bindings: { bindings: Array.from({ length: feeds }, () => ({ enabled: true })) },
+  });
   assert.equal(pollIntervalMs(detail("researching", { status: "researching", inFlight: true })), 2500);
   assert.equal(pollIntervalMs(detail("interpreting", { status: "queued", inFlight: true })), 2500);
   assert.equal(pollIntervalMs(detail("choose_examples", { status: "awaiting_scope", inFlight: true })), null, "waiting for the owner");
@@ -262,8 +310,27 @@ test("pollIntervalMs: fast while the agent works, slow once running, never while
   assert.equal(pollIntervalMs(detail("review", { status: "ready_for_review", inFlight: false })), null);
   assert.equal(pollIntervalMs(detail("shadow", { status: "ready_for_review", inFlight: false })), 6000);
   assert.equal(pollIntervalMs(detail("live", null)), 6000);
+  assert.equal(pollIntervalMs(detail("shadow", null, 0)), 6000, "mail is decided in shadow and live whatever the feeds");
   assert.equal(pollIntervalMs(detail("shadow", { status: "synthesizing", inFlight: true })), 2500, "a rerun in flight on a running skill");
   assert.equal(pollIntervalMs(detail("failed", { status: "failed", inFlight: false })), null);
+});
+
+test("pollIntervalMs: a paused or not yet started skill goes idle once a feed is connected, and waits for its test message before that", () => {
+  const detail = (stage: Parameters<typeof pollIntervalMs>[0]["stage"], feeds: { enabled: boolean }[]) => ({ stage, research: null, bindings: { bindings: feeds } });
+  for (const stage of ["paused", "ready_to_start"] as const) {
+    assert.equal(pollIntervalMs(detail(stage, [{ enabled: true }])), null, `${stage} with a feed: nothing can arrive`);
+    assert.equal(pollIntervalMs(detail(stage, [{ enabled: true }, { enabled: false }])), null);
+    assert.equal(pollIntervalMs(detail(stage, [])), 6000, `${stage} without a feed: the test message that enrolls one arrives from outside`);
+    assert.equal(pollIntervalMs(detail(stage, [{ enabled: false }])), 6000, "a feed that is off does not count");
+  }
+  assert.equal(pollIntervalMs({ stage: "paused", research: { status: "researching", inFlight: true }, bindings: { bindings: [{ enabled: true }] } }), 2500, "a rerun in flight still polls fast");
+});
+
+test("newerVersionText says how the older version runs, and never calls a paused one running", () => {
+  assert.equal(newerVersionText({ mode: "paused", version: 1 }, 3), "Version 1 is paused, but version 3 is newer. Choose Shadow or Live to start version 3.");
+  assert.equal(newerVersionText({ mode: "shadow", version: 2 }, 3), "Version 2 is running in shadow mode, but version 3 is newer. Choose Shadow or Live to switch to version 3.");
+  assert.equal(newerVersionText({ mode: "live", version: 2 }, 4), "Version 2 is live, but version 4 is newer. Choose Shadow or Live to switch to version 4.");
+  assert.doesNotMatch(newerVersionText({ mode: "paused", version: 1 }, 2), /running/);
 });
 
 test("importSelectionProblem: .eml files or one .csv, within the limits, never both", () => {
@@ -389,6 +456,39 @@ test("missingDestinations lists the ids forward rules need that are not confirme
   assert.deepEqual(missingDestinations([{ action: "review" }], []), []);
 });
 
+test("changedAnswers sends only the answers the owner really changed, and a blank box keeps the old answer", () => {
+  const current = { "q-one": "forward-legal", "q-two": "Only on Fridays.", "q-three": "skip" };
+  assert.deepEqual(changedAnswers(current, {}), {});
+  assert.deepEqual(changedAnswers(current, { ...current }), {}, "nothing changed");
+  assert.deepEqual(changedAnswers(current, { ...current, "q-two": "  Every day.  " }), { "q-two": "Every day." });
+  assert.deepEqual(changedAnswers(current, { ...current, "q-one": "forward-ops", "q-three": "review" }), { "q-one": "forward-ops", "q-three": "review" });
+  assert.deepEqual(changedAnswers(current, { ...current, "q-one": "   " }), {}, "answers are never removed: blank keeps the earlier one");
+  assert.deepEqual(changedAnswers(current, { ...current, "q-two": "Only on Fridays.  " }), {}, "the same text with spaces is not a change");
+  assert.deepEqual(changedAnswers(current, { "q-unknown": "x" }), {}, "only answers on record can be changed");
+});
+
+test("recipientsChanged compares what the owner approved with the editor, ignoring order and the case of addresses", () => {
+  const approved = [
+    { id: "legal", address: "legal@example.test", label: "Legal" },
+    { id: "ops", address: "ops@example.test", label: "Ops" },
+  ];
+  assert.equal(recipientsChanged(approved, [...approved].reverse()), false);
+  assert.equal(recipientsChanged(approved, [{ id: "legal", address: "LEGAL@example.test", label: "Legal" }, approved[1]!]), false);
+  assert.equal(recipientsChanged(approved, [approved[0]!, { ...approved[1]!, address: "ops2@example.test" }]), true, "a new address");
+  assert.equal(recipientsChanged(approved, [approved[0]!, { ...approved[1]!, label: "Operations" }]), true, "a new name");
+  assert.equal(recipientsChanged(approved, [approved[0]!]), true, "one removed");
+  assert.equal(recipientsChanged(approved, [...approved, { id: "hr", address: "hr@example.test", label: "HR" }]), true, "one added");
+  assert.equal(recipientsChanged(approved, []), false, "an empty list never replaces the approved one");
+  assert.equal(recipientsChanged([], approved), true, "the first destinations");
+});
+
+test("transcriptProblem tells a blank transcript from one with words", () => {
+  assert.equal(transcriptProblem("This is the legal inbox."), null);
+  assert.equal(transcriptProblem("  hi  "), null);
+  for (const blank of ["", "   ", "\n\t", null, undefined]) assert.equal(transcriptProblem(blank), NO_SPEECH_TEXT, JSON.stringify(blank));
+  assert.match(NO_SPEECH_TEXT, /could not hear anything/);
+});
+
 test("parseDailyCap accepts whole numbers from 1 to 100 only", () => {
   assert.equal(parseDailyCap("10"), 10);
   assert.equal(parseDailyCap(" 100 "), 100);
@@ -434,3 +534,35 @@ test("activityQuery leaves empty filters out and always limits", () => {
   assert.equal(activityQuery({ skill: "abc", mode: "shadow", status: "unknown" }, "2026-01-01T00:00:00.000000Z|id", 20), "skill=abc&mode=shadow&status=unknown&before=2026-01-01T00%3A00%3A00.000000Z%7Cid&limit=20");
   assert.equal(activityQuery({ skill: "", mode: "live", status: "" }, null), "mode=live&limit=50");
 });
+
+test("a status that sends and research runs share is told apart by its kind", () => {
+  assert.equal(effectStatusValue("failed"), "effect:failed");
+  assert.equal(runStatusValue("failed"), "run:failed");
+  assert.notEqual(effectStatusValue("failed"), runStatusValue("failed"), "two options never share a value");
+  assert.deepEqual(parseStatusFilter(effectStatusValue("cancelled")), { status: "cancelled", kind: "decision" });
+  assert.deepEqual(parseStatusFilter(runStatusValue("cancelled")), { status: "cancelled", kind: "research" });
+  assert.deepEqual(parseStatusFilter("sent"), { status: "sent" }, "a bare status means either kind");
+  assert.deepEqual(parseStatusFilter(""), {});
+  assert.equal(activityQuery({ skill: "", mode: "", status: effectStatusValue("failed") }), "status=failed&kind=decision&limit=50");
+  assert.equal(activityQuery({ skill: "", mode: "", status: runStatusValue("failed") }), "status=failed&kind=research&limit=50");
+  assert.equal(activityQuery({ skill: "abc", mode: "live", status: effectStatusValue("unknown") }, null, 10), "skill=abc&mode=live&status=unknown&kind=decision&limit=10");
+});
+
+test("the sends-to-check attention opens Activity on sends of unknown outcome, and the other items open it unfiltered", () => {
+  assert.deepEqual(attentionActivityFilters("effects"), { status: "effect:unknown" });
+  assert.equal(attentionActivityFilters("awaiting"), undefined);
+  assert.equal(activityQuery({ skill: "", mode: "", status: "", ...attentionActivityFilters("effects") }), "status=unknown&kind=decision&limit=50");
+});
+
+test("every status option of the Activity filter has its own value, and the values cover what the platform can send", () => {
+  const values = [...EFFECT_STATUSES.map(effectStatusValue), ...RESEARCH_STATUSES.map(runStatusValue)];
+  assert.equal(new Set(values).size, values.length);
+  assert.deepEqual([...EFFECT_STATUSES].sort(), [...EffectStatus.options].sort());
+  assert.deepEqual([...RESEARCH_STATUSES].sort(), [...ResearchStatus.options].sort());
+  assert.deepEqual([...ACTIVATION_MODES].sort(), [...ActivationMode.options].sort());
+  for (const status of EffectStatus.options) assert.ok(EFFECT_TEXT[status], status);
+  for (const status of ResearchStatus.options) assert.ok(RESEARCH_TEXT[status], status);
+  for (const mode of ActivationMode.options) assert.ok(MODE_TEXT[mode], mode);
+  for (const action of DecisionAction.options) assert.ok(RULE_ACTION_TEXT[action] && DECISION_TONE[action], action);
+});
+

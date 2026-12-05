@@ -4,7 +4,7 @@ import { useState } from "react";
 import { useAgentRequest } from "./api-context";
 import { skillPath } from "./client";
 import DecisionList from "./DecisionList";
-import { ACTIVATION_MODES, activationChip, formatDateTime, MODE_TEXT, permittedActionsText, plural } from "./format";
+import { ACTIVATION_MODES, activationChip, formatDateTime, MODE_TEXT, newerVersionText, permittedActionsText, plural } from "./format";
 import { useAction } from "./hooks";
 import LiveConfirm from "./LiveConfirm";
 import StatusChip from "./StatusChip";
@@ -69,9 +69,7 @@ export default function RunStep({
       </div>
 
       {newer && (
-        <p className="notice warn">
-          Version {activation.version} is running, but version {latest.version} is newer. Choose Shadow or Live to switch to version {latest.version}.
-        </p>
+        <p className="notice warn">{newerVersionText(activation, latest.version)}</p>
       )}
 
       <div className={styles.modes} role="group" aria-label="How it runs">

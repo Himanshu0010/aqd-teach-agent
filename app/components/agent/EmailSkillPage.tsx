@@ -16,6 +16,7 @@ import StepCard from "./StepCard";
 import { activationChip, MODE_TEXT, plural, skillStatusChip, skillSteps, STAGE_TEXT, type StepId, type StepInfo } from "./format";
 import { useAction } from "./hooks";
 import { useSkillDetail } from "./useSkillDetail";
+import { useStartResearch } from "./useStartResearch";
 import type { ActivationView, EmailSkillDetail, PlatformStatus, ResearchView } from "@/lib/platform/views";
 import styles from "./skill-page.module.css";
 
@@ -77,6 +78,7 @@ export default function EmailSkillPage({
   const cancel = useAction();
   const pause = useAction();
   const { detail, error, missing, reload } = useSkillDetail(skillId);
+  const restart = useStartResearch(skillId, reload);
   const [opened, setOpened] = useState<Partial<Record<StepId, boolean>>>({});
 
   const choose = useCallback((id: StepId) => {
@@ -170,7 +172,14 @@ export default function EmailSkillPage({
       {cancel.error && <p className="notice bad" role="alert">{cancel.error}</p>}
       {pause.error && <p className="notice bad" role="alert">{pause.error}</p>}
       {research?.status === "failed" && (
-        <p className="notice bad" role="alert">The research did not finish: {research.error ?? "something went wrong."} Start again from the Goal step.</p>
+        <div className={`notice bad ${styles.noticeStack}`} role="alert">
+          <p>The research did not finish: {research.error ?? "something went wrong."}</p>
+          <div className={styles.actions}>
+            <button className="btn secondary compact" onClick={() => void restart.start()} disabled={restart.busy}>{restart.busy ? "Starting…" : "Start again"}</button>
+            <span>It begins again with your description.</span>
+          </div>
+          {restart.error && <p>{restart.error}</p>}
+        </div>
       )}
 
       <SkillStepper steps={steps} onChoose={choose} />

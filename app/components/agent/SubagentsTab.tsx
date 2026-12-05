@@ -9,7 +9,7 @@ import type { SubagentsResponse } from "@/lib/platform/views";
 import styles from "./agent.module.css";
 
 /** Specialist helpers on the agent: the ones it can add, and the ones it has. */
-export default function SubagentsTab({ skills }: { skills: { id: string; title: string }[] }) {
+export default function SubagentsTab({ skills, onChanged }: { skills: { id: string; title: string }[]; onChanged: () => void }) {
   const api = useAgentRequest();
   const [data, setData] = useState<SubagentsResponse>();
   const [error, setError] = useState<string>();
@@ -26,6 +26,12 @@ export default function SubagentsTab({ skills }: { skills: { id: string; title: 
   useEffect(() => {
     void load();
   }, [load]);
+
+  // The subagent count above the tabs comes from the agent's catalog, so a change here refreshes that too.
+  const changed = useCallback(() => {
+    void load();
+    onChanged();
+  }, [load, onChanged]);
 
   return (
     <>
@@ -53,7 +59,7 @@ export default function SubagentsTab({ skills }: { skills: { id: string; title: 
                     subagent={attachment}
                     template={data.templates.find((template) => template.id === attachment.templateId)}
                     skills={skills}
-                    onChanged={() => void load()}
+                    onChanged={changed}
                   />
                 ))}
               </div>
@@ -66,7 +72,7 @@ export default function SubagentsTab({ skills }: { skills: { id: string; title: 
             </div>
             <div className={styles.cards}>
               {data.templates.map((template) => (
-                <SubagentTemplateCard key={template.id} template={template} skills={skills} onAdded={() => void load()} />
+                <SubagentTemplateCard key={template.id} template={template} skills={skills} onAdded={changed} />
               ))}
             </div>
           </section>

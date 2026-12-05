@@ -3,6 +3,7 @@
 import { useEffect, useRef, useState } from "react";
 import { useAgentRequest } from "./api-context";
 import { errorMessage, isAbort, skillPath } from "./client";
+import { transcriptProblem } from "./format";
 import { useLatest } from "./hooks";
 import type { NarrationResponse } from "@/lib/platform/views";
 import styles from "./create-skill.module.css";
@@ -129,7 +130,12 @@ export default function NarrationRecorder({
       const form = new FormData();
       form.append("audio", audio, type.includes("mp4") ? "narration.m4a" : "narration.webm");
       const result = await api<NarrationResponse>(skillPath(skillId, "/narration"), { method: "POST", form, signal: controller.signal, timeoutMs: 180_000 });
-      if (!controller.signal.aborted) deliver.current(result.transcript);
+      if (!controller.signal.aborted) {
+        // A silent recording comes back blank: say so, rather than going quiet as if it had worked or been thrown away.
+        const problem = transcriptProblem(result.transcript);
+        if (problem) setError(problem);
+        else deliver.current(result.transcript);
+      }
     } catch (caught) {
       if (!isAbort(caught)) setError(errorMessage(caught, "The recording could not be transcribed. Try again, or type the description instead."));
     } finally {

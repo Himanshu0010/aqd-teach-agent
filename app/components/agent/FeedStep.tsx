@@ -4,7 +4,7 @@ import { useState } from "react";
 import { useAgentRequest } from "./api-context";
 import { skillPath } from "./client";
 import CopyButton from "./CopyButton";
-import { describeIdentity, formatDateTime, relativeTime } from "./format";
+import { describeIdentity, formatDateTime, pollIntervalMs, relativeTime } from "./format";
 import { useAction } from "./hooks";
 import StatusChip from "./StatusChip";
 import type { BindingItem, EmailSkillDetail } from "@/lib/platform/views";
@@ -20,6 +20,8 @@ export default function FeedStep({ detail, reload }: { detail: EmailSkillDetail;
   const remove = useAction();
   const [removing, setRemoving] = useState<string>();
   const { bindings, skill } = detail;
+  // The page looks for new test messages by itself until a feed is connected (see pollIntervalMs).
+  const refreshes = pollIntervalMs(detail) !== null;
   const path = skillPath(skill.id, "/bindings");
 
   async function enrollFeed(eventId: string) {
@@ -62,7 +64,7 @@ export default function FeedStep({ detail, reload }: { detail: EmailSkillDetail;
           <button className="btn secondary compact" onClick={() => void reload()}>Refresh</button>
         </div>
         {bindings.captured.length === 0 ? (
-          <p className={styles.muted} role="status">Nothing has arrived yet. This list refreshes by itself.</p>
+          <p className={styles.muted} role="status">Nothing has arrived yet. {refreshes ? "This list refreshes by itself." : "Choose Refresh to look again."}</p>
         ) : (
           <ul className={styles.feeds}>
             {bindings.captured.map((message) => (

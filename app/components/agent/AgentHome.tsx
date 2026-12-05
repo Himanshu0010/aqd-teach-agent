@@ -8,7 +8,7 @@ import ConnectionsTab from "./ConnectionsTab";
 import PlatformNotice from "./PlatformNotice";
 import SkillsTab from "./SkillsTab";
 import SubagentsTab from "./SubagentsTab";
-import type { ActivityFilters } from "./format";
+import { attentionActivityFilters, type ActivityFilters, type Attention } from "./format";
 import type { Catalog } from "./useAgentCatalog";
 import type { WhatsAppRunSummary } from "@/lib/run-feed";
 import type { ProcedureSummary } from "@/lib/types";
@@ -58,9 +58,9 @@ export default function AgentHome({
     { id: "activity", label: "Activity" },
   ];
 
-  function attention(targetTab: "skills" | "activity", key: string) {
+  function attention(targetTab: Attention["target"], key: Attention["key"]) {
     if (targetTab === "activity") {
-      setActivity((current) => ({ key: current.key + 1, filters: key === "effects" ? { status: "unknown" } : undefined }));
+      setActivity((current) => ({ key: current.key + 1, filters: attentionActivityFilters(key) }));
     }
     setTab(targetTab);
   }
@@ -99,9 +99,9 @@ export default function AgentHome({
             runsUnavailable={runsUnavailable}
           />
         )}
-        {tab === "subagents" && (unconfigured ? <PlatformNotice what="Subagents" /> : <SubagentsTab skills={skillChoices} />)}
-        {tab === "connections" && (unconfigured ? <PlatformNotice what="Connections" /> : <ConnectionsTab />)}
-        {tab === "activity" && (unconfigured ? <PlatformNotice what="Activity" /> : <ActivityTab key={activity.key} skills={skillChoices} initialFilters={activity.filters} />)}
+        {tab === "subagents" && (unconfigured ? <PlatformNotice what="Subagents" /> : <SubagentsTab skills={skillChoices} onChanged={onReloadCatalog} />)}
+        {tab === "connections" && (unconfigured ? <PlatformNotice what="Connections" /> : <ConnectionsTab onChanged={onReloadCatalog} />)}
+        {tab === "activity" && (unconfigured ? <PlatformNotice what="Activity" /> : <ActivityTab key={activity.key} skills={skillChoices} initialFilters={activity.filters} onChanged={onReloadCatalog} />)}
       </div>
     </div>
   );

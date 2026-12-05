@@ -4,6 +4,7 @@ import { useMemo, useState } from "react";
 import Markdown from "../MarkdownView";
 import { useAgentRequest } from "./api-context";
 import { skillPath } from "./client";
+import DiscardRun from "./DiscardRun";
 import {
   formatDateTime,
   initialRecipientRows,
@@ -17,6 +18,7 @@ import {
 import { useAction } from "./hooks";
 import RecipientsEditor from "./RecipientsEditor";
 import ReplayMetrics from "./ReplayMetrics";
+import ReviseAnswers from "./ReviseAnswers";
 import RuleTable from "./RuleTable";
 import type { EmailSkillDetail, ResearchView, VersionView } from "@/lib/platform/views";
 import "../procedure.css";
@@ -125,6 +127,17 @@ export default function ManualStep({ detail, reload }: { detail: EmailSkillDetai
               </div>
             </>
           )}
+        </div>
+      )}
+
+      {reviewing && research && proposal && (
+        <div className={styles.approve}>
+          <h3 className={styles.subhead}>Not right?</h3>
+          <p className={styles.muted}>
+            Change what you told the agent and it rewrites the manual for you to review again, or discard this run and start over. Nothing is approved until you approve it.
+          </p>
+          <ReviseAnswers detail={detail} reload={reload} />
+          <DiscardRun detail={detail} reload={reload} />
         </div>
       )}
     </div>

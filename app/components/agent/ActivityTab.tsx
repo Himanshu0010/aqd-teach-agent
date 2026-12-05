@@ -6,11 +6,13 @@ import { useAgentRequest } from "./api-context";
 import { errorMessage, isAbort } from "./client";
 import {
   activityQuery,
+  effectStatusValue,
   EFFECT_STATUSES,
   EFFECT_TEXT,
   MODE_TEXT,
   RESEARCH_STATUSES,
   RESEARCH_TEXT,
+  runStatusValue,
   ACTIVATION_MODES,
   type ActivityFilters,
 } from "./format";
@@ -20,13 +22,18 @@ import styles from "./agent.module.css";
 
 const NO_FILTERS: ActivityFilters = { skill: "", mode: "", status: "" };
 
-/** What the agent did, newest first, with filters. Unknown sends can be settled here. */
+/**
+ * What the agent did, newest first, with filters. Unknown sends can be settled here, and settling one tells the home
+ * (`onChanged`) so the count of sends to check above the tabs is brought up to date.
+ */
 export default function ActivityTab({
   skills,
   initialFilters,
+  onChanged,
 }: {
   skills: { id: string; title: string }[];
   initialFilters?: Partial<ActivityFilters>;
+  onChanged: () => void;
 }) {
   const api = useAgentRequest();
   const [filters, setFilters] = useState<ActivityFilters>({ ...NO_FILTERS, ...initialFilters });
@@ -74,14 +81,18 @@ export default function ActivityTab({
     }
   }
 
-  const onEffect = useCallback((effectId: string, status: EffectStatus) => {
-    setData((current) =>
-      current && {
-        ...current,
-        items: current.items.map((item) => (item.kind === "decision" && item.effect?.id === effectId ? { ...item, effect: { id: effectId, status } } : item)),
-      },
-    );
-  }, []);
+  const onEffect = useCallback(
+    (effectId: string, status: EffectStatus) => {
+      setData((current) =>
+        current && {
+          ...current,
+          items: current.items.map((item) => (item.kind === "decision" && item.effect?.id === effectId ? { ...item, effect: { id: effectId, status } } : item)),
+        },
+      );
+      onChanged();
+    },
+    [onChanged],
+  );
 
   const change = (key: keyof ActivityFilters) => (value: string) => setFilters((current) => ({ ...current, [key]: value }));
   const filtered = filters.skill !== "" || filters.mode !== "" || filters.status !== "";
@@ -108,10 +119,10 @@ export default function ActivityTab({
           <select id="activity-status" className="input" value={filters.status} onChange={(event) => change("status")(event.target.value)}>
             <option value="">Any status</option>
             <optgroup label="Sending">
-              {EFFECT_STATUSES.map((status) => <option key={status} value={status}>{EFFECT_TEXT[status]}</option>)}
+              {EFFECT_STATUSES.map((status) => <option key={status} value={effectStatusValue(status)}>{EFFECT_TEXT[status]}</option>)}
             </optgroup>
             <optgroup label="Research">
-              {RESEARCH_STATUSES.map((status) => <option key={status} value={status}>{RESEARCH_TEXT[status]}</option>)}
+              {RESEARCH_STATUSES.map((status) => <option key={status} value={runStatusValue(status)}>{RESEARCH_TEXT[status]}</option>)}
             </optgroup>
           </select>
         </div>
