@@ -1,6 +1,6 @@
 # Personal agent platform: implementation spec
 
-This is the build contract for [AGENT_PLATFORM_EXECUTION_PLAN.md](../../AGENT_PLATFORM_EXECUTION_PLAN.md). The plan explains why. This file pins names, boundaries, wire formats, and conventions so separate pull requests fit together. If code and this file disagree, fix one of them in the same PR.
+This is the build contract for [AGENT_PLATFORM_EXECUTION_PLAN.md](../../AGENT_PLATFORM_EXECUTION_PLAN.md). The plan explains why. The owner profile, memory, summaries, digests and schedules are specified in [PERSONAL_LAYER.md](PERSONAL_LAYER.md). This file pins names, boundaries, wire formats, and conventions so separate pull requests fit together. If code and this file disagree, fix one of them in the same PR.
 
 ## The loop we are building
 

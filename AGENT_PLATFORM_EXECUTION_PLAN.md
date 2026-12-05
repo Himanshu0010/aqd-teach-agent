@@ -317,3 +317,7 @@ Confirm numeric targets against pilot volume before launch. Start with these thr
 4. Add the real group feed and measure shadow. Once the source and manual pass their gates, enable the restricted sender behind the stop controls, then expand the number of skills before expanding the action surface.
 
 The first milestone is complete when an owner can add a skill and specialist to their agent, explain a real workflow, approve what their agent learned, and see it handle the next message according to those rules. A second account demonstrates that the shared WhatsApp number and email address reach a separate personal agent with its own permissions, catalog, and decisions.
+
+## 11. The personal layer
+
+Each personal agent also keeps a profile of its owner, long-term memory learned only from the owner's own words, a code-built recall of each approved skill, a searchable log of what the owner told it with a rolling summary, and schedules that bring it back to its owner: a daily digest, a weekly review that flags drift, a reminder when mail is held for review, a nudge when a shadow skill looks ready, and reminders the owner asks for. Memory shapes what the agent proposes and says, never what an approved skill does to mail. The build contract is [docs/platform/PERSONAL_LAYER.md](docs/platform/PERSONAL_LAYER.md); it borrows from the suomotu clerk's memory, profile, summaries and follow-ups and from the POA matter agent's memory review, pending entries and digests.
