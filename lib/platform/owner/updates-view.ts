@@ -101,6 +101,33 @@ export function maskPhone(phone: string): string {
   return digits.length <= 4 ? "••••" : `•••• ${digits.slice(-4)}`;
 }
 
+/**
+ * The reasons this code gives for a notice that did not go (or may not have): the only `last_error` values the API passes on. A transport
+ * reports its own text there (a provider's wording, which can quote the address or the message), and what the owner is sent is a short code.
+ */
+export const NOTICE_REASONS: ReadonlySet<string> = new Set([
+  "channel_off",
+  "no_verified_email",
+  "no_phone",
+  "cap_zero",
+  "daily_cap",
+  "cancelled",
+  "lease_expired",
+  "interrupted_after_start",
+  "expired",
+  "destination_changed",
+  "destination_not_account_phone",
+  "no_sender_address",
+  "not_sent",
+  "retryable_rejection_after_acceptance",
+  "malformed_transport_outcome",
+]);
+
+/** What the owner is told when the transport gave a reason of its own: that the send failed, and no more. */
+export const SEND_FAILED = "send_failed";
+
+export const noticeReasonCode = (lastError: string | null): string | null => (lastError === null ? null : NOTICE_REASONS.has(lastError) ? lastError : SEND_FAILED);
+
 export function noticeView(notice: OwnerNotice): NoticeView {
   const to = notice.destination === null ? null : notice.channel === "whatsapp" ? maskPhone(notice.destination) : notice.destination;
   return {
@@ -111,7 +138,7 @@ export function noticeView(notice: OwnerNotice): NoticeView {
     subject: notice.subject,
     body: notice.kind === "email_code" ? CODE_REMOVED : notice.body,
     status: notice.status,
-    reason: notice.lastError,
+    reason: noticeReasonCode(notice.lastError),
     createdAt: iso(notice.createdAt),
     sentAt: notice.sentAt === null ? null : iso(notice.sentAt),
   };

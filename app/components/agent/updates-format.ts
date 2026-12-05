@@ -1,7 +1,7 @@
 // Plain-words formatting and small decisions for the Updates tab (docs/platform/PERSONAL_LAYER.md, PR D): what each schedule is called and
 // does, how a notice and its status read, why a notice was not sent, and the checks a form makes before it asks the server. Pure: no React, no
 // DOM, no fetch (test/agent-ui-updates.test.ts). Types come from lib/platform with `import type` only.
-import type { ChannelStatusView, NoticeView, ScheduleView } from "@/lib/platform/owner/updates-view";
+import type { ChannelStatusView, NoticeListItem, NoticesResponse, NoticeView, ScheduleView } from "@/lib/platform/owner/updates-view";
 import type { Chip } from "./format";
 import { minutesToTime, plural } from "./format";
 
@@ -76,7 +76,8 @@ const REASON_TEXT: Record<string, string> = {
   lease_expired: "Nobody confirmed that it arrived, so it was not sent again.",
   interrupted_after_start: "The send was interrupted, so it was not sent again in case it had gone out.",
   expired: "It waited more than a day and was dropped rather than arrive late.",
-  destination_changed: "The address it was for was changed before it went.",
+  destination_changed: "How to reach you was changed (the channel or the address) before it went.",
+  cancelled: "You cancelled the reminder before it was said.",
   destination_not_account_phone: "It was for a phone that is not your account's.",
   no_sender_address: "The agent has no address to send from.",
   not_sent: "WhatsApp was not connected, and it could not be sent.",
@@ -91,6 +92,18 @@ export function noticeReason(notice: Pick<NoticeView, "status" | "reason">): str
 export function noticeWhere(notice: Pick<NoticeView, "channel" | "to">): string {
   if (notice.channel === "none" || notice.to === null) return "nowhere";
   return notice.channel === "whatsapp" ? `WhatsApp ${notice.to}` : `email to ${notice.to}`;
+}
+
+/**
+ * The newest page read again (the tab does it every 20 seconds) keeps the older pages the owner already asked for. Replacing the list
+ * with the first page would fold "Load more" back up under them. Cursors sort the way the list does (newest first, a fixed-width time
+ * then the id), so what is older than the fresh page's last item is exactly what was loaded beyond it.
+ */
+export function refreshNotices(current: NoticesResponse | undefined, fresh: NoticesResponse): NoticesResponse {
+  const oldest = fresh.items[fresh.items.length - 1]?.cursor;
+  if (current === undefined || fresh.next === null || oldest === undefined) return fresh;
+  const older: NoticeListItem[] = current.items.filter((item) => item.cursor < oldest);
+  return older.length === 0 ? fresh : { ...fresh, items: [...fresh.items, ...older], next: current.next };
 }
 
 /** One line on how the agent reaches the owner now. */

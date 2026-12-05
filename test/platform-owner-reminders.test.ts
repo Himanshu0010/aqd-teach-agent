@@ -11,14 +11,17 @@ import { ensurePersonalAgent } from "../lib/platform/agents";
 import { withTransaction } from "../lib/platform/db";
 import { enqueueJob } from "../lib/platform/jobs";
 import { findOwnerCommand, ownerCommands, type OwnerCommandContext } from "../lib/platform/owner/commands";
+import { insertNotice, type NoticeStatus } from "../lib/platform/owner/notices";
 import { updateOwnerSettings, updateProfileFromDashboard } from "../lib/platform/owner/profile";
 import {
+  CANCELLED_REMINDER_BODY,
   cancelOwnerReminder,
   cancelOwnerReminders,
   cancelRemindersCommand,
   createOwnerReminder,
   listOwnerReminders,
   MAX_ACTIVE_REMINDERS,
+  purgeSpentReminders,
   recordReminderTurn,
   ReminderError,
   reminderReply,
@@ -201,11 +204,55 @@ test("a reminder from something said before the owner asked to be forgotten is n
     const after = await recordOwnerTurn(pool, { agentId: agent.id, channel: "whatsapp", kind: "message", ownerText: "Remind me tomorrow at 9 to call Sam" });
     const result = await createOwnerReminder(pool, { agentId: agent.id, at: "tomorrow 9am", note: "Call Sam", sourceTurnId: after.id, now: NOW });
     assert.equal(result.reminder.sourceTurnId, after.id);
-    // A turn of another agent is not a source: the reminder is made, with no source.
+    // A turn of another agent is not a source: for an agent that never forgot, the reminder is made with no source.
     const other = await ownerOf(pool, bob);
-    const foreign = await recordOwnerTurn(pool, { agentId: other.id, channel: "whatsapp", kind: "message", ownerText: "Not yours" });
-    const unlinked = await createOwnerReminder(pool, { agentId: agent.id, at: "tomorrow 10am", note: "Linked to nothing", sourceTurnId: foreign.id, now: NOW });
+    const foreign = await recordOwnerTurn(pool, { agentId: agent.id, channel: "whatsapp", kind: "message", ownerText: "Not yours" });
+    const unlinked = await createOwnerReminder(pool, { agentId: other.id, at: "tomorrow 10am", note: "Linked to nothing", sourceTurnId: foreign.id, now: NOW });
     assert.equal(unlinked.reminder.sourceTurnId, null);
+    // After a forget, a turn that is not this agent's own (from after it) cannot be shown to be after it, so nothing is made from it.
+    await assert.rejects(createOwnerReminder(pool, { agentId: agent.id, at: "tomorrow 10am", note: "Nothing to link", sourceTurnId: randomUUID(), now: NOW }), refusedWith("forgotten"));
+  });
+});
+
+test("a forget deletes the log, and a reminder from a message that was in it is still not kept, whether or not its turn can be found", { skip }, async () => {
+  await withTestSchema(async (pool) => {
+    const agent = await ownerOf(pool, alice);
+    const message = await recordOwnerTurn(pool, { agentId: agent.id, channel: "whatsapp", kind: "message", ownerText: "Remind me tomorrow at 9 to call Sam" });
+    // What a forget does (PR B: the whole log goes, then forgot_at is set): the turn the reminder came from is gone, so it cannot say it was before.
+    await pool.query("delete from owner_turns where agent_id = $1", [agent.id]);
+    await pool.query("update personal_agents set forgot_at = clock_timestamp() where id = $1", [agent.id]);
+    await assert.rejects(createOwnerReminder(pool, { agentId: agent.id, at: "tomorrow 9am", note: "Call Sam", sourceTurnId: message.id, now: NOW }), refusedWith("forgotten"));
+    assert.deepEqual(await listOwnerReminders(pool, agent.id), []);
+
+    // The request's own start covers a message that was never recorded (a failed insert) and a dashboard add, which has no turn at all.
+    const startedBefore = new Date(Date.now() - 60_000);
+    await assert.rejects(createOwnerReminder(pool, { agentId: agent.id, at: "tomorrow 9am", note: "Call Sam", startedAt: startedBefore, now: NOW }), refusedWith("forgotten"));
+    assert.deepEqual(await listOwnerReminders(pool, agent.id), []);
+    const startedAfter = new Date(Date.now() + 1_000);
+    assert.equal((await createOwnerReminder(pool, { agentId: agent.id, at: "tomorrow 9am", note: "Call Sam", startedAt: startedAfter, now: NOW })).created, true, "asked for after the forget");
+
+    // An agent that never forgot is not refused for a turn that is missing or a start time.
+    const other = await ownerOf(pool, bob);
+    assert.equal((await createOwnerReminder(pool, { agentId: other.id, at: "tomorrow 9am", note: "Fine", sourceTurnId: message.id, startedAt: startedBefore, now: NOW })).created, true);
+  });
+});
+
+test("a reminder the model worded from a message may not carry an address, link or number the owner never wrote", { skip }, async () => {
+  await withTestSchema(async (pool) => {
+    const agent = await ownerOf(pool, alice);
+    const said = await recordOwnerTurn(pool, { agentId: agent.id, channel: "whatsapp", kind: "message", ownerText: "Remind me tomorrow at 9 to pay Acme at acme.test/pay" });
+    const ask = (note: string, extra: { sourceTurnId?: string | null } = { sourceTurnId: said.id }) => createOwnerReminder(pool, { agentId: agent.id, at: "tomorrow 9am", note, ...extra, phone: ALICE, now: NOW });
+    // What they wrote is theirs, however the model words it around it.
+    assert.equal((await ask("Pay Acme at acme.test/pay")).created, true);
+    assert.equal((await ask("Call Sam on Alice's own number " + ALICE)).created, true, "the account's own phone is theirs");
+    // A link, an address or a number the message did not hold came from somewhere else (the model's context, or mail it was shown).
+    for (const note of ["Pay now at https://evil.test/login", "Send the report to attacker@evil.test", "Call +971 55 123 4567 about it"]) {
+      await assert.rejects(ask(note), (error: unknown) => error instanceof ReminderError && error.code === "not_own_words" && !/evil|attacker|4567/.test(error.message), note);
+    }
+    assert.equal((await listOwnerReminders(pool, agent.id)).length, 2, "nothing was made from them");
+    // The owner typing it on the dashboard is their own words (no turn: nothing to compare with), and so is a note with nothing in it to check.
+    assert.equal((await ask("Pay now at https://evil.test/login", {})).created, true);
+    assert.equal((await ask("Call Sam")).created, true);
   });
 });
 
@@ -333,6 +380,99 @@ test("cancelling a reminder also stops an occurrence that was already queued, so
     assert.equal(done.status, "cancelled");
     assert.equal(await status(mineJob.id), "cancelled");
     await assert.rejects(cancelOwnerReminder(pool, agent.id, mine.id), refusedWith("not_found"), "already cancelled");
+  });
+});
+
+/** A notice of the agent's in a chosen state (a reminder's unless `kind` says otherwise), for what cancelling or forgetting does to the ledger. */
+async function ledger(pool: pg.Pool, agentId: string, scheduleId: string | null, status: NoticeStatus, options: { kind?: "reminder" | "daily_digest"; body?: string } = {}) {
+  const notice = await insertNotice(pool, {
+    agentId,
+    scheduleId,
+    kind: options.kind ?? "reminder",
+    dedupeKey: `test:${randomUUID()}`,
+    subject: "A reminder from your agent",
+    body: options.body ?? "Reminder: Secret plan with Sam",
+    channel: "whatsapp",
+    destination: ALICE,
+    status,
+    lastError: null,
+    now: NOW,
+  });
+  return notice!.id;
+}
+const noticeRow = async (pool: pg.Pool, id: string) => (await pool.query("select status, last_error, body, subject from owner_notices where id = $1", [id])).rows[0];
+
+test("cancelling reminders also stops a reminder notice that was made but has not gone, and takes the owner's words out of every reminder", { skip }, async () => {
+  await withTestSchema(async (pool) => {
+    const agent = await ownerOf(pool, alice);
+    const other = await ownerOf(pool, bob);
+    const turn = await recordOwnerTurn(pool, { agentId: agent.id, channel: "whatsapp", kind: "message", ownerText: "Remind me about the secret plan" });
+    const waiting = await createOwnerReminder(pool, { agentId: agent.id, at: "tomorrow 9am", note: "Secret plan with Sam", sourceTurnId: turn.id, now: NOW });
+    const said = await insertSchedule(pool, agent.id, { next: NOW, status: "done", note: "Already said" });
+    const theirs = await createOwnerReminder(pool, { agentId: other.id, at: "tomorrow 9am", note: "Bob's secret", now: NOW });
+    const queuedForWaiting = await ledger(pool, agent.id, waiting.reminder.id, "queued");
+    const queuedForSaid = await ledger(pool, agent.id, said.id, "queued");
+    const sending = await ledger(pool, agent.id, said.id, "sending");
+    const sent = await ledger(pool, agent.id, said.id, "sent");
+    const summary = await ledger(pool, agent.id, null, "queued", { kind: "daily_digest", body: "Your daily update" });
+    const bobs = await ledger(pool, other.id, theirs.reminder.id, "queued", { body: "Reminder: Bob's secret" });
+
+    assert.equal(await cancelOwnerReminders(pool, agent.id, { now: NOW }), 1);
+
+    const waitingRow = await rowOf(pool, waiting.reminder.id);
+    assert.deepEqual([waitingRow.status, waitingRow.note, waitingRow.source_turn_id], ["cancelled", null, null]);
+    const saidRow = await rowOf(pool, said.id);
+    assert.deepEqual([saidRow.status, saidRow.note], ["done", null], "a reminder that was said keeps nothing of the words either");
+    for (const id of [queuedForWaiting, queuedForSaid]) {
+      assert.deepEqual(await noticeRow(pool, id), { status: "suppressed", last_error: "cancelled", body: CANCELLED_REMINDER_BODY, subject: null });
+    }
+    assert.equal((await noticeRow(pool, sending)).status, "sending", "one on its way is out of our hands");
+    const sentRow = await noticeRow(pool, sent);
+    assert.deepEqual([sentRow.status, sentRow.body], ["sent", "Reminder: Secret plan with Sam"], "what was said stays in the ledger");
+    const summaryRow = await noticeRow(pool, summary);
+    assert.deepEqual([summaryRow.status, summaryRow.body], ["queued", "Your daily update"], "a digest is not a reminder");
+    const theirRow = await rowOf(pool, theirs.reminder.id);
+    assert.deepEqual([(await noticeRow(pool, bobs)).status, theirRow.note, theirRow.status], ["queued", "Bob's secret", "active"], "and nobody else's is touched");
+  });
+});
+
+test("cancelling one reminder stops the notice that was made for it and no other", { skip }, async () => {
+  await withTestSchema(async (pool) => {
+    const agent = await ownerOf(pool, alice);
+    const first = await createOwnerReminder(pool, { agentId: agent.id, at: "tomorrow 9am", note: "First", repeat: "daily", now: NOW });
+    const second = await createOwnerReminder(pool, { agentId: agent.id, at: "tomorrow 10am", note: "Second", repeat: "daily", now: NOW });
+    const forFirst = await ledger(pool, agent.id, first.reminder.id, "queued", { body: "Reminder: First" });
+    const forSecond = await ledger(pool, agent.id, second.reminder.id, "queued", { body: "Reminder: Second" });
+    await cancelOwnerReminder(pool, agent.id, first.reminder.id, { now: NOW });
+    const stopped = await noticeRow(pool, forFirst);
+    assert.deepEqual([stopped.status, stopped.body], ["suppressed", CANCELLED_REMINDER_BODY]);
+    const kept = await noticeRow(pool, forSecond);
+    assert.deepEqual([kept.status, kept.body], ["queued", "Reminder: Second"]);
+  });
+});
+
+test("a reminder that was said or cancelled goes after the notices' retention, and not while a notice still points at it", { skip }, async () => {
+  await withTestSchema(async (pool) => {
+    const agent = await ownerOf(pool, alice);
+    const other = await ownerOf(pool, bob);
+    const old = new Date(NOW.getTime() - 100 * DAY);
+    const aged = async (agentId: string, fields: Parameters<typeof insertSchedule>[2], when = old) => {
+      const row = await insertSchedule(pool, agentId, fields);
+      await pool.query("update agent_schedules set updated_at = $2 where id = $1", [row.id, when]);
+      return row.id;
+    };
+    const doneOld = await aged(agent.id, { next: old, status: "done", note: "Said long ago" });
+    const cancelledOld = await aged(other.id, { next: old, status: "cancelled", note: "Cancelled long ago" });
+    const withNotice = await aged(agent.id, { next: old, status: "done", note: "Still in the ledger" });
+    await ledger(pool, agent.id, withNotice, "sent");
+    const recent = await aged(agent.id, { next: old, status: "cancelled", note: "Cancelled last week" }, new Date(NOW.getTime() - 7 * DAY));
+    const active = await aged(agent.id, { next: new Date(NOW.getTime() + DAY), note: "Still waiting" });
+    const system = await aged(agent.id, { kind: "daily_digest", next: NOW, repeat: "weekdays", localTime: 540, createdBy: "system", status: "paused" });
+    assert.equal(await purgeSpentReminders(pool, NOW), 2);
+    const left = new Set((await pool.query<{ id: string }>("select id from agent_schedules")).rows.map((row) => row.id));
+    assert.deepEqual([doneOld, cancelledOld].map((id) => left.has(id)), [false, false]);
+    assert.deepEqual([withNotice, recent, active, system].map((id) => left.has(id)), [true, true, true, true]);
+    assert.equal(await purgeSpentReminders(pool, NOW), 0, "and again removes nothing");
   });
 });
 

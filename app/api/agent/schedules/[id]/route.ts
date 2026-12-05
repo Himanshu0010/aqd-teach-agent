@@ -19,10 +19,12 @@ const NewReminder = v.strictObject({
 
 export async function POST(req: Request, ctx: RouteContext<"/api/agent/schedules/[id]">) {
   const { id } = await ctx.params;
+  // A forget after the owner pressed "Add" refuses the reminder: there is no turn to compare with until it has been made.
+  const startedAt = new Date();
   return withOwner(req, async ({ db, agent }) => {
     if (id !== "new") throw new ApiError(404, "not_found", "That schedule was not found.");
     const input = await readJsonBody(req, NewReminder);
-    const result = await createOwnerReminder(db, { agentId: agent.id, at: input.at, note: input.note, repeat: input.repeat ?? null });
+    const result = await createOwnerReminder(db, { agentId: agent.id, at: input.at, note: input.note, repeat: input.repeat ?? null, startedAt });
     await recordReminderTurn(db, result);
     return json(scheduleView(result.reminder, result.zone), result.created ? 201 : 200);
   });

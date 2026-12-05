@@ -11,6 +11,7 @@ import {
   noticeChip,
   noticeReason,
   noticeWhere,
+  refreshNotices,
   reminderProblem,
   SCHEDULE_TEXT,
   scheduleChip,
@@ -18,7 +19,7 @@ import {
   splitSchedules,
   timeInputValue,
 } from "../app/components/agent/updates-format";
-import type { ChannelStatusView, NoticeView, ScheduleView } from "../lib/platform/owner/updates-view";
+import type { ChannelStatusView, NoticeListItem, NoticesResponse, NoticeView, ScheduleView } from "../lib/platform/owner/updates-view";
 
 const schedule = (patch: Partial<ScheduleView> = {}): ScheduleView => ({
   id: "11111111-1111-4111-8111-111111111111",
@@ -118,4 +119,47 @@ test("a reminder, an address and a code are checked before they are sent, and th
   assert.equal(codeProblem("123456"), null);
   assert.equal(codeProblem(" 123456 "), null);
   for (const bad of ["", "12345", "1234567", "abcdef", "12 3456"]) assert.match(codeProblem(bad)!, /six digits/, bad);
+});
+
+// A notice as the list sends it: newest first, each with the cursor to read what is older than it (a fixed-width time, then the id).
+const listed = (second: number): NoticeListItem => {
+  const id = `00000000-0000-4000-8000-${String(second).padStart(12, "0")}`;
+  return { ...notice({ id, createdAt: `2026-11-10T05:00:${String(second).padStart(2, "0")}.000Z` }), cursor: `2026-11-10T05:00:${String(second).padStart(2, "0")}.000000Z|${id}` };
+};
+const page = (seconds: number[], next: string | null): NoticesResponse => ({ items: seconds.map(listed), next, status: status() });
+
+test("reading the newest page again keeps the older pages the owner already loaded, and picks up what is new", () => {
+  // Loaded: the first page (59 down to 50) and one more (49 down to 40). The tab reads the first page again every 20 seconds.
+  const first = [59, 58, 57, 56, 55, 54, 53, 52, 51, 50];
+  const loaded: NoticesResponse = { ...page([...first, 49, 48, 47, 46, 45, 44, 43, 42, 41, 40], listed(40).cursor), status: status({ sentToday: 1 }) };
+  const same = refreshNotices(loaded, page(first, listed(50).cursor));
+  assert.deepEqual(same.items.map((item) => item.id), loaded.items.map((item) => item.id), "nothing new: the list is as it was");
+  assert.equal(same.next, listed(40).cursor, "and 'load more' goes on from the last one loaded");
+  assert.equal(same.status.sentToday, 2, "the channel's state is the fresh one");
+
+  // Two notices arrived: the newest page now ends two earlier, and what had been its last two are not shown twice.
+  const fresh = refreshNotices(loaded, page([61, 60, ...first.slice(0, 8)], listed(52).cursor));
+  assert.deepEqual(
+    fresh.items.map((item) => item.createdAt.slice(17, 19)),
+    ["61", "60", "59", "58", "57", "56", "55", "54", "53", "52", "51", "50", "49", "48", "47", "46", "45", "44", "43", "42", "41", "40"],
+  );
+  assert.equal(new Set(fresh.items.map((item) => item.id)).size, fresh.items.length, "no notice twice");
+  assert.equal(fresh.next, listed(40).cursor);
+
+  // Nothing loaded beyond the first page: its last notice is still older than the fresh page's, so it stays, and the way on is from it.
+  const onlyFirst = refreshNotices(page(first, listed(50).cursor), page([60, ...first.slice(0, 9)], listed(51).cursor));
+  assert.deepEqual([onlyFirst.items.length, onlyFirst.next], [11, listed(50).cursor]);
+  // Nothing loaded yet: the fresh page is the list.
+  assert.equal(refreshNotices(undefined, page(first, listed(50).cursor)).items.length, 10);
+  // A short fresh page is the whole list: there is nothing older to keep, and no more to load.
+  const whole = refreshNotices(loaded, page([59, 58], null));
+  assert.deepEqual([whole.items.length, whole.next], [2, null]);
+  assert.deepEqual(refreshNotices(loaded, page([], null)).items, [], "no notices at all");
+});
+
+test("a notice that was cancelled says so, and one whose channel changed does not talk about an address", () => {
+  assert.match(noticeReason(notice({ status: "suppressed", reason: "cancelled" }))!, /cancelled the reminder/);
+  assert.doesNotMatch(noticeReason(notice({ status: "suppressed", reason: "destination_changed" }))!, /address it was for/);
+  assert.match(noticeReason(notice({ status: "failed", reason: "send_failed" }))!, /provider did not accept/, "a failed send says only that");
+  assert.equal(noticeReason(notice({ status: "unknown", reason: "send_failed" })), null, "and one that may have gone says nothing it cannot know");
 });

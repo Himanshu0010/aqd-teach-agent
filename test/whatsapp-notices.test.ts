@@ -46,7 +46,7 @@ const bob = (await findUserByPhone(BOB))!;
 
 type Sent = { target: MessageTarget; text: string; deliveryId?: string };
 
-async function fixture(options: { notices?: WhatsAppNotice[][]; ready?: () => boolean; replyFails?: () => boolean; ackFails?: boolean } = {}) {
+async function fixture(options: { notices?: WhatsAppNotice[][]; ready?: () => boolean; replyFails?: () => boolean; ackFails?: boolean; onClaim?: () => Promise<void> } = {}) {
   const directory = await mkdtemp(path.join(tmp, "chat-"));
   const sent: Sent[] = [];
   const acks: { id: string; ack: NoticeAck }[] = [];
@@ -68,6 +68,7 @@ async function fixture(options: { notices?: WhatsAppNotice[][]; ready?: () => bo
     controlRun: async () => false,
     claimNotices: async () => {
       claims++;
+      await options.onClaim?.();
       return batches.shift() ?? [];
     },
     ackNotice: async (id, ack) => {
@@ -113,6 +114,23 @@ async function until(condition: () => boolean, what = "a condition") {
 
 const notice = (text: string, phone = ALICE): WhatsAppNotice => ({ id: randomUUID(), phone, text });
 
+test("notices claimed as the bot closes were never tried: they are answered as not sent, so they are offered again and not left unknown", async () => {
+  const one = notice("One");
+  const two = notice("Two");
+  let closing: (() => Promise<void>) | undefined;
+  const f = await fixture({ notices: [[one, two]], onClaim: async () => closing?.() });
+  try {
+    const bot = f.makeBot();
+    closing = () => bot.close();
+    bot.resume();
+    await until(() => f.acks.length === 2, "both answers");
+    assert.deepEqual(f.sent, [], "a bot that is closing sends nothing");
+    assert.deepEqual(f.acks, [{ id: one.id, ack: { sent: false } }, { id: two.id, ack: { sent: false } }]);
+  } finally {
+    await f.close();
+  }
+});
+
 test("the bot sends a claimed notice to the owner's chat, tells the app, and remembers what it said", async () => {
   const one = notice("Your agent's update for Mon 9 Nov 2026\nNothing happened and nothing is waiting for you.");
   const f = await fixture({ notices: [[one]] });
@@ -148,6 +166,9 @@ test("the bot polls every 30 seconds by default, once at once when it connects, 
   assert.equal(f.claims(), 1, "not before 30 seconds");
   t.mock.timers.tick(1);
   await until(() => f.claims() === 2, "the claim after 30 seconds");
+  // A claim is counted when it starts. The bot does not start another while one is being handled, so let this one finish before the next tick
+  // (without it the test passes or fails by how many microtasks the claim happens to take).
+  await delay(30);
   t.mock.timers.tick(30_000);
   await until(() => f.claims() === 3, "and the next");
   await bot.close();

@@ -484,6 +484,17 @@ test("another agent's schedule is never run for this agent", { skip }, async () 
   });
 });
 
+test("a reminder whose words were taken out (the owner forgot) says nothing, not 'Reminder: (no note)'", { skip }, async () => {
+  await withTestSchema(async (pool) => {
+    const agent = await ownerOf(pool, alice);
+    const now = iso("2026-11-09T07:00:00Z");
+    const emptied = await insertSchedule(pool, agent.id, { next: now, status: "done", note: null });
+    const run = await runOccurrence(pool, emptied, now, now);
+    assert.deepEqual(await noticesOf(pool, agent.id), []);
+    assert.deepEqual([run.after.status, run.after.attempts], ["leased", 1], "the handler is finished with it: not handed back for later, for the worker to complete");
+  });
+});
+
 test("a late one-off says when it was due", { skip }, async () => {
   await withTestSchema(async (pool) => {
     const agent = await ownerOf(pool, alice);

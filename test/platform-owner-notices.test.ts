@@ -29,6 +29,7 @@ import {
   type ServedPhones,
 } from "../lib/platform/owner/notices";
 import { updateOwnerSettings, updateProfileFromDashboard, ProfileError } from "../lib/platform/owner/profile";
+import { noticeReasonCode, noticeView } from "../lib/platform/owner/updates-view";
 import { insertSchedule, leaseNext, noticesOf, otherPool, runOccurrence } from "./helpers/platform-updates";
 import { FakeTransport } from "../lib/platform/transport/fake";
 import type { MailMessage, MailTransport, SendOutcome } from "../lib/platform/transport/types";
@@ -473,6 +474,49 @@ test("a notice is delivered only to the phone of the owner of the agent that wro
     const email = await emailNotice(pool, mine.id);
     await pool.query("update owner_notices set status = 'sending' where id = $1", [email.id]);
     assert.equal(await ackWhatsAppNotice(pool, email.id, { sent: true }, { served: SERVED_BOTH }), false);
+  });
+});
+
+test("a WhatsApp notice that was waiting when the owner turned the channel off, or moved it to email, is not delivered", { skip }, async () => {
+  await withTestSchema(async (pool) => {
+    const agent = await ownerOf(pool, alice);
+    // Recorded while WhatsApp was the channel; the bot was not running, so nothing claimed it. Then the owner chose "none".
+    const first = await whatsappNotice(pool, agent.id, ALICE, { body: "Written while WhatsApp was the channel" });
+    await updateOwnerSettings(pool, agent.id, { notifyChannel: "none" });
+    assert.deepEqual(await claimWhatsAppNotices(pool, { limit: 5, served: SERVED_ALICE }), []);
+    assert.deepEqual(await statusOf(pool, first.id).then((row) => [row.status, row.last_error]), ["suppressed", "destination_changed"]);
+
+    // Moved to email instead: the same.
+    await verifiedEmail(pool, agent.id, "owner@acme.test", "email");
+    const second = await whatsappNotice(pool, agent.id, ALICE);
+    assert.deepEqual(await claimWhatsAppNotices(pool, { limit: 5, served: SERVED_ALICE }), []);
+    assert.deepEqual(await statusOf(pool, second.id).then((row) => [row.status, row.last_error]), ["suppressed", "destination_changed"]);
+
+    // Back on WhatsApp, a notice is claimed as usual.
+    await updateOwnerSettings(pool, agent.id, { notifyChannel: "whatsapp" });
+    const third = await whatsappNotice(pool, agent.id, ALICE, { body: "Back on WhatsApp" });
+    assert.deepEqual(await claimWhatsAppNotices(pool, { limit: 5, served: SERVED_ALICE }), [{ id: third.id, phone: ALICE, text: "Back on WhatsApp" }]);
+  });
+});
+
+test("what the owner is told about a notice that did not go is a short code of ours, never a provider's own words", { skip }, async () => {
+  await withTestSchema(async (pool) => {
+    const agent = await ownerOf(pool, alice);
+    await verifiedEmail(pool, agent.id);
+    const notice = await emailNotice(pool, agent.id);
+    const providerText = "Recipient owner@acme.test is not a verified destination for subject 'Mail is waiting for your review'";
+    await sendOnce(pool, new FakeTransport().script({ kind: "reject", permanent: true, error: providerText }));
+    // The ledger keeps what the provider said (for the operator); the owner's view of it is a code.
+    assert.deepEqual(await statusOf(pool, notice.id).then((row) => [row.status, row.last_error]), ["failed", providerText]);
+    const view = noticeView((await getOwnerNotice(pool, agent.id, notice.id))!);
+    assert.deepEqual([view.status, view.reason], ["failed", "send_failed"]);
+    assert.ok(!JSON.stringify(view).includes("verified destination"));
+    // Our own codes pass through, and a notice with none has none.
+    for (const code of ["channel_off", "daily_cap", "lease_expired", "cancelled", "destination_changed", "not_sent"]) {
+      assert.equal(noticeReasonCode(code), code);
+    }
+    assert.equal(noticeReasonCode(null), null);
+    assert.equal(noticeReasonCode("TypeError: fetch failed for https://api.example.test/send?to=owner@acme.test"), "send_failed");
   });
 });
 

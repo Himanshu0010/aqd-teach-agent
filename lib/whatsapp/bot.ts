@@ -277,6 +277,14 @@ export function createWhatsAppBot(backend: WhatsAppBackend, {
   }
 
   /**
+   * Tells the app that a claimed notice was never tried (the bot is closing), so it is offered again instead of becoming `unknown` when its
+   * hold runs out, which would mean "not confirmed" for a message that was never sent and is never sent.
+   */
+  async function unsent(notice: WhatsAppNotice) {
+    await backend.ackNotice(notice.id, { sent: false }).catch(() => {});
+  }
+
+  /**
    * Sends one notice (a digest or a reminder the agent decided to send its owner) to the owner's chat, answers the app, and keeps it in
    * that chat's short history so the model knows what it said when the owner replies. Serialised with the chat's own turns. It is sent
    * once: a send that fails after the connection looked up is not told to the app, so the app's hold on the notice runs out and it
@@ -285,7 +293,7 @@ export function createWhatsAppBot(backend: WhatsAppBackend, {
   async function deliverNotice(notice: WhatsAppNotice) {
     if (!VALID_PHONE.test(notice.phone)) return;
     await serial(notice.phone, async () => {
-      if (closed) return;
+      if (closed) return unsent(notice);
       const target: MessageTarget = { jid: `${notice.phone.slice(1)}@s.whatsapp.net`, id: notice.id, unsolicited: true };
       const text = limit(notice.text, REPLY_LIMIT);
       let providerId: string | undefined;
@@ -311,8 +319,8 @@ export function createWhatsAppBot(backend: WhatsAppBackend, {
     delivering = true;
     try {
       for (const notice of await backend.claimNotices(NOTICE_BATCH)) {
-        if (closed) break;
-        await deliverNotice(notice).catch(() => {});
+        if (closed) await unsent(notice);
+        else await deliverNotice(notice).catch(() => {});
       }
     } finally {
       delivering = false;

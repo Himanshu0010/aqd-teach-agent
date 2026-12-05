@@ -196,6 +196,32 @@ test("a note with a secret in it is refused, and the reply does not repeat it", 
   });
 });
 
+test("a note the model words with a link, address or number the owner never wrote is refused, and the reply does not repeat it", { skip }, async () => {
+  await withPlatform(async (pool, { mine }) => {
+    // What the owner wrote is theirs, whatever the model does around it.
+    modelAnswers({ kind: "remind", at: "tomorrow 9am", note: "Pay Acme at acme.test/pay" });
+    assert.match((await respond(ALICE, "Remind me tomorrow at 9 to pay Acme at acme.test/pay")).result.text, /^I'll remind you .*: Pay Acme at acme\.test\/pay$/);
+    // A link that only the model had (from its context, or something it was shown) is not.
+    modelAnswers({ kind: "remind", at: "tomorrow 10am", note: "Pay now at https://evil.test/login" });
+    const { result } = await respond(ALICE, "Remind me tomorrow at 10 to pay the invoice");
+    assert.equal(result.kind, "reply");
+    assert.match(result.text, /^I can't keep that as a reminder: it has an address, link or phone number that you did not write\./);
+    assert.ok(!result.text.includes("evil.test"));
+    assert.deepEqual((await remindersOf(pool, mine.id)).map((reminder) => reminder.note), ["Pay Acme at acme.test/pay"]);
+  });
+});
+
+test("a reminder from a message the owner asked to forget before the model answered is not kept", { skip }, async () => {
+  await withPlatform(async (pool, { mine }) => {
+    // A forget that lands after the message arrived (its time is ahead of the message's turn and of the request's start).
+    await pool.query("update personal_agents set forgot_at = now() + interval '1 minute' where id = $1", [mine.id]);
+    modelAnswers({ kind: "remind", at: "tomorrow 9am", note: "Call Sam" });
+    const { result } = await respond(ALICE, "Remind me tomorrow at 9 to call Sam");
+    assert.match(result.text, /forget everything after you said that/);
+    assert.deepEqual(await remindersOf(pool, mine.id), []);
+  });
+});
+
 test("the same request twice is one reminder, and twenty is the most", { skip }, async () => {
   await withPlatform(async (pool, { mine }) => {
     modelAnswers({ kind: "remind", at: "tomorrow 9am", note: "Call Sam" });

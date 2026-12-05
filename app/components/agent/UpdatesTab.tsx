@@ -8,7 +8,7 @@ import { useAction, usePoll } from "./hooks";
 import NoticeList from "./NoticeList";
 import RemindersPanel from "./RemindersPanel";
 import SchedulesPanel from "./SchedulesPanel";
-import { channelStatusText, dailyUseText, noticeReason } from "./updates-format";
+import { channelStatusText, dailyUseText, noticeReason, refreshNotices } from "./updates-format";
 import type { DigestSendResponse, NoticesResponse, SchedulesResponse } from "@/lib/platform/owner/updates-view";
 import styles from "./agent.module.css";
 
@@ -39,7 +39,9 @@ export default function UpdatesTab() {
 
   const loadNotices = useCallback(async () => {
     try {
-      setNotices(await api<NoticesResponse>("/api/agent/notices"));
+      const fresh = await api<NoticesResponse>("/api/agent/notices");
+      // Older pages the owner loaded stay (the tab reads the newest page every 20 seconds).
+      setNotices((current) => refreshNotices(current, fresh));
       setError(undefined);
     } catch (caught) {
       setError(errorMessage(caught, "Could not load your updates."));

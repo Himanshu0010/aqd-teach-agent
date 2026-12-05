@@ -82,7 +82,8 @@ export async function buildScheduleContent(context: ContentContext): Promise<Not
     case "shadow_check":
       return shadowCheck(context);
     case "reminder":
-      return [reminderContent(context)];
+      // A reminder whose words were taken out (the owner forgot, or cancelled it) has nothing to say.
+      return context.note === null ? [] : [reminderContent(context)];
   }
 }
 

@@ -17,8 +17,10 @@ import * as v from "valibot";
 import { isUuid } from "../contracts";
 import { inTransaction, type Queryable } from "../db";
 import { cancelJobs } from "../jobs";
+import { OWNER_NOTICE_RETENTION_DAYS } from "../retention";
 import { registerOwnerCommand, type OwnerCommand } from "./commands";
 import { getOwnerSettings, ownerZone } from "./profile";
+import { ownWordsCheck } from "./own-words";
 import { cleanText, refusalFor } from "./refusals";
 import { recurrenceOf, SCHEDULE_COLUMNS, toSchedule, type Schedule, type ScheduleRepeat, type ScheduleRow } from "./schedules";
 import { formatLocal, localParts, nextOccurrence, parseWhen, whenProblem } from "./time";
@@ -34,7 +36,19 @@ export const TIME_FORMS = `"in 30m", "in 2h", "in 3d", "tomorrow 9am", "today 17
 
 const Repeat = v.picklist(["daily", "weekdays", "weekly"]);
 
-export type ReminderErrorCode = "empty" | "too_long" | "refused" | "unreadable_time" | "past" | "too_soon" | "too_far" | "too_many" | "invalid_repeat" | "forgotten" | "not_found";
+export type ReminderErrorCode =
+  | "empty"
+  | "too_long"
+  | "refused"
+  | "not_own_words"
+  | "unreadable_time"
+  | "past"
+  | "too_soon"
+  | "too_far"
+  | "too_many"
+  | "invalid_repeat"
+  | "forgotten"
+  | "not_found";
 
 /** A reminder that cannot be made (or found). The message is the reply the owner reads, in the owner's own words and clock, and never repeats a refused note. */
 export class ReminderError extends Error {
@@ -53,8 +67,19 @@ export type CreateReminderInput = {
   at: string;
   note: string;
   repeat?: ScheduleRepeat | null;
-  /** The turn the owner said it in. A turn that began before the owner's last forget makes no reminder. */
+  /**
+   * The turn the owner said it in (WhatsApp). A turn that began before the owner's last forget makes no reminder, and neither does one
+   * the forget deleted. The note was written by a model from that message, so an address, link or phone number in it that the owner
+   * never wrote is refused (`not_own_words`): a reminder is said later, in the agent's own voice, and must not carry one of those in.
+   */
   sourceTurnId?: string | null;
+  /** The owner's own account phone, which counts as theirs without their saying it (see ownWordsCheck). Only read with `sourceTurnId`. */
+  phone?: string;
+  /**
+   * When the request that asked for this began. A forget that happened at or after it refuses the reminder, whether or not a turn
+   * was recorded for it (the dashboard records none until the reminder is made).
+   */
+  startedAt?: Date;
   now?: Date;
 };
 
@@ -104,16 +129,23 @@ export async function createOwnerReminder(db: Queryable, input: CreateReminderIn
   const first = recurrence === null ? at : nextOccurrence(recurrence, new Date(at.getTime() - 1), zone);
   const minute = new Date(Math.floor(first.getTime() / 60_000) * 60_000);
 
+  const sourceTurnId = input.sourceTurnId !== undefined && input.sourceTurnId !== null && isUuid(input.sourceTurnId) ? input.sourceTurnId : null;
   return inTransaction(db, async (tx) => {
+    // Stale when the owner forgot at or after the request began, or when the turn it came from is not there after the last forget: a
+    // forget deletes the conversation log, so a turn that is gone (and an agent that has forgotten) means the words were forgotten.
     const locked = await tx.query<{ stale: boolean }>(
-      `select exists (
-         select 1 from owner_turns t where t.id = $2 and t.agent_id = a.id and a.forgot_at is not null and t.created_at <= a.forgot_at
-       ) as stale
+      `select (a.forgot_at is not null and (
+                ($2::timestamptz is not null and a.forgot_at >= $2::timestamptz)
+                or ($3::uuid is not null and not exists (select 1 from owner_turns t where t.id = $3::uuid and t.agent_id = a.id and t.created_at > a.forgot_at))
+              )) as stale
        from personal_agents a where a.id = $1 for no key update`,
-      [input.agentId, input.sourceTurnId ?? null],
+      [input.agentId, input.startedAt ?? null, sourceTurnId],
     );
     if (locked.rowCount !== 1) throw new ReminderError("not_found", "I couldn't find your agent.");
     if (locked.rows[0]!.stale) throw new ReminderError("forgotten", "You asked me to forget everything after you said that, so I did not keep the reminder. Ask me again if you still want it.");
+    if (sourceTurnId !== null && (await ownWordsCheck(tx, input.agentId, note, { turnId: sourceTurnId, ...(input.phone === undefined ? {} : { phone: input.phone }) })) !== "ok") {
+      throw new ReminderError("not_own_words", "I can't keep that as a reminder: it has an address, link or phone number that you did not write. Say it in your own words and ask again.");
+    }
 
     const same = await tx.query<ScheduleRow>(
       `select ${SCHEDULE_COLUMNS} from agent_schedules
@@ -179,6 +211,9 @@ export async function listOwnerReminders(db: Queryable, agentId: string): Promis
   return rows.map(toSchedule);
 }
 
+/** What a reminder notice that was stopped before it went says in the ledger, in place of the owner's words. */
+export const CANCELLED_REMINDER_BODY = "A reminder that was cancelled before it was sent.";
+
 /** Queued occurrences of reminders that were cancelled (a one-off is `done` once its job is queued), so a cancelled reminder is not said. */
 async function cancelQueuedOccurrences(tx: Queryable, agentId: string, scheduleIds: readonly string[]): Promise<void> {
   if (scheduleIds.length === 0) return;
@@ -190,8 +225,23 @@ async function cancelQueuedOccurrences(tx: Queryable, agentId: string, scheduleI
 }
 
 /**
+ * Stops the reminder notices that were made but have not gone (`queued`: a bot that is not running, an email held by the outbound stop)
+ * and takes the owner's words out of them. Cancelling a reminder means it is not said, and a notice already recorded would be. One
+ * that is `sending` is already out of our hands. `scheduleIds` null means every reminder of the agent.
+ */
+async function stopQueuedReminderNotices(tx: Queryable, agentId: string, scheduleIds: readonly string[] | null, now: Date): Promise<void> {
+  await tx.query(
+    `update owner_notices set status = 'suppressed', last_error = 'cancelled', body = $3, subject = null, lease_until = null, updated_at = $4
+     where agent_id = $1 and kind = 'reminder' and status = 'queued' and ($2::uuid[] is null or schedule_id = any($2::uuid[]))`,
+    [agentId, scheduleIds === null ? null : [...scheduleIds], CANCELLED_REMINDER_BODY, now],
+  );
+}
+
+/**
  * Cancels one of the agent's reminders. A reminder that is not this agent's, is not a reminder, or has already been said or
- * cancelled is "not found": the same words for all of them. A one-off whose occurrence is queued but not yet said is stopped too.
+ * cancelled is "not found": the same words for all of them. A notice that was made for it and has not gone yet is stopped too, and so are
+ * the occurrences of a series that are queued. (A one-off whose occurrence is already queued is `done`, not waiting, so it is not found
+ * here: `cancelOwnerReminders` is what stops those.)
  */
 export async function cancelOwnerReminder(db: Queryable, agentId: string, scheduleId: string, options: { now?: Date } = {}): Promise<Schedule> {
   const now = options.now ?? new Date();
@@ -206,13 +256,16 @@ export async function cancelOwnerReminder(db: Queryable, agentId: string, schedu
     );
     if (!rows[0]) throw notFound;
     await cancelQueuedOccurrences(tx, agentId, [scheduleId]);
+    await stopQueuedReminderNotices(tx, agentId, [scheduleId], now);
     return toSchedule(rows[0]);
   });
 }
 
 /**
  * Cancels every reminder of the agent and returns how many were waiting. A one-off whose occurrence is already queued (but not yet said)
- * is stopped as well, so a reminder cancelled a moment before it was due is not said. Forgetting everything calls this too.
+ * is stopped as well, so a reminder cancelled a moment before it was due is not said, and so is a reminder notice that was made and has
+ * not gone. Forgetting everything calls this too, so it also takes the owner's words out of every reminder the agent holds (the waiting
+ * ones, and the ones already said): they are the owner's words, a cancelled reminder is never listed again, and nothing reads them back.
  */
 export async function cancelOwnerReminders(db: Queryable, agentId: string, options: { now?: Date } = {}): Promise<number> {
   const now = options.now ?? new Date();
@@ -228,8 +281,25 @@ export async function cancelOwnerReminders(db: Queryable, agentId: string, optio
       [agentId],
     );
     if (queued.rows.length > 0) await cancelJobs(tx, { jobIds: queued.rows.map((row) => row.id), agentId });
+    await stopQueuedReminderNotices(tx, agentId, null, now);
+    await tx.query("update agent_schedules set note = null, source_turn_id = null where agent_id = $1 and kind = 'reminder' and (note is not null or source_turn_id is not null)", [agentId]);
     return rows.length;
   });
+}
+
+/**
+ * Removes the reminders that were said or cancelled more than the notices' retention ago (90 days), once nothing in the ledger points at them.
+ * A reminder's words are the owner's, and the row is no use after its notices are gone; only the notice ledger and the owner's own log
+ * were bounded before. Returns how many were removed.
+ */
+export async function purgeSpentReminders(db: Queryable, now: Date = new Date()): Promise<number> {
+  const { rowCount } = await db.query(
+    `delete from agent_schedules s
+     where s.kind = 'reminder' and s.status in ('done', 'cancelled') and s.updated_at <= $1::timestamptz - $2 * interval '1 day'
+       and not exists (select 1 from owner_notices n where n.schedule_id = s.id and n.agent_id = s.agent_id)`,
+    [now, OWNER_NOTICE_RETENTION_DAYS],
+  );
+  return rowCount ?? 0;
 }
 
 // ---------------------------------------------------------------------------------------------------------------

@@ -461,13 +461,16 @@ export type ClaimedNotice = { id: string; phone: string; text: string };
 export type ServedPhones = ReadonlyMap<string, string>;
 
 type ClaimRow = NoticeRow & { owner_id: string };
+/** `ClaimRow` with the channel the owner has chosen now (WhatsApp when they never changed it), read when the notice is claimed. */
+type ClaimedRow = ClaimRow & { notify_channel: NoticeChannel };
 
 /**
  * Claims up to `limit` queued WhatsApp notices for the bot to send, marking each `sending` with a two-minute lease. Only notices
  * whose destination is a phone the bot serves are looked at, and each is checked against the account: the destination must be the
  * phone of the owner of the agent that wrote the notice (a notice for a phone that has since changed hands is suppressed, never
- * sent to its new holder). A notice that waited more than a day fails instead of arriving late. Concurrent claims never receive
- * the same notice.
+ * sent to its new holder), and WhatsApp must still be the owner's channel (`destination_changed` otherwise, like an email notice
+ * whose address was replaced). A notice that waited more than a day fails instead of arriving late. Concurrent claims never
+ * receive the same notice.
  */
 export async function claimWhatsAppNotices(db: Queryable, options: { limit: number; served: ServedPhones; now?: Date }): Promise<ClaimedNotice[]> {
   const now = options.now ?? new Date();
@@ -475,9 +478,9 @@ export async function claimWhatsAppNotices(db: Queryable, options: { limit: numb
   const phones = [...options.served.keys()];
   if (phones.length === 0) return [];
   return inTransaction(db, async (tx) => {
-    const { rows } = await tx.query<ClaimRow>(
-      `select ${COLUMNS.split(", ").map((column) => `n.${column}`).join(", ")}, a.owner_id
-       from owner_notices n join personal_agents a on a.id = n.agent_id
+    const { rows } = await tx.query<ClaimedRow>(
+      `select ${COLUMNS.split(", ").map((column) => `n.${column}`).join(", ")}, a.owner_id, coalesce(s.notify_channel, 'whatsapp') as notify_channel
+       from owner_notices n join personal_agents a on a.id = n.agent_id left join owner_settings s on s.agent_id = n.agent_id
        where n.channel = 'whatsapp' and n.status = 'queued' and n.destination = any($1::text[])
        order by n.created_at, n.id
        limit $2
@@ -490,6 +493,10 @@ export async function claimWhatsAppNotices(db: Queryable, options: { limit: numb
         await finish(tx, row, "failed", { lastError: "expired", now });
       } else if (options.served.get(row.destination!) !== row.owner_id) {
         await finish(tx, row, "suppressed", { lastError: "destination_not_account_phone", now });
+      } else if (row.notify_channel !== "whatsapp") {
+        // The owner turned the agent's own messages off, or moved them to email, after this was recorded. A bot that was not running
+        // holds notices for up to a day, and a stale update must not arrive after the owner said "none".
+        await finish(tx, row, "suppressed", { lastError: "destination_changed", now });
       } else {
         await tx.query(
           "update owner_notices set status = 'sending', attempts = attempts + 1, lease_until = $3, last_error = null, updated_at = $4 where id = $1 and agent_id = $2",

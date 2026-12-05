@@ -225,7 +225,7 @@ export async function deferJob(db: Queryable, lease: JobLease, runAfter: Date): 
   return rowCount === 1;
 }
 
-export type CancelJobsFilter ={ kind?: JobKind; refId?: string; agentId?: string; jobIds?: readonly string[] };
+export type CancelJobsFilter = { kind?: JobKind; refId?: string; agentId?: string; jobIds?: readonly string[] };
 
 /**
  * Cancels queued and leased jobs that match every given filter and returns them. At least one filter is required, so a

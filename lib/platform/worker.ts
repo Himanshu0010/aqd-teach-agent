@@ -39,6 +39,7 @@ import { stopPlatformFlue } from "./flue";
 import { completeJob, failJob, heartbeat, leaseJobs, type Job } from "./jobs";
 import { handleMailDecide, recordFailedDecisions } from "./decide";
 import { handleNoticeSend, sweepNotices } from "./owner/notices";
+import { purgeSpentReminders } from "./owner/reminders";
 import { ensureDefaultSchedulesForAll, handleScheduleRun, sweepDueSchedules } from "./owner/schedules";
 import { DEFAULT_SEND_DEADLINE_MS, handleOutboxSend, reconcileStalledEffects } from "./outbox";
 import { createResearchHandlers, EVIDENCE_CONCURRENCY, failRunOfFailedJob, failStalledRuns, settleRevokedRuns } from "./research";
@@ -770,6 +771,13 @@ class Worker implements PlatformWorker {
       if (created > 0) this.logger.info("schedules.defaults_created", { schedules: created });
     } catch (error) {
       this.logger.error("sweep.default_schedules_failed", { error: describeFailure(error) });
+    }
+    // Reminders that were said or cancelled long ago go with their notices (they hold the owner's words); it shares this slower pace.
+    try {
+      const removed = await purgeSpentReminders(this.pool, at);
+      if (removed > 0) this.logger.info("reminders.purged", { reminders: removed });
+    } catch (error) {
+      this.logger.error("sweep.reminders_purge_failed", { error: describeFailure(error) });
     }
   }
 
