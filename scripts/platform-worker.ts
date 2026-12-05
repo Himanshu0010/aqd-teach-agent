@@ -10,10 +10,11 @@
 // AQD_OUTBOUND_DISABLED.
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { agentEmailAddress, composioApiKey, mailTransportKind, platformDatabaseUrl } from "../lib/platform/config";
+import { agentEmailAddress, composioApiKey, mailTransportKind, platformDatabaseUrl, platformFlueDb } from "../lib/platform/config";
 import type { Connection } from "../lib/platform/connections";
 import { closePlatformPool, getPlatformPool, migrate } from "../lib/platform/db";
-import { startPlatformFlue } from "../lib/platform/flue";
+import { rotatePlatformFlue, startPlatformFlue } from "../lib/platform/flue";
+import { flueStoreState, markFlueStore, removeFlueStore, restrictFlueStore } from "../lib/platform/flue-store";
 import { ComposioConnectClient } from "../lib/platform/sources/composio-connect";
 import { ComposioGmailSource, GmailConnectionError, type GmailEvidenceSource } from "../lib/platform/sources/gmail";
 import { createPlatformStages } from "../lib/platform/stages";
@@ -37,7 +38,8 @@ export function gmailFor(connection: Connection): GmailEvidenceSource {
 /** One line for the log: the queue, the oldest due job, sends nobody has settled, recent failures, and what is running. */
 export function formatHealthLine(health: WorkerHealth): string {
   const oldest = health.oldestQueuedAgeMs === null ? "none" : `${Math.round(health.oldestQueuedAgeMs / 1000)}s`;
-  return `health queued=${health.queued} oldest_queued_age=${oldest} unknown_effects=${health.unknownEffects} failed_jobs_24h=${health.failedJobs} in_flight=${health.inFlight}`;
+  const line = `health queued=${health.queued} oldest_queued_age=${oldest} unknown_effects=${health.unknownEffects} failed_jobs_24h=${health.failedJobs} in_flight=${health.inFlight}`;
+  return health.alerts.length === 0 ? line : `${line} ALERT: ${health.alerts.join("; ")}`;
 }
 
 export type WorkerProcess = {
@@ -63,9 +65,20 @@ export async function startWorkerProcess(logger: WorkerLogger = consoleLogger(),
   const pool = getPlatformPool();
   const applied = await migrate(pool);
   if (applied.length > 0) log(`Applied platform migrations: ${applied.join(", ")}`);
+  // Nothing is running yet, so a journal past its age (or of unknown age, such as one from before rotation existed) is
+  // deleted before Flue opens it. Stage attempts it held fail once and are retried (see rotatePlatformFlue).
+  const flueDb = platformFlueDb();
+  const stale = await flueStoreState(flueDb, new Date());
+  if (stale === "due" || stale === "overdue") {
+    const removed = await removeFlueStore(flueDb);
+    log(`Rotated the Flue journal (${stale}): removed ${removed.length} file(s).`);
+  }
+  await markFlueStore(flueDb, new Date(), { replace: stale !== "fresh" });
   await startPlatformFlue();
+  await restrictFlueStore(flueDb);
 
   const worker = createPlatformWorker({
+    flueStore: { state: (now) => flueStoreState(flueDb, now), rotate: (now) => rotatePlatformFlue(now) },
     pool,
     stages: createPlatformStages({
       db: pool,

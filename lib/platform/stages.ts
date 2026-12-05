@@ -25,7 +25,7 @@ import {
 } from "./contracts";
 import type { Queryable } from "./db";
 import { digestOf, sha256Hex } from "./digest";
-import { platformAgent, startPlatformFlue } from "./flue";
+import { forgetStageUsage, platformAgent, stageUsage, startPlatformFlue } from "./flue";
 import {
   ClassifyInput,
   EvidenceBatchInput,
@@ -80,6 +80,11 @@ export interface PlatformStagesRunner extends PlatformStages {
    * Returns false when the attempt is not one of this agent's open attempts.
    */
   cancelAttempt(attemptId: string, agentId: string): Promise<boolean>;
+  /**
+   * Deliberately cancels every open attempt of one job (a cancelled research run): each is marked `superseded` and its Flue
+   * instance aborted, so the model stops working for a result nobody wants. Returns how many attempts it cancelled.
+   */
+  cancelJobAttempts(jobId: string, agentId: string): Promise<number>;
 }
 
 /** A caller handed the runner an input that breaks its bounds. A caller bug, never a model failure. */
@@ -297,6 +302,22 @@ const researchSpec: StageSpec<EvidenceBatchInput, EvidenceFindings> = {
   finalize: async (_input, result) => settleFindings(result),
 };
 
+/** The owner's answers read next to their questions: a choice id becomes its label, and text is passed as written. */
+export function answeredQuestions(input: Pick<SynthesisInput, "previousQuestions" | "answers">): { id: string; prompt: string; tradeoff?: string; answer: string; choice?: string }[] {
+  const asked = new Map(input.previousQuestions.map((question) => [question.id, question] as const));
+  return Object.entries(input.answers).map(([id, answer]) => {
+    const question = asked.get(id);
+    const choice = question?.choices?.find((candidate) => candidate.id === answer);
+    return {
+      id,
+      prompt: question?.prompt ?? id,
+      ...(question?.tradeoff === undefined ? {} : { tradeoff: question.tradeoff }),
+      answer,
+      ...(choice === undefined ? {} : { choice: choice.label }),
+    };
+  });
+}
+
 const synthesisSpec: StageSpec<SynthesisInput, ManualProposal> = {
   stage: "synthesis",
   agentName: PLATFORM_AGENT_NAMES.synthesis,
@@ -322,6 +343,9 @@ const synthesisSpec: StageSpec<SynthesisInput, ManualProposal> = {
     coverage: input.coverage,
     previousQuestions: input.previousQuestions,
     answers: input.answers,
+    // Each answer next to the question it answers and, when it is a choice id, the label of that choice.
+    answered: answeredQuestions(input),
+    previousRules: input.previousRules,
     recipients: input.recipients,
   }),
   problem: manualProblem,
@@ -545,7 +569,23 @@ export function createPlatformStages(options: PlatformStagesOptions): PlatformSt
     const row = acquired.row;
     const reattached = receiptOf(row) !== null;
     const outcome = await execute(spec, input, row, messageBody);
+    await recordUsage(row, outcome);
     return report(spec, row.id, outcome, reattached, started);
+  }
+
+  /**
+   * Writes what the model used for the attempt (counts, tokens, estimated cost, model time) next to it, never any content.
+   * An attempt that is only waiting (a timeout) keeps its running total; a finished one is written and forgotten. Best
+   * effort: measuring must never change what a stage returns.
+   */
+  async function recordUsage<O>(row: AttemptRow, outcome: StageResult<O>): Promise<void> {
+    try {
+      const usage = stageUsage(row.instance_id);
+      if (usage !== undefined) await query("update stage_attempts set usage = $3::jsonb where id = $1 and agent_id = $2", [row.id, row.agent_id, JSON.stringify(usage)]);
+      if (outcome.ok || outcome.reason !== "timeout") forgetStageUsage(row.instance_id);
+    } catch {
+      // The database was unreachable for a moment, or the column is not there yet: the attempt itself is already settled.
+    }
   }
 
   function report<I, O>(spec: StageSpec<I, O>, attemptId: string, result: StageResult<O>, reattached: boolean, started: number): StageResult<O> {
@@ -664,6 +704,16 @@ export function createPlatformStages(options: PlatformStagesOptions): PlatformSt
       if (!rows[0]) return false;
       await abortInstance(rows[0].flue_agent, rows[0].instance_id);
       return true;
+    },
+    async cancelJobAttempts(jobId, agentId) {
+      const { rows } = await query<{ flue_agent: string; instance_id: string }>(
+        `update stage_attempts set status = 'superseded', error = 'cancelled: the job was cancelled', updated_at = $3
+         where job_id = $1 and agent_id = $2 and status in ('frozen', 'dispatched')
+         returning flue_agent, instance_id`,
+        [jobId, agentId, now()],
+      );
+      await Promise.all(rows.map((row) => abortInstance(row.flue_agent, row.instance_id)));
+      return rows.length;
     },
   };
 }

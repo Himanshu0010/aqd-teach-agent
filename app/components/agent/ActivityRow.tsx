@@ -5,10 +5,13 @@ import {
   activationChip,
   DECISION_TONE,
   decisionLabel,
+  describeReason,
   effectChip,
   formatDateTime,
+  HELD_TEXT,
   RESEARCH_TEXT,
   relativeTime,
+  ruleName,
 } from "./format";
 import { useAction } from "./hooks";
 import StatusChip from "./StatusChip";
@@ -40,6 +43,26 @@ export default function ActivityRow({ item, onEffect }: { item: ActivityItem; on
     );
   }
 
+  if (item.kind === "held") {
+    const heldSender = item.from.name ? `${item.from.name} <${item.from.address}>` : item.from.address;
+    return (
+      <li className={styles.activityRow}>
+        <div className={styles.activityMain}>
+          <strong>{item.subject || "(no subject)"}</strong>
+          <span className={styles.activityLine}>From {heldSender || "an unknown sender"}</span>
+          <span className={styles.activityLine}>{item.skillTitle} · version {item.versionNumber}</span>
+          <span className={styles.activityLine}>{HELD_TEXT[item.reason]}</span>
+        </div>
+        <div className={styles.activityAside}>
+          <span className={styles.chips}>
+            <StatusChip chip={{ label: "Not decided", tone: "warn" }} />
+          </span>
+          {time}
+        </div>
+      </li>
+    );
+  }
+
   const mode = activationChip({ mode: item.mode });
   const sender = item.from.name ? `${item.from.name} <${item.from.address}>` : item.from.address;
   const effect = item.effect;
@@ -56,9 +79,9 @@ export default function ActivityRow({ item, onEffect }: { item: ActivityItem; on
         <strong>{item.subject || "(no subject)"}</strong>
         <span className={styles.activityLine}>From {sender || "an unknown sender"}</span>
         <span className={styles.activityLine}>
-          {item.skillTitle} · version {item.versionNumber} · {item.ruleId ? `rule ${item.ruleId}` : "no rule matched"}
+          {item.skillTitle} · version {item.versionNumber}{item.ruleId ? ` · rule “${ruleName(item.ruleId)}”` : ""}
         </span>
-        <span className={styles.activityLine}>{item.reason}</span>
+        <span className={styles.activityLine}>{describeReason(item.reason)}</span>
         {item.recipient && <span className={styles.activityLine}>To {item.recipient}</span>}
       </div>
       <div className={styles.activityAside}>

@@ -15,7 +15,7 @@ import styles from "./skill-page.module.css";
 const MODE_HELP: Record<ActivationMode, string> = {
   paused: "Stops the skill. New mail is not decided on and nothing is sent.",
   shadow: "Decides on new mail and logs what it would do. Nothing is sent.",
-  live: "Forwards matching mail to the destinations you choose.",
+  live: "Forwards matching mail to the destinations you choose, as plain-text copies. Attachments are not carried.",
 };
 
 /**

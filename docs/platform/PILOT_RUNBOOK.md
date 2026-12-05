@@ -1,0 +1,131 @@
+# Personal agent pilot runbook
+
+How the pilot is wired, how to run it, what was verified live on 5 December 2026, and how to undo the provider changes. The design is in [ARCHITECTURE.md](ARCHITECTURE.md). The plan and its acceptance gates are in [AGENT_PLATFORM_EXECUTION_PLAN.md](../../AGENT_PLATFORM_EXECUTION_PLAN.md).
+
+## Shape
+
+| Piece | Pilot value |
+| --- | --- |
+| Shared agent address | `agent@agents.suomoto.law` |
+| Zone | `suomoto.law`. This zone had no mail records before the pilot. `suomotu.ai`, where the clerk receives mail through SendGrid, was left untouched. |
+| Email Worker | `aqd-agent-email`, custom domain `send.agents.suomoto.law` (`GET /health`, signed `POST /send`) |
+| Routing rule | literal `agent@agents.suomoto.law` → Worker `aqd-agent-email` |
+| Verified destinations (Worker sends only to these) | `himanshu@aqd.law`, `himanshu+finance@aqd.law` |
+| App ingress | `POST /api/platform/ingress/email` on the Next app, signed with `AQD_EMAIL_INGRESS_*` |
+| Outbound | platform worker → signed `POST https://send.agents.suomoto.law/send` → `send_email` binding (`AQD_MAIL_TRANSPORT=cloudflare-worker`) |
+| Database | PostgreSQL 17 (`AQD_PLATFORM_DATABASE_URL`). Locally: Docker container `aqd-platform-pg` on port 55432. |
+| Models | `PLATFORM_MODEL` (default `anthropic/claude-sonnet-5-5`) for every platform stage |
+
+## Run it
+
+```sh
+docker start aqd-platform-pg                     # or any PostgreSQL 17
+npm run platform:migrate
+npm run build && npm start                       # app on 127.0.0.1:4310
+AQD_MAIL_TRANSPORT=cloudflare-worker npm run platform:worker
+cloudflared tunnel --url http://127.0.0.1:4310   # pilot only; prints a trycloudflare.com URL
+```
+
+The Worker needs the app's public ingress URL. With a quick tunnel the URL changes on every restart, so redeploy with it:
+
+```sh
+cd workers/email-ingress
+CLOUDFLARE_API_TOKEN=… CLOUDFLARE_ACCOUNT_ID=… npx wrangler deploy --domain send.agents.suomoto.law \
+  --var INGRESS_URL:https://<tunnel>/api/platform/ingress/email \
+  --var INGRESS_KEY_ID:ingress-2026-12 --var SEND_KEY_ID:send-2026-12 \
+  --var AGENT_ADDRESS:agent@agents.suomoto.law
+```
+
+For anything longer than a demo, use a named tunnel or the app's hosted HTTPS address so `INGRESS_URL` stays fixed. The two Worker secrets (`INGRESS_SECRET`, `SEND_SECRET`) are set with `wrangler secret put` and equal the app's `AQD_EMAIL_INGRESS_SECRET` and `AQD_EMAIL_SEND_SECRET`. While the tunnel is down, Cloudflare temp-fails inbound mail, so senders retry and nothing is lost.
+
+## Onboard a person and a feed
+
+1. The person signs in. Their personal agent is created on first use, and their existing browser skills appear under it.
+2. **Create an email skill.** Name it and describe the task in their own words, typed or recorded. The agent interprets the goal and shows what it understood.
+3. **Examples.** Import `.eml` files or the CSV template, or connect Gmail through Composio. Confirm the scope.
+4. **Research and questions.** The agent reads the sample, then asks three to seven questions in one batch. The person answers and names the approved destinations.
+5. **Manual.** Review the short manual, rule table, gaps, reviewer notes, and held-out results, then approve. Approval is bound to the exact digest shown.
+6. **Connect the feed.** Add the shared address to the group, then send one message through the group containing the skill's enrollment code. Pick the captured message to enroll it.
+7. **Run.** Start in Shadow. Go Live only with allowed recipients and a daily cap. Pause is one click.
+
+A feed can be enrolled by only one skill across all people. A message from an already enrolled feed is routed to its owner and cannot be captured by anyone else.
+
+### What a feed matches
+
+A feed is one authenticated identity at the shared address, and the dashboard says so next to every feed before and after it is connected.
+
+- **A sender feed** (`sender:owner@example.com`) matches only mail whose authenticated sender is that address. This is what the deployment offers by default. If the owner adds the agent to a mailing group and sends the test message through it, the feed is the owner's address and nothing else: mail from vendors and colleagues in the group has a different authenticated sender, and mail a group re-sends with a footer has a broken DKIM signature. Both end up `unassigned` with no text kept. The dashboard warns of this before the owner connects the feed.
+- **A group feed** (`list:finance-team.example.org`) matches every message the group delivers. It is offered only when the operator has set `AQD_TRUSTED_LIST_RELAY_DOMAINS` to the relay whose DKIM signature covers `List-Id` (for Google Groups, `googlegroups.com`) and the relay's own signature passed. A Google Workspace domain's own signature does not prove that. Until the operator decides how the group is attributed (a trusted relay, an admin copy rule that sends the group's mail to the agent address, or a From rewrite), treat a group as one sender.
+- The enrollment code goes in the **body** of the test message. A Subject carrying it is ignored: anyone holding one genuine signed message from a sender could place a Subject above the signed one and take that sender's feed.
+- Mail that reached the address and matched no feed is counted for the owner under Connected feeds (last 7 days, no senders named), so a skill that handles less mail than expected is visible. Records of such mail are deleted after 30 days.
+
+## Live verification, 5 December 2026
+
+All mail below was real mail sent through Gmail (`himanshu@aqd.law`) to `agent@agents.suomoto.law`. It arrived through Cloudflare Email Routing and the Worker, was decided by the platform worker with a real model, and was sent back out through the Worker.
+
+| Step | Result |
+| --- | --- |
+| Inbound authentication | Cloudflare wrote `Authentication-Results: mx.cloudflare.net; dkim=pass header.d=aqd.law …; dmarc=none header.from=aqd.law …; spf=none …`. The issuer default `mx.cloudflare.net` was confirmed. `dmarc=none` led to the strict-alignment rule in ARCHITECTURE.md. |
+| Personal agents | Two signed-in test users each got exactly one agent. User A attached the Evidence reviewer. |
+| Goal → brief | The "Invoice triage" narration became a brief with forbidden actions `reply` and "forward bank or payment change requests". |
+| Research | 32 imported examples (1 duplicate excluded), 2 evidence batches, then synthesis with the reviewer. 7 questions in one batch. |
+| Answers → manual | The second revision applied the answers: the owner's destination, the owner-confirmed vendor, and attachments to review. Approved as version 1. A wrong digest was refused (`stale_approval`). |
+| Enrollment | The code message was captured as `sender:himanshu@aqd.law` and enrolled. User B could not enroll it (404). |
+| Shadow | Ordinary invoice → **would forward**. Bank-details change → **would review**. Invoice with PDF → **would review**. Zero outbox rows. |
+| Live (v1) | The forward was blocked with `live_check:recipient_is_source`: the destination equals the sender, so it is a loop guard. |
+| New research run → v2 | Destination `himanshu+finance@aqd.law` approved as version 2. Live generation 3. |
+| Live forward | One email, `Fwd: Invoice INV-2044 …`, delivered to `himanshu+finance@aqd.law` from `agent@agents.suomoto.law` with original-author attribution. Exactly one effect and one accepted attempt. |
+| Pause | After pause (generation 4), an invoice and a bank change arrived. Both were admitted as `paused`, with no decision and no send. |
+| Second agent, same address | User B's "Purchase order routing" feed (`sender:orders@supplies.example.net`, sent through the signed simulator into the same ingress) produced forward, review, and skip decisions in shadow. A and B each saw only their own activity. |
+| Regression after review fixes | After the final review's fixes (migration `003_question_log`, redeployed Worker, restarted app and worker), live on v2 generation 5: `Invoice INV-2047` → one forward delivered to `himanshu+finance@aqd.law`, `Change of remittance account` → review. Both skills were paused afterwards. |
+
+Not verified live:
+
+- **Delivery through a real Google Group or Workspace group.** The live run sent mail from Gmail straight to the agent address, never through a group, so which authenticated identity a group's mail carries is unknown. Before promising "add the agent to the group and it picks up the next email", capture one real group delivery (inspect `inbound_events` metadata: `source_identity`, and the `Authentication-Results` Cloudflare wrote) and record the result here. See "What a feed matches".
+- **Flue journal rotation, the new retention rules and the usage figures.** They are covered by automated tests (a canary through the real Flue runtime) and take effect when the worker is restarted; they were not exercised against the live worker.
+- **Gmail through Composio for a second person.** Gmail is now off until the operator names who may connect it (`AQD_GMAIL_OWNER_PHONES`), and a mailbox stays with the first agent that connected it.
+- **WhatsApp:** no bot is paired on this machine. Routing to personal agents and status-only email skills are covered by the automated WhatsApp tests.
+- **Gmail research through Composio:** the Composio key in `.env` is a Composio Connect consumer key, and its Gmail consent requests full `mail.google.com` scope. The pilot used imports, per the plan's fallback, until a read-only scope is approved.
+- **Held-out "forward precision" after the destination changes:** the 0% shown in the v2 manual is an artifact. Historical forwards went to the old finance address, while the owner's new destination is graded against them.
+
+## Undo the provider changes
+
+All changes are on the `suomoto.law` zone and the Cloudflare account that owns it.
+
+- **DNS records added by Email Routing:** three MX records and one SPF TXT record on `agents.suomoto.law`, an SPF TXT record on `suomoto.law`, and the DKIM TXT record `cf2024-1._domainkey.suomoto.law`. Disabling Email Routing for the zone (Dashboard → Email → Email Routing → Settings → Disable, or `POST /zones/{zone}/email/routing/disable`) removes them.
+- **Routing rule:** "aqd agent shared address". `DELETE /zones/{zone}/email/routing/rules/{rule_id}`.
+- **Worker:** `npx wrangler delete aqd-agent-email` removes the script and its custom domain `send.agents.suomoto.law`.
+- **Destination addresses:** `himanshu@aqd.law` and `himanshu+finance@aqd.law`. `DELETE /accounts/{account}/email/routing/addresses/{id}`.
+
+## Incidents
+
+- **Abnormal sends:** set `AQD_OUTBOUND_DISABLED=1` and restart the worker, or use the operator stop. Pause the skill. Then read `outbox_effects` and `effect_attempts` for the affected versions.
+- **Unknown effects** (timeout or lost reply): the worker never resends. Check the destination inbox, then mark the effect sent or not sent in Activity.
+- **Malformed or misrouted mail:** stays `unassigned` or `contested`, outside every agent's activity. Inspect `inbound_events` metadata (no text is kept for it; after 30 days not even the row). A message with a second copy of a header that may appear once (Subject, Date, To, ...) is malformed and is attributed only by its envelope sender.
+
+## What is kept, and for how long
+
+The worker clears content on a schedule (hourly sweep for the database, daily rotation for the Flue journal). Nothing below depends on the owner remembering to delete anything.
+
+| What | How long |
+| --- | --- |
+| Evidence the research read (`evidence_refs`, held-out `replay_items`) | 7 days from storing; answering questions extends it. Evidence of a run that is waiting for its owner (questions or review) is kept up to 30 days from the run's last activity, so a slow answer still works. After that, answering says to start a new run. |
+| Text of received mail (`inbound_events.mail`) | 7 days, then only metadata (sender, subject, headers, verdicts, sizes) |
+| Original text inside a finished forward (`outbox_effects.payload.text`) | 7 days after the send ended; `payload_hash`, recipient, subject and status stay as the audit proof |
+| What the classifier wrote about a message (decision and stage attempt: observations, reason) | 7 days; categories and the decision stay |
+| Record of mail nobody owned (`unassigned`, `contested`, `rejected`) | 30 days |
+| The Flue SQLite journal (`runs/platform-flue.db` and its `-wal`, `-shm`) | Deleted and recreated at most 24 hours after it was created, at worker start and by the worker when idle (at once when 48 hours old). The new file is readable by its owner only. A stage that was open at that moment fails once and its job starts a fresh attempt. |
+| Research findings and the manual, approved versions, audit events | Kept: they are the product and the audit trail, and hold derived analysis, not mail text beyond short quotes the model chose |
+
+Imported example sets and skills have no owner-facing delete yet; they age out as above. `PLATFORM_FLUE_DB=:memory:` keeps nothing on disk at all, at the price that a crash fails the open attempts.
+
+## Measuring the pilot
+
+`npm run platform:report -- --days 7` (add `--json`) prints, from counts, times and cost only: decision latency (p50, p95, max) from the moment mail arrived, review rate per mode, send attempts, model failure rate and cost per stage, research cost per run, and the alerts that follow (p95 over 60 s, a due job waiting over 60 s, unknown sends, held decisions, failed jobs). The worker's minute-by-minute health line prints `ALERT:` when the queue wait, unknown sends or failed jobs are over target. Model usage is recorded per stage attempt from the first run after the worker restarts.
+
+## Deploying this version
+
+1. Run `npm run platform:migrate` (migration `003_question_log` adds `research_runs.question_log` and `stage_attempts.usage`; the worker also applies it when it starts). Do it before restarting the app: saving answers writes the new column.
+2. Restart the worker, then the app.
+3. Gmail stays off until `AQD_GMAIL_OWNER_PHONES` names the person who owns the mailbox the Composio key is connected to.
+4. Expose only `POST /api/platform/ingress/email` through the tunnel. A quick tunnel publishes the whole app; for anything beyond a demo use a named tunnel with an ingress rule (or a WAF rule) that allows only that path, so the dashboard and the owner APIs are not on the public internet.

@@ -206,13 +206,13 @@ test("a sender is offered only for a DKIM pass aligned with the From domain", ()
   assert.deepEqual(sender("bob@vendor.example.com", []), []);
 });
 
-test("a sender is offered only when DMARC passed for the From domain the message carries", () => {
+test("a sender is offered only when DMARC passed (or no policy exists) for the From domain the message carries", () => {
   const sender = (dmarc: AuthResults["dmarc"], from = "bob@vendor.example.com") =>
     sourceCandidates(baseMail({ from: { address: from, name: "" }, authResults: auth({ dkim: [pass("vendor.example.com")], dmarc }) }), { from: "", to: SHARED_ADDRESS });
   assert.deepEqual(sender(pass("vendor.example.com")), ["sender:bob@vendor.example.com"]);
   assert.deepEqual(sender(pass("mail.vendor.example.com"), "bob@mail.vendor.example.com"), ["sender:bob@mail.vendor.example.com"]);
   assert.deepEqual(sender({ result: "fail", domain: "vendor.example.com" }), [], "a failing DMARC verdict outweighs a DKIM pass");
-  assert.deepEqual(sender({ result: "none", domain: "vendor.example.com" }), []);
+  assert.deepEqual(sender({ result: "none", domain: "vendor.example.com" }), ["sender:bob@vendor.example.com"], "no DMARC policy, strictly aligned DKIM pass");
   assert.deepEqual(sender({ result: "temperror", domain: "vendor.example.com" }), []);
   assert.deepEqual(sender(null), [], "no DMARC verdict, no sender identity");
   assert.deepEqual(sender(pass(null)), [], "a verdict that names no domain cannot be tied to the From header");
@@ -453,4 +453,33 @@ test("fixtures without a Message-ID still get distinct, stable delivery keys", a
   assert.equal(first.messageId, null);
   assert.equal(deliveryKey(identity, first), deliveryKey(identity, again));
   assert.notEqual(deliveryKey(identity, first), deliveryKey(identity, await parseFixture(fixtures.vendorInvoice())));
+});
+
+test("a domain with no DMARC policy is attributed only on a DKIM pass by that exact domain", async () => {
+  const sender = (dkim: string[], from = "bob@vendor.example.com") =>
+    sourceCandidates(
+      baseMail({ from: { address: from, name: "" }, authResults: auth({ dkim: dkim.map((domain) => pass(domain)), dmarc: { result: "none", domain: domainOf(from) } }) }),
+      { from: "", to: SHARED_ADDRESS },
+    );
+  assert.deepEqual(sender(["vendor.example.com"]), ["sender:bob@vendor.example.com"]);
+  assert.deepEqual(sender(["example.com"]), [], "relaxed alignment needs a DMARC pass");
+  assert.deepEqual(sender(["mailer.example.net"]), [], "a third-party signature does not vouch for the From domain");
+  assert.deepEqual(sender([]), []);
+
+  // The verdict string Cloudflare Email Routing wrote for a Google Workspace domain without SPF or DMARC records.
+  const verdicts =
+    "mx.cloudflare.net; dkim=pass header.d=vendor.example.com header.s=google header.b=VGuy3FG+; dmarc=none header.from=vendor.example.com policy.dmarc=none; " +
+    "spf=none (mx.cloudflare.net: no SPF records found for postmaster@mail-ot1-x330.google.com) smtp.helo=mail-ot1-x330.google.com; " +
+    "spf=none (mx.cloudflare.net: no SPF records found for bob@vendor.example.com) smtp.mailfrom=bob@vendor.example.com; arc=pass smtp.remote-ip=\"2607:f8b0:4864:20::330\"";
+  const raw = buildMessage({ headers: [["From", "Bob <bob@vendor.example.com>"], ["Subject", "Invoice"], ["Message-ID", "<m2@vendor.example.com>"]], body: "Invoice INV-1 attached." });
+  const mail = await parseMime(raw, { cfAuthenticationResults: verdicts });
+  assert.deepEqual(sourceCandidates(mail, { from: "bob@vendor.example.com", to: SHARED_ADDRESS }), ["sender:bob@vendor.example.com"]);
+});
+
+test("a malformed message is attributed only by its envelope sender, never by headers a replayer could have added", () => {
+  const authenticated = auth({ dkim: [pass("example.org")], dmarc: { result: "pass", domain: "example.org" }, spf: { result: "pass", domain: "bounce.example.net" } });
+  const listed = { ...baseMail(), from: { address: "billing@example.org", name: "" }, headers: { "list-id": "<invoices.example.org>" }, authResults: authenticated };
+  const envelope = { from: "bounce@bounce.example.net", to: SHARED_ADDRESS };
+  assert.deepEqual(sourceCandidates(listed, envelope, TRUSTED_RELAY), ["list:invoices.example.org", "sender:billing@example.org", "sender:bounce@bounce.example.net"], "the same message, well formed");
+  assert.deepEqual(sourceCandidates({ ...listed, malformed: true }, envelope, TRUSTED_RELAY), ["sender:bounce@bounce.example.net"], "malformed: no From and no List-Id identity");
 });

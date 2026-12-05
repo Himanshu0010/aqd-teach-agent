@@ -2,10 +2,12 @@
 // Forward-only: never edit a migration that has shipped; add the next number instead.
 import { sql as platform001 } from "./001_platform";
 import { sql as platform002 } from "./002_research";
+import { sql as platform003 } from "./003_question_log";
 
 export type Migration = { name: string; sql: string };
 
 export const migrations: readonly Migration[] = [
   { name: "001_platform", sql: platform001 },
   { name: "002_research", sql: platform002 },
+  { name: "003_question_log", sql: platform003 },
 ];

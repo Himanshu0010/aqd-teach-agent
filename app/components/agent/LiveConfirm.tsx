@@ -40,6 +40,9 @@ export default function LiveConfirm({
       <p>
         Live means the agent really sends mail. It will forward matching messages to the destinations you tick below, and nowhere else. It never replies to anyone. Version {version.version} was approved {formatDateTime(version.approvedAt)}.
       </p>
+      <p>
+        A forward is a plain-text copy sent from the agent’s own address, with the original author named in the text. <strong>Attachments are not carried</strong>: if the original had a PDF, the recipient gets a line saying so, not the file. Mail that is mostly an attachment is held for you instead of forwarded.
+      </p>
       {sendingStopped && <p className="notice warn" role="status">Sending is stopped for every agent right now, so nothing will go out until an operator turns it back on.</p>}
 
       <fieldset className={styles.group}>

@@ -1,13 +1,14 @@
 // One connection. GET refreshes it: it asks Gmail through the allowlisted Composio client who is connected
 // (GMAIL_GET_PROFILE) and, for a pending connection whose account is connected, activates it with the mailbox Composio
-// reports, never one from the request. DELETE revokes it and stops the research runs that were reading through it.
+// reports, never one from the request, and only for a person the operator approved and only when no other person has
+// connected that mailbox before. DELETE revokes it and stops the research runs that were reading through it.
 import * as v from "valibot";
-import { ApiError, composioClient, json, withOwner } from "@/lib/platform/api";
+import { ApiError, composioClient, json, requireGmailOwner, withOwner } from "@/lib/platform/api";
 import { EmailAddress } from "@/lib/platform/contracts";
 import { activateConnection, ConnectionNotFoundError, getConnection, revokeConnection } from "@/lib/platform/connections";
 import { withTransaction } from "@/lib/platform/db";
 import { settleRevokedRuns } from "@/lib/platform/research";
-import { assertGmailBindable, ComposioGmailSource, GmailAccessError } from "@/lib/platform/sources/gmail";
+import { assertGmailBindable, assertMailboxUnclaimed, ComposioGmailSource, GmailAccessError } from "@/lib/platform/sources/gmail";
 import { connectionView, type ConnectionRefreshResponse, type ConnectionRevokeResponse } from "@/lib/platform/views";
 
 export const runtime = "nodejs";
@@ -16,13 +17,15 @@ const MAX_LABEL = 120;
 
 export async function GET(req: Request, ctx: RouteContext<"/api/agent/connections/[id]">) {
   const { id } = await ctx.params;
-  return withOwner(req, async ({ db, agent, actor }) => {
+  return withOwner(req, async ({ db, agent, actor, user }) => {
     const connection = await getConnection(db, agent.id, id);
     if (connection === null) throw new ConnectionNotFoundError();
     // Nothing to ask Composio about a revoked connection or an import.
     if (connection.vendor !== "composio_connect" || connection.status === "revoked") {
       return json({ connection: connectionView(connection), connected: false } satisfies ConnectionRefreshResponse);
     }
+    // Finishing the link binds the deployment's one Gmail account to this person, so only an approved person may.
+    if (connection.status === "pending") requireGmailOwner(user);
 
     let reported: string;
     try {
@@ -47,6 +50,7 @@ export async function GET(req: Request, ctx: RouteContext<"/api/agent/connection
     const activated = await withTransaction(db, async (tx) => {
       await tx.query("select pg_advisory_xact_lock(hashtextextended('aqd.platform.gmail.activate', 0))");
       await assertGmailBindable(tx, connection.id);
+      await assertMailboxUnclaimed(tx, agent.id, mailbox.output);
       return activateConnection(tx, agent.id, connection.id, { accountLabel: mailbox.output.slice(0, MAX_LABEL), mailbox: mailbox.output }, actor);
     });
     return json({ connection: connectionView(activated), connected: true } satisfies ConnectionRefreshResponse);

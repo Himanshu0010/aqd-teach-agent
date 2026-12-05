@@ -1,4 +1,4 @@
-import { describeAction, describeConditions, DECISION_TONE, observedText, plural, RULE_ACTION_TEXT, ruleEvidenceText, type Destination } from "./format";
+import { describeAction, describeConditions, DECISION_TONE, observedText, plural, RULE_ACTION_TEXT, ruleEvidenceText, ruleName, type Destination } from "./format";
 import StatusChip from "./StatusChip";
 import type { Category, Rule } from "@/lib/platform/contracts";
 import type { EvidenceView } from "@/lib/platform/views";
@@ -58,6 +58,7 @@ export default function RuleTable({
             <tr key={rule.id}>
               <td data-label="Priority"><span className={styles.priority}>{rule.priority}</span></td>
               <td data-label="When">
+                <strong className={styles.ruleName}>{ruleName(rule.id)}</strong>
                 <ul className={styles.conditions}>
                   {describeConditions(rule, categories).map((text, index) => <li key={index}>{text}</li>)}
                 </ul>

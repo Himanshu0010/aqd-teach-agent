@@ -296,6 +296,10 @@ const distinctRecipients = <T extends { id: string; address: string }>() =>
     "Recipient ids and addresses must each be unique.",
   );
 
+/**
+ * What the research read. `labelled` is the usable examples whose outcome is known; `unmatched` is the rest of the usable
+ * examples, those with no known outcome (it is not a count of messages that no rule covers; the replay reports those).
+ */
 export const Coverage = v.object({
   acquired: count(100_000),
   eligible: count(100_000),

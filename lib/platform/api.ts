@@ -26,7 +26,7 @@ import { listProcedures } from "../procedures";
 import { readCapped } from "../read-body";
 import { ActivationError, BindingNotFoundError, EnrollmentProofError, FeedAlreadyEnrolledError } from "./activations";
 import { AgentNotFoundError, ensurePersonalAgent, syncLegacySkills, type PersonalAgent } from "./agents";
-import { composioApiKey, platformOperatorPhones } from "./config";
+import { composioApiKey, gmailOwnerPhones, platformOperatorPhones } from "./config";
 import { ConnectionNotFoundError, ConnectionStateError } from "./connections";
 import { getPlatformPool, isPlatformConfigured } from "./db";
 import { OutboxEffectNotFoundError, OutboxStateError } from "./outbox";
@@ -254,6 +254,8 @@ export type OwnerContext = {
   actor: string;
   agent: PersonalAgent;
   isOperator: boolean;
+  /** The operator approved this person to connect Gmail (AQD_GMAIL_OWNER_PHONES). */
+  isGmailOwner: boolean;
   /**
    * The taught browser procedures the owner holds, with when each was taught, when the route asked for the sync
    * (`syncBrowserSkills`); empty otherwise.
@@ -266,11 +268,11 @@ export type OwnerOptions = {
   syncBrowserSkills?: boolean;
 };
 
-async function unavailable(isOperator: boolean): Promise<Response> {
+async function unavailable(isOperator: boolean, gmailOwner = false): Promise<Response> {
   const body: PlatformUnavailable = {
     error: "The personal agent platform is not configured on this deployment (AQD_PLATFORM_DATABASE_URL is not set). Browser skills keep working.",
     code: "platform_not_configured",
-    platform: await platformStatus(null, { isOperator }),
+    platform: await platformStatus(null, { isOperator, isGmailOwner: gmailOwner }),
   };
   return json(body, 503);
 }
@@ -291,11 +293,12 @@ export async function withOwner(req: Request, handler: (ctx: OwnerContext) => Pr
     const user = await requireUser(req);
     if (user instanceof Response) return user;
     const isOperator = isPlatformOperator(user.phone);
-    if (!isPlatformConfigured()) return await unavailable(isOperator);
+    const gmailOwner = isGmailOwner(user.phone);
+    if (!isPlatformConfigured()) return await unavailable(isOperator, gmailOwner);
     const db = getPlatformPool();
     const agent = await ensurePersonalAgent(db, user.id);
     const browserProcedures = options.syncBrowserSkills ? await syncBrowserSkills(db, agent, user) : new Map<string, { createdAt: number }>();
-    return await handler({ req, db, user, actor: `owner:${user.id}`, agent, isOperator, browserProcedures });
+    return await handler({ req, db, user, actor: `owner:${user.id}`, agent, isOperator, isGmailOwner: gmailOwner, browserProcedures });
   } catch (error) {
     return errorResponse(error);
   }
@@ -329,6 +332,26 @@ export async function requireEmailSkill(db: pg.Pool, agentId: string, skillId: s
 
 // ---------------------------------------------------------------------------------------------------------------
 // Composio
+
+/**
+ * Whether the person may connect Gmail: the operator named their phone in AQD_GMAIL_OWNER_PHONES. Fails closed: a malformed
+ * list means nobody may. The deployment has one Composio key, so one Gmail account that nothing proves the person owns.
+ */
+export function isGmailOwner(phone: string): boolean {
+  try {
+    return gmailOwnerPhones().includes(phone);
+  } catch {
+    console.error("AQD_GMAIL_OWNER_PHONES is not valid; nobody may connect Gmail until it is fixed.");
+    return false;
+  }
+}
+
+/** Refuses (403) a person the operator has not approved to connect Gmail. */
+export function requireGmailOwner(user: AuthUser): void {
+  if (!isGmailOwner(user.phone)) {
+    throw new ApiError(403, "gmail_not_approved", "Gmail is not approved for your account on this deployment. Ask the operator, or import example messages instead.");
+  }
+}
 
 /** Whether a Composio key is set (and its two spellings agree), so Gmail can be connected. */
 export function composioConfigured(): boolean {

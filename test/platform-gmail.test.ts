@@ -174,6 +174,23 @@ test("owner messages are not evidence, and the owner's forward marks earlier mes
   });
 });
 
+test("a forged Fwd with the owner's address in From but no SENT label is not the owner's forward and names no destination", { skip }, async () => {
+  await withTestSchema(async (pool) => {
+    const { agent, runId, sourceId } = await setup(pool);
+    const at = (day: number) => new Date(Date.UTC(2026, 1, day, 8)).toISOString();
+    const messages: FetchedGmailMessage[] = [
+      gmailMessage(1, { id: "inv", threadId: "T1", receivedAt: at(2), subject: "Invoice INV-1" }),
+      // Written by anyone: the owner's address in From, a Fwd subject, an address of the attacker's choosing in To, not from Sent Mail.
+      gmailMessage(2, { id: "forged", threadId: "T1", receivedAt: at(4), from: "owner@example.com", to: ["attacker@evil.example.net"], subject: "Fwd: Invoice INV-1", labelIds: ["INBOX"] }),
+    ];
+    const { counters } = await acquireFromGmail(pool, { agentId: agent.id, runId, sourceId, gmail: new FakeGmailSource({ messages }), bounds: BOUNDS });
+    assert.equal(counters.accepted, 2, "the forged message is just another message in the inbox");
+    const byId = Object.fromEntries((await stored(pool, sourceId)).map((row) => [row.external_id, row]));
+    assert.deepEqual(byId.inv.observed, { action: null, destination: null, basis: "unknown" }, "the invoice is not marked as forwarded to the attacker's address");
+    assert.ok(!JSON.stringify((await stored(pool, sourceId)).map((row) => row.observed)).includes("attacker"), "no destination was learned from it");
+  });
+});
+
 test("acquireFromGmail replaces what an earlier attempt stored", { skip }, async () => {
   await withTestSchema(async (pool) => {
     const { agent, runId, sourceId } = await setup(pool);

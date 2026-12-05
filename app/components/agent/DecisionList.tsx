@@ -1,4 +1,4 @@
-import { DECISION_TONE, decisionLabel, formatDateTime, relativeTime } from "./format";
+import { DECISION_TONE, decisionLabel, describeReason, formatDateTime, relativeTime, ruleName } from "./format";
 import StatusChip from "./StatusChip";
 import type { DecisionItem } from "@/lib/platform/views";
 import styles from "./skill-page.module.css";
@@ -13,7 +13,7 @@ export default function DecisionList({ decisions }: { decisions: DecisionItem[] 
           <div className={styles.decisionMain}>
             <strong>{item.subject || "(no subject)"}</strong>
             <span className={styles.muted}>From {item.from.name ? `${item.from.name} <${item.from.address}>` : item.from.address || "an unknown sender"}</span>
-            <span className={styles.muted}>{item.ruleId ? `Rule ${item.ruleId}` : "No rule matched"}: {item.reason}</span>
+            <span className={styles.muted}>{item.ruleId ? `Rule “${ruleName(item.ruleId)}”. ` : ""}{describeReason(item.reason)}</span>
           </div>
           <div className={styles.decisionAside}>
             <StatusChip chip={{ label: decisionLabel(item.action, item.mode), tone: DECISION_TONE[item.action] }} />

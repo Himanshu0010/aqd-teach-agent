@@ -4,6 +4,7 @@ import { useMemo, useState } from "react";
 import { useAgentRequest } from "./api-context";
 import { skillPath } from "./client";
 import {
+  answerLabel,
   changedAnswers,
   humanizeId,
   initialRecipientRows,
@@ -20,8 +21,8 @@ import styles from "./skill-page.module.css";
 
 /**
  * "Change my answers", at the review: edit what you told the agent, or the destinations it may forward to, and send it.
- * The agent rewrites the manual from the new answers (a new revision, which you review again). The questions themselves
- * are not kept once the manual is written, so each answer is labelled by its question's id.
+ * The agent rewrites the manual from the new answers (a new revision, which you review again). Each answer is shown under the
+ * question it answers, with the label of the choice you pressed.
  */
 export default function ReviseAnswers({ detail, reload }: { detail: EmailSkillDetail; reload: () => Promise<void> }) {
   const [open, setOpen] = useState(false);
@@ -62,9 +63,13 @@ function ReviseForm({ skillId, research, reload, onCancel }: { skillId: string; 
       <p className={styles.muted}>
         Change an answer or a destination. The agent then rewrites the manual, and you review it again. An answer you leave as it is stays.
       </p>
-      {Object.keys(research.answers).map((id) => (
+      {Object.keys(research.answers).map((id) => {
+        const question = research.askedQuestions.find((candidate) => candidate.id === id);
+        const chosen = answerLabel(question, research.answers[id] ?? "");
+        return (
         <div className={styles.group} key={id}>
-          <label htmlFor={`revise-${id}`}>{humanizeId(id)}</label>
+          <label htmlFor={`revise-${id}`}>{question ? question.prompt : humanizeId(id)}</label>
+          {chosen && <p className={styles.hint}>You chose: {chosen}. Type to change it.</p>}
           <textarea
             id={`revise-${id}`}
             className={`input ${styles.textarea}`}
@@ -74,7 +79,8 @@ function ReviseForm({ skillId, research, reload, onCancel }: { skillId: string; 
             onChange={(event) => setDrafts((current) => ({ ...current, [id]: event.target.value }))}
           />
         </div>
-      ))}
+        );
+      })}
       <RecipientsEditor idPrefix="revise" rows={rows} errors={validation.errors} missing={missing} onChange={setRows} />
       {validation.message && <p className="notice bad" role="alert">{validation.message}</p>}
       {action.error && <p className="notice bad" role="alert">{action.error}</p>}

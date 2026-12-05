@@ -24,6 +24,7 @@ import {
   parseJobPayload,
   ResearchScopeInput,
   type ObservedOutcome,
+  type Question,
   type Recipient,
   type ResearchStatus,
 } from "./contracts";
@@ -98,6 +99,8 @@ type RunRow = {
   proposal: ManualProposal | null;
   answers: Record<string, string>;
   recipients: Recipient[];
+  /** Every question the owner has been asked, so an answer keeps its prompt (null or missing on a database not yet migrated to 003). */
+  question_log?: Question[] | null;
   metrics: { proposed?: number; replay?: { revision?: number } & Record<string, unknown> };
   attachment_revision: number;
   source_id: string | null;
@@ -120,6 +123,10 @@ export type ResearchRun = {
   proposal: ManualProposal | null;
   answers: Record<string, string>;
   recipients: Recipient[];
+  /** Every question the owner has been asked in this run, older rounds included (the open ones are in `proposal.questions`). */
+  questionLog: Question[];
+  /** What each researched batch found, in batch order. A batch whose stored findings no longer parse is left out. */
+  findings: EvidenceFindings[];
   /**
    * `{ replay: { revision, repeatable, ...ReplayMetrics } }` for every run the owner can review: a proposal is published
    * only together with its replay on the held-out evidence. While a revision is being written and replayed (`synthesizing`),
@@ -138,6 +145,22 @@ export type ResearchRun = {
 const NEWEST_SQL = `not exists (select 1 from research_runs n where n.skill_id = r.skill_id and n.agent_id = r.agent_id and (n.created_at, n.id) > (r.created_at, r.id))`;
 const SELECT_RUN = `select r.*, ${NEWEST_SQL} as newest from research_runs r`;
 
+/** The findings of every researched batch, in batch order; one that no longer parses is skipped rather than failing the whole run. */
+function storedFindings(doc: FindingsDoc | null): EvidenceFindings[] {
+  const batches = doc?.batches ?? {};
+  return Object.keys(batches)
+    .sort((a, b) => Number(a) - Number(b))
+    .flatMap((key) => {
+      const parsed = v.safeParse(EvidenceFindings, batches[key]);
+      return parsed.success ? [parsed.output] : [];
+    });
+}
+
+/** Every question the owner has been asked in a run, the open ones included: what to show next to an answer. */
+export function askedQuestionsOf(run: Pick<ResearchRun, "questionLog" | "proposal">): Question[] {
+  return askedQuestions({ question_log: run.questionLog, proposal: run.proposal });
+}
+
 function toRun(row: RunRow): ResearchRun {
   const plan = row.findings?.plan;
   return {
@@ -151,6 +174,8 @@ function toRun(row: RunRow): ResearchRun {
     proposal: row.proposal,
     answers: row.answers,
     recipients: row.recipients,
+    questionLog: row.question_log ?? [],
+    findings: storedFindings(row.findings),
     metrics: row.metrics,
     progress: plan === undefined ? null : { batches: plan.length, done: Object.keys(row.findings?.batches ?? {}).length },
     attachmentRevision: row.attachment_revision,
@@ -182,6 +207,21 @@ async function lockRun(tx: Queryable, agentId: string, skillId: string, runId: s
   return rows[0];
 }
 
+/** The most questions kept in a run's log: a manual is never asked more than seven at a time, so this is several rounds of them. */
+const MAX_LOGGED_QUESTIONS = 30;
+
+/**
+ * Every question the owner has been asked in this run: the log of earlier rounds, then the questions open in the stored
+ * proposal (the latest wording of a question replaces an older one with the same id). Used to write the log when answers are
+ * taken, and to tell the next revision what each answer was an answer to.
+ */
+function askedQuestions(run: Pick<RunRow, "question_log" | "proposal">): Question[] {
+  const byId = new Map<string, Question>();
+  for (const question of run.question_log ?? []) byId.set(question.id, question);
+  for (const question of run.proposal?.questions ?? []) byId.set(question.id, question);
+  return [...byId.values()].slice(-MAX_LOGGED_QUESTIONS);
+}
+
 const cut = (message: string) => (message.length > MAX_ERROR_LENGTH ? `${message.slice(0, MAX_ERROR_LENGTH - 3)}...` : message);
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -192,7 +232,8 @@ export type StartResearchInput = { agentId: string; skillId: string; actor: stri
 /**
  * Starts research for an email skill: a new run at revision 1 in `queued`, the skill moved to `researching`, and a
  * `research.interpret` job. A skill has one run in flight at a time (ResearchStateError otherwise); starting again after
- * a failed, cancelled, reviewed, or approved run makes a newer run, which supersedes the older ones.
+ * a failed, cancelled, reviewed, or approved run makes a newer run, which supersedes the older ones. When the skill already
+ * has an approved version, the new run starts with that version's answers, questions and destinations.
  * Throws SkillNotFoundError when the skill is not the agent's email skill.
  */
 export async function startResearch(db: Queryable, input: StartResearchInput): Promise<ResearchRun> {
@@ -206,9 +247,25 @@ export async function startResearch(db: Queryable, input: StartResearchInput): P
     if (newest.rows[0] && IN_FLIGHT.includes(newest.rows[0].status)) throw new ResearchStateError("Research is already running for this skill. Cancel it or wait for it to finish.");
 
     if (skills.rows[0].authoring_state !== "researching") await transitionAuthoring(tx, agentId, skillId, "researching");
+    // Amending an approved manual starts from what the owner already decided: the answers they gave, the questions those
+    // answered, and the destinations they approved. They are not asked again; they review the result and change what they want.
+    const prior = await tx.query<{ recipients: Recipient[]; answers: Record<string, string>; question_log: Question[] | null; proposal: ManualProposal | null }>(
+      `select v.recipients, r.answers, r.question_log, r.proposal
+       from skill_versions v join research_runs r on r.id = v.research_run_id and r.agent_id = v.agent_id
+       where v.skill_id = $1 and v.agent_id = $2 order by v.version desc limit 1`,
+      [skillId, agentId],
+    );
+    const seed = prior.rows[0];
     const { rows } = await tx.query<RunRow>(
-      "insert into research_runs (agent_id, skill_id, revision, status) values ($1, $2, 1, 'queued') returning *, true as newest",
-      [agentId, skillId],
+      `insert into research_runs (agent_id, skill_id, revision, status, answers, recipients, question_log)
+       values ($1, $2, 1, 'queued', $3::jsonb, $4::jsonb, $5::jsonb) returning *, true as newest`,
+      [
+        agentId,
+        skillId,
+        JSON.stringify(seed?.answers ?? {}),
+        JSON.stringify(seed?.recipients ?? []),
+        JSON.stringify(seed === undefined ? [] : askedQuestions(seed)),
+      ],
     );
     const run = rows[0]!;
     await enqueueJob(tx, { kind: "research.interpret", agentId, refId: run.id, payload: { runId: run.id } });
@@ -310,6 +367,10 @@ export async function submitAnswers(db: Queryable, input: SubmitAnswersInput): P
     }
     const approved = await tx.query("select 1 from skill_versions where research_run_id = $1 and agent_id = $2", [runId, agentId]);
     if (approved.rowCount) throw new ResearchStateError("This run was already approved. Start a new research run to change the manual.");
+    // The examples are only kept for a limited time. Writing a manual from none would approve it with no evidence behind it.
+    if (run.source_id !== null && (await evidenceCounts(tx, agentId, run.source_id)).total === 0) {
+      throw new ResearchStateError("The examples this run read are no longer kept, so your answers cannot be applied to them. Start a new research run.");
+    }
 
     // The questions now open, and any the owner answered before and may change their mind about.
     const known = new Set([...(run.proposal?.questions ?? []).map((question) => question.id), ...Object.keys(run.answers)]);
@@ -319,9 +380,9 @@ export async function submitAnswers(db: Queryable, input: SubmitAnswersInput): P
     const recipients: Recipient[] = parsed.recipients.length > 0 ? parsed.recipients.map((recipient) => ({ ...recipient, source: "owner" as const })) : run.recipients;
     const revision = run.revision + 1;
     const { rows } = await tx.query<RunRow>(
-      `update research_runs set revision = $3, status = 'synthesizing', answers = $4::jsonb, recipients = $5::jsonb, error = null, updated_at = now()
+      `update research_runs set revision = $3, status = 'synthesizing', answers = $4::jsonb, recipients = $5::jsonb, question_log = $6::jsonb, error = null, updated_at = now()
        where id = $1 and agent_id = $2 returning *, true as newest`,
-      [runId, agentId, revision, JSON.stringify({ ...run.answers, ...parsed.answers }), JSON.stringify(recipients)],
+      [runId, agentId, revision, JSON.stringify({ ...run.answers, ...parsed.answers }), JSON.stringify(recipients), JSON.stringify(askedQuestions(run))],
     );
     await transitionAuthoring(tx, agentId, skillId, "researching");
     if (run.source_id !== null) await retainEvidence(tx, agentId, run.source_id);
@@ -502,7 +563,10 @@ async function failRun(
  * then fails for good (a permanent error, or no attempts left) the worker fails the run with failRunOfFailedJob, and
  * failStalledRuns catches what it could not (a lease that ran out on the last attempt).
  */
-export type ResearchHandler = (db: Queryable, job: Job) => Promise<"done" | "retry">;
+/** What a research handler may be told besides its job: a signal that aborts when the job's lease is gone (cancelled or taken over). */
+export type ResearchContext = { signal?: AbortSignal };
+
+export type ResearchHandler = (db: Queryable, job: Job, context?: ResearchContext) => Promise<"done" | "retry">;
 
 export type ResearchHandlers = {
   "research.interpret": ResearchHandler;
@@ -526,10 +590,10 @@ const isFinalAttempt = (job: Job): boolean => job.attempts >= job.maxAttempts;
  */
 export function createResearchHandlers(deps: ResearchDeps): ResearchHandlers {
   return {
-    "research.interpret": (db, job) => interpret(db, job, deps),
-    "research.acquire": (db, job) => acquire(db, job, deps),
-    "research.evidence": (db, job) => researchBatch(db, job, deps),
-    "research.synthesize": (db, job) => synthesize(db, job, deps),
+    "research.interpret": (db, job, context) => interpret(db, job, deps, context),
+    "research.acquire": (db, job, context) => acquire(db, job, deps, context),
+    "research.evidence": (db, job, context) => researchBatch(db, job, deps, context),
+    "research.synthesize": (db, job, context) => synthesize(db, job, deps, context),
   };
 }
 
@@ -549,7 +613,7 @@ async function isWorking(db: Queryable, agentId: string, runId: string, statuses
 
 // -- interpret ---------------------------------------------------------------------------------------------------
 
-async function interpret(db: Queryable, job: Job, deps: ResearchDeps): Promise<"done" | "retry"> {
+async function interpret(db: Queryable, job: Job, deps: ResearchDeps, context: ResearchContext = {}): Promise<"done" | "retry"> {
   const { runId } = parseJobPayload("research.interpret", job.payload);
   const agentId = job.agentId;
   const claimed = await db.query<{ skill_id: string }>(
@@ -562,6 +626,7 @@ async function interpret(db: Queryable, job: Job, deps: ResearchDeps): Promise<"
   if (skillId === undefined) return "done";
   const skill = await getSkill(db, agentId, skillId);
   if (skill === null) return "done";
+  if (context.signal?.aborted) return "done"; // The lease is gone (the run was cancelled, or another worker has the job): no model call.
 
   const result = await deps.stages.interpret({
     scope: { agentId, skillId, jobId: job.id },
@@ -584,7 +649,7 @@ async function interpret(db: Queryable, job: Job, deps: ResearchDeps): Promise<"
 
 // -- acquire -----------------------------------------------------------------------------------------------------
 
-async function acquire(db: Queryable, job: Job, deps: ResearchDeps): Promise<"done" | "retry"> {
+async function acquire(db: Queryable, job: Job, deps: ResearchDeps, _context: ResearchContext = {}): Promise<"done" | "retry"> {
   const { runId } = parseJobPayload("research.acquire", job.payload);
   const agentId = job.agentId;
   const { rows } = await db.query<RunRow>(`${SELECT_RUN} where r.id = $1 and r.agent_id = $2`, [runId, agentId]);
@@ -649,7 +714,7 @@ function enqueueBatch(tx: Queryable, agentId: string, runId: string, batchIndex:
 
 // -- evidence ----------------------------------------------------------------------------------------------------
 
-async function researchBatch(db: Queryable, job: Job, deps: ResearchDeps): Promise<"done" | "retry"> {
+async function researchBatch(db: Queryable, job: Job, deps: ResearchDeps, context: ResearchContext = {}): Promise<"done" | "retry"> {
   const { runId, batchIndex, evidenceIds } = parseJobPayload("research.evidence", job.payload);
   const agentId = job.agentId;
   const { rows } = await db.query<RunRow>(`${SELECT_RUN} where r.id = $1 and r.agent_id = $2`, [runId, agentId]);
@@ -663,6 +728,7 @@ async function researchBatch(db: Queryable, job: Job, deps: ResearchDeps): Promi
       await failRun(db, agentId, runId, `Evidence for batch ${batchIndex + 1} is no longer available. Start the research again.`, { keepJob: job.id });
       return "done";
     }
+    if (context.signal?.aborted) return "done";
     const snapshot = await attachmentSnapshot(db, agentId, { stage: "research", skillId: run.skill_id });
     const input: EvidenceBatchInput = {
       scope: { agentId, skillId: run.skill_id, jobId: job.id },
@@ -728,7 +794,7 @@ async function recordBatch(db: Queryable, agentId: string, runId: string, batchI
 
 // -- synthesize --------------------------------------------------------------------------------------------------
 
-async function synthesize(db: Queryable, job: Job, deps: ResearchDeps): Promise<"done" | "retry"> {
+async function synthesize(db: Queryable, job: Job, deps: ResearchDeps, context: ResearchContext = {}): Promise<"done" | "retry"> {
   const { runId, revision } = parseJobPayload("research.synthesize", job.payload);
   const agentId = job.agentId;
   const { rows } = await db.query<RunRow>(`${SELECT_RUN} where r.id = $1 and r.agent_id = $2`, [runId, agentId]);
@@ -738,12 +804,13 @@ async function synthesize(db: Queryable, job: Job, deps: ResearchDeps): Promise<
   // this delivery is stale or the revision is already finished.
   if (run.status !== "synthesizing") return "done";
 
+  if (context.signal?.aborted) return "done";
   // A retry after the proposal was stored only has to replay it; the stage is not asked to write the manual again.
   if (run.metrics.proposed !== revision) {
     const stored = await runSynthesis(db, job, deps, run);
     if (stored !== "stored") return stored;
   }
-  return replayProposal(db, job, deps, runId, revision);
+  return replayProposal(db, job, deps, runId, revision, context);
 }
 
 async function runSynthesis(db: Queryable, job: Job, deps: ResearchDeps, run: RunRow): Promise<"stored" | "done" | "retry"> {
@@ -754,6 +821,10 @@ async function runSynthesis(db: Queryable, job: Job, deps: ResearchDeps, run: Ru
     return "done";
   }
   const index = await evidenceIndex(db, agentId, { sourceId });
+  if (index.length === 0) {
+    await failRun(db, agentId, run.id, "The examples this run read are no longer kept, so the manual cannot be written from them. Start a new research run.", { keepJob: job.id });
+    return "done";
+  }
   const counts = await evidenceCounts(db, agentId, sourceId);
   const labelled = index.filter((entry) => entry.observed.action !== null && AUTHORITATIVE_BASES.includes(entry.observed.basis)).length;
   const excluded = (await db.query<{ excluded: unknown }>("select counters -> 'excluded' as excluded from evidence_sources where id = $1 and agent_id = $2", [sourceId, agentId])).rows[0]?.excluded;
@@ -771,7 +842,15 @@ async function runSynthesis(db: Queryable, job: Job, deps: ResearchDeps, run: Ru
     findings,
     evidenceIndex: index.map((entry) => ({ id: entry.id, subject: entry.subject, from: entry.from, observed: entry.observed })),
     coverage: { acquired: counts.total, eligible: index.length, labelled, unmatched: index.length - labelled, excluded: typeof excluded === "number" ? excluded : 0 },
-    previousQuestions: (run.proposal?.questions ?? []).map((question) => ({ id: question.id, prompt: question.prompt })),
+    // Every question the owner has been asked, with its trade-off and choices, so an answer that arrives as a bare choice id
+    // is still read next to what it answered. The rules of the manual being revised let the model change only what an answer needs.
+    previousQuestions: askedQuestions(run).map((question) => ({
+      id: question.id,
+      prompt: question.prompt,
+      tradeoff: question.tradeoff,
+      choices: question.choices.map((choice) => ({ id: choice.id, label: choice.label })),
+    })),
+    previousRules: (run.proposal?.rules ?? []).map((rule) => ({ id: rule.id, priority: rule.priority, action: rule.action, ...(rule.recipientId === undefined ? {} : { recipientId: rule.recipientId }) })),
     answers: run.answers,
     recipients: run.recipients,
     attachments: snapshot,
@@ -812,12 +891,15 @@ function citesTraining(proposal: ManualProposal, allowed: ReadonlySet<string>): 
  * and moves to `needs_answers` (the proposal has questions) or `ready_for_review`, and the skill follows. If the replay
  * cannot be completed by the job's last attempt, the manual is not published and the run fails with a readable reason.
  */
-async function replayProposal(db: Queryable, job: Job, deps: ResearchDeps, runId: string, revision: number): Promise<"done" | "retry"> {
+async function replayProposal(db: Queryable, job: Job, deps: ResearchDeps, runId: string, revision: number, context: ResearchContext = {}): Promise<"done" | "retry"> {
   const agentId = job.agentId;
   let replay: Record<string, unknown>;
+  // A run that was cancelled or superseded while its held-out messages were being replayed stops asking the classifier and writes nothing.
+  const stillWanted = () => isWorking(db, agentId, runId, ["synthesizing"]);
+  const watch = context.signal === undefined ? { stillWanted } : { stillWanted, signal: context.signal };
   try {
-    await freshSimulation(db, { agentId, runId, stages: deps.stages, jobId: job.id });
-    const result = await policyReplay(db, { agentId, runId });
+    await freshSimulation(db, { agentId, runId, stages: deps.stages, jobId: job.id, ...watch });
+    const result = await policyReplay(db, { agentId, runId, ...watch });
     replay = { revision, repeatable: result.repeatable, unstable: result.unstable, ...result.metrics };
   } catch (error) {
     if (!isReplayFailure(error) && !(error instanceof ReplayInterruptedError)) throw error;

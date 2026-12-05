@@ -130,7 +130,7 @@ export type CapturedTestMessage = {
   sharedAddress?: string;
   /** The enrollment code it carries. Default the code of `seed`'s skill; null for a message without one. */
   code?: string | null;
-  /** Where the code sits. Default the subject. */
+  /** Where the code sits. Default the text: the enrollment proof is read from the body only. */
   codeIn?: "subject" | "text";
   /** The event's status. Default `unassigned`. */
   status?: "unassigned" | "contested" | "rejected";
@@ -153,7 +153,7 @@ export async function captureTestMessage(
   const marker = code === null ? "" : ` ${code}`;
   const message = options.message ?? normalizedMail();
   const mail =
-    options.mail === null ? null : options.codeIn === "text" ? { ...message, text: `${message.text}\n${marker}` } : { ...message, subject: `${message.subject}${marker}` };
+    options.mail === null ? null : options.codeIn === "subject" ? { ...message, subject: `${message.subject}${marker}` } : { ...message, text: `${message.text}\n${marker}` };
   const { rows } = await pool.query<{ id: string }>(
     `insert into inbound_events (delivery_key, shared_address, source_identity, status, content_hash, mail)
      values ($1, $2, $3, $4, $5, $6::jsonb) returning id`,
@@ -377,7 +377,7 @@ export async function enrollFeed(
 ): Promise<TriggerBinding> {
   const { mail, ...admit } = options;
   const code = enrollmentCode(seed.agent.id, seed.skill.id);
-  const test = await deliver(db, inboundMail({ from: sender, subject: `Test message ${code}`, ...mail }), admit);
+  const test = await deliver(db, inboundMail({ from: sender, subject: "Test message", text: `Test message through the feed. Enrollment code: ${code}`, ...mail }), admit);
   assert.equal(test.status, "unassigned", "the test message must arrive from a feed nobody enrolled");
   return enrollBinding(db, { agentId: seed.agent.id, skillId: seed.skill.id, eventId: test.eventId }, `owner:${seed.agent.ownerId}`);
 }

@@ -10,6 +10,7 @@ import {
   Category,
   Classification,
   Coverage,
+  DecisionAction,
   EvidenceFindings,
   EvidenceId,
   GoalBrief,
@@ -109,7 +110,23 @@ export const SynthesisInput = v.object({
   /** The platform's own counts, bounded exactly as the manual stores them, so a settled result always parses again. */
   coverage: Coverage,
   /** Questions from the previous revision and the owner's answers to them (empty on the first pass). */
-  previousQuestions: v.pipe(v.array(v.object({ id: text(64), prompt: text(500) })), v.maxLength(7)),
+  previousQuestions: v.pipe(
+    v.array(
+      v.object({
+        id: text(64),
+        prompt: text(500),
+        /** What each choice risks, and the choices, so an answer that is a choice id can be read as the choice it names. */
+        tradeoff: v.optional(text(500)),
+        choices: v.optional(v.pipe(v.array(v.object({ id: text(64), label: text(120) })), v.maxLength(6))),
+      }),
+    ),
+    v.maxLength(30),
+  ),
+  /** The rules of the manual being revised (empty on the first pass): keep the ones the answers do not change, with their ids. */
+  previousRules: v.optional(
+    v.pipe(v.array(v.object({ id: text(64), priority: v.number(), action: DecisionAction, recipientId: v.optional(text(64)) })), v.maxLength(40)),
+    [],
+  ),
   answers: v.record(v.string(), text(2000)),
   /** Destinations the owner approved with their answers. Forward rules may only use these (or historical candidates on the first pass). */
   recipients: v.pipe(v.array(Recipient), v.maxLength(20)),
@@ -144,4 +161,6 @@ export interface PlatformStages {
   researchBatch(input: EvidenceBatchInput): Promise<StageResult<EvidenceBatchOutput>>;
   synthesize(input: SynthesisInput): Promise<StageResult<SynthesisOutput>>;
   classify(input: ClassifyInput): Promise<StageResult<ClassifyOutput>>;
+  /** Stops the model work of a cancelled job (the real runner implements it; a test double may not). Returns how many attempts it cancelled. */
+  cancelJobAttempts?(jobId: string, agentId: string): Promise<number>;
 }

@@ -4,6 +4,7 @@
 import { ApproveInput } from "@/lib/platform/contracts";
 import { json, readJsonBody, requireEmailSkill, withOwner } from "@/lib/platform/api";
 import { getActivation } from "@/lib/platform/activations";
+import { enqueueJob } from "@/lib/platform/jobs";
 import { EVALUATOR_VERSION } from "@/lib/platform/policy";
 import { getResearchRun } from "@/lib/platform/research";
 import { approveVersion, ResearchRunNotFoundError } from "@/lib/platform/skills";
@@ -27,6 +28,9 @@ export async function POST(req: Request, ctx: RouteContext<"/api/agent/skills/[i
       approvedBy: actor,
       evaluatorVersion: EVALUATOR_VERSION,
     });
+    // Fresh simulation (read-only): classify the held-out examples with the pinned model under the new version and
+    // record drift against the saved decisions and the owner's labels. Idempotent per version.
+    await enqueueJob(db, { kind: "replay.fresh", agentId: agent.id, refId: version.id, payload: { versionId: version.id } });
     return json(versionView(version, await getActivation(db, agent.id, id)), 201);
   });
 }

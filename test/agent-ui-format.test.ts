@@ -14,7 +14,11 @@ import {
   DECISION_TONE,
   describeAction,
   describeConditions,
+  describeFeedScope,
+  HELD_STATUS_VALUE,
+  HELD_TEXT,
   describeIdentity,
+  describeReason,
   describePredicate,
   decisionLabel,
   EFFECT_STATUSES,
@@ -53,6 +57,7 @@ import {
   ruleEvidence,
   ruleEvidenceText,
   runStatusValue,
+  ruleName,
   safeHttpsUrl,
   skillStatusChip,
   skillSteps,
@@ -248,7 +253,7 @@ test("sourceCounterItems labels the known counters in a fixed order and skips th
 test("coverageItems gives five labelled counts", () => {
   const items = coverageItems({ acquired: 100, eligible: 90, labelled: 70, unmatched: 12, excluded: 10 });
   assert.deepEqual(items.map((item) => item.value), [100, 90, 70, 12, 10]);
-  assert.equal(items[3]!.label, "Not covered by a rule");
+  assert.equal(items[3]!.label, "No known outcome");
 });
 
 test("skillSteps: the current step moves with the stage", () => {
@@ -505,6 +510,44 @@ test("liveProblem: live needs the version's own destinations and a valid cap", (
   assert.match(liveProblem(version, ["legal@example.test"], "")!, /whole number/);
 });
 
+test("describeReason turns every engine code into a sentence and never shows the code, while an unknown reason is shown as written", () => {
+  const cases: [string, RegExp][] = [
+    ["matched:vendor-invoice-forward", /^The rule “Vendor invoice forward” matched\.$/],
+    ["no_rule", /^No rule matched this message, so it was held for you\.$/],
+    ["loop", /mail loop/],
+    ["attachment_only", /mostly an attachment/],
+    ["truncated", /too long to read in full/],
+    ["malformed", /two From lines/],
+    ["conflict:rule-a,rule-b", /disagree \(Rule a, Rule b\)/],
+    ["unknown_recipient:finance", /not approved/],
+    ["classification_unavailable:bank-change", /“Bank change” needs the agent to recognise the kind of mail/],
+    ["live_check:recipient_is_source", /same address the mail came from/],
+    ["live_check:recipient_is_shared_address", /agent’s own address/],
+    ["live_check:recipient_not_allowed", /allowed list/],
+    ["live_check:paused", /paused/],
+    ["live_check:generation_changed", /settings changed/],
+    ["live_check:something_new", /last check before sending failed/],
+    ["decide_failed", /internal error/],
+  ];
+  for (const [code, pattern] of cases) {
+    const text = describeReason(code);
+    assert.match(text, pattern, code);
+    assert.ok(!/live_check|no_rule|attachment_only|classification_unavailable|decide_failed/.test(text), `${code} leaks into ${text}`);
+  }
+  assert.equal(describeReason("something the engine says later"), "something the engine says later");
+  assert.equal(ruleName("vendor-invoice_forward"), "Vendor invoice forward");
+  assert.equal(ruleName(""), "");
+});
+
+test("describeFeedScope says what a feed will and will not match, so a one-sender feed is never mistaken for a whole group", () => {
+  const sender = describeFeedScope("sender:boss@example.test");
+  assert.match(sender, /Only mail sent by boss@example\.test reaches this skill/);
+  assert.match(sender, /Mail from other senders in the group, such as vendors or colleagues, does not/);
+  assert.match(describeFeedScope("list:team@groups.example.test"), /Every message the mailing list team@groups\.example\.test delivers/);
+  assert.equal(describeFeedScope(null), "");
+  assert.equal(describeFeedScope("odd"), "");
+});
+
 test("describeIdentity says what kind of feed an identity is", () => {
   assert.equal(describeIdentity("list:team@groups.example.test"), "Mailing list team@groups.example.test");
   assert.equal(describeIdentity("sender:boss@example.test"), "Sender boss@example.test");
@@ -546,6 +589,20 @@ test("a status that sends and research runs share is told apart by its kind", ()
   assert.equal(activityQuery({ skill: "", mode: "", status: effectStatusValue("failed") }), "status=failed&kind=decision&limit=50");
   assert.equal(activityQuery({ skill: "", mode: "", status: runStatusValue("failed") }), "status=failed&kind=research&limit=50");
   assert.equal(activityQuery({ skill: "abc", mode: "live", status: effectStatusValue("unknown") }, null, 10), "skill=abc&mode=live&status=unknown&kind=decision&limit=10");
+});
+
+test("held mail and live reviews are counted for the owner and each opens Activity on exactly those items", () => {
+  assert.deepEqual(attentionItems({ awaitingOwner: 0, unknownEffects: 0, heldMail: 0, reviewMail: 0 }), []);
+  const items = attentionItems({ awaitingOwner: 0, unknownEffects: 0, heldMail: 3, reviewMail: 1 });
+  assert.deepEqual(items.map((item) => [item.key, item.target]), [["review", "activity"], ["held", "activity"]]);
+  assert.match(items[0]!.text, /^1 live message flagged for you to review this week$/);
+  assert.match(items[1]!.text, /^3 messages kept without a decision this week/);
+  assert.deepEqual(attentionActivityFilters("review"), { mode: "live", action: "review" });
+  assert.deepEqual(attentionActivityFilters("held"), { status: HELD_STATUS_VALUE });
+  assert.equal(activityQuery({ skill: "", mode: "", status: "", ...attentionActivityFilters("review") }), "mode=live&action=review&limit=50");
+  assert.equal(activityQuery({ skill: "", mode: "", status: "", ...attentionActivityFilters("held") }), "kind=held&limit=50");
+  assert.deepEqual(parseStatusFilter(HELD_STATUS_VALUE), { kind: "held" });
+  assert.ok(HELD_TEXT.arrived_while_paused.includes("does not process it") && HELD_TEXT.message_id_reused);
 });
 
 test("the sends-to-check attention opens Activity on sends of unknown outcome, and the other items open it unfiltered", () => {

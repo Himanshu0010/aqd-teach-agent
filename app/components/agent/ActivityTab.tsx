@@ -7,6 +7,7 @@ import { errorMessage, isAbort } from "./client";
 import {
   activityQuery,
   effectStatusValue,
+  HELD_STATUS_VALUE,
   EFFECT_STATUSES,
   EFFECT_TEXT,
   MODE_TEXT,
@@ -20,7 +21,7 @@ import type { EffectStatus } from "@/lib/platform/contracts";
 import type { ActivityResponse } from "@/lib/platform/views";
 import styles from "./agent.module.css";
 
-const NO_FILTERS: ActivityFilters = { skill: "", mode: "", status: "" };
+const NO_FILTERS: ActivityFilters = { skill: "", mode: "", status: "", action: "" };
 
 /**
  * What the agent did, newest first, with filters. Unknown sends can be settled here, and settling one tells the home
@@ -95,7 +96,7 @@ export default function ActivityTab({
   );
 
   const change = (key: keyof ActivityFilters) => (value: string) => setFilters((current) => ({ ...current, [key]: value }));
-  const filtered = filters.skill !== "" || filters.mode !== "" || filters.status !== "";
+  const filtered = filters.skill !== "" || filters.mode !== "" || filters.status !== "" || (filters.action ?? "") !== "";
 
   return (
     <section className={styles.panel} aria-label="Activity">
@@ -115,9 +116,19 @@ export default function ActivityTab({
           </select>
         </div>
         <div className={styles.fieldGroup}>
+          <label htmlFor="activity-action">Outcome</label>
+          <select id="activity-action" className="input" value={filters.action ?? ""} onChange={(event) => change("action")(event.target.value)}>
+            <option value="">Any outcome</option>
+            <option value="forward">Forwarded</option>
+            <option value="review">Flagged for review</option>
+            <option value="skip">Skipped</option>
+          </select>
+        </div>
+        <div className={styles.fieldGroup}>
           <label htmlFor="activity-status">Status</label>
           <select id="activity-status" className="input" value={filters.status} onChange={(event) => change("status")(event.target.value)}>
             <option value="">Any status</option>
+            <option value={HELD_STATUS_VALUE}>Kept without a decision</option>
             <optgroup label="Sending">
               {EFFECT_STATUSES.map((status) => <option key={status} value={effectStatusValue(status)}>{EFFECT_TEXT[status]}</option>)}
             </optgroup>
@@ -139,7 +150,7 @@ export default function ActivityTab({
         {loading && !data && <p className={styles.emptyInline} role="status">Loading activity…</p>}
         {data && data.items.length === 0 && !loading && (
           <p className={styles.emptyInline}>
-            {filtered ? "Nothing matches these filters." : "Nothing yet. Decisions and research updates appear here as the agent works."}
+            {filtered ? "Nothing matches these filters." : "Nothing yet. Decisions, research updates and mail kept without a decision appear here as the agent works."}
           </p>
         )}
       </div>

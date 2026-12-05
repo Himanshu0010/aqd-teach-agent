@@ -279,3 +279,22 @@ async function queueForward(tx: Queryable, event: PinnedEvent, decision: Recorde
   if (effectId === undefined) throw new Error("The outbox effect could not be recorded.");
   await enqueueJob(tx, { kind: "outbox.send", agentId: event.agentId, refId: effectId, payload: { effectId } });
 }
+
+/**
+ * Gives every admitted message whose `mail.decide` job failed for good a `review` decision with the reason `decide_failed`,
+ * so a message the platform acknowledged never ends with no trace for its owner: it shows in Activity as held for them,
+ * and nothing is forwarded for it. A message that already has a decision, and one that arrived while its skill was paused
+ * (it never had a job), is left alone. Safe to run again and from several workers. Returns how many decisions it wrote.
+ */
+export async function recordFailedDecisions(db: Queryable): Promise<number> {
+  const { rowCount } = await db.query(
+    `insert into decisions (event_id, agent_id, skill_id, version_id, generation, mode, action, reason)
+     select e.id, e.agent_id, e.skill_id, e.version_id, e.generation, e.mode, 'review', 'decide_failed'
+     from inbound_events e
+     where e.status = 'admitted' and e.mode <> 'paused'
+       and exists (select 1 from jobs j where j.kind = 'mail.decide' and j.ref_id = e.id::text and j.status = 'failed')
+       and not exists (select 1 from decisions d where d.event_id = e.id)
+     on conflict (event_id) do nothing`,
+  );
+  return rowCount ?? 0;
+}

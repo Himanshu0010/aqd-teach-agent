@@ -139,6 +139,7 @@
 .priority { display: inline-block; min-width: 34px; text-align: center; padding: 1px 8px; border-radius: 99px; background: var(--accent-soft); color: var(--accent); font-weight: 700; }
 .conditions { margin: 0; padding-left: 16px; display: grid; gap: 2px; }
 .conditions li::marker { color: var(--muted); }
+.ruleName { display: block; margin-bottom: 4px; }
 .rationale { margin: 6px 0 0; color: var(--muted); font-size: 13px; }
 .uncertain { margin: 4px 0 0; color: var(--warn); font-size: 13px; }
 .thenText { margin: 5px 0 0; }

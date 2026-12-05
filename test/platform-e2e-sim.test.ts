@@ -26,6 +26,7 @@ import {
   sendSimulated,
   signedHeaders,
   SimUsageError,
+  withBodyLine,
   withHeader,
   type Env,
   type SimOptions,
@@ -171,12 +172,15 @@ test("through a relay, only the relay authenticates, and a list identity is offe
   assert.deepEqual((await candidatesOf(failed, ["googlegroups.com"])).candidates, [], "a failed signature does not offer the list");
 });
 
-test("the enrollment code goes into the subject once, the subject can be replaced, and a fresh id differs each time", () => {
+test("the enrollment code goes into the body once, never the subject, the subject can be replaced, and a fresh id differs each time", () => {
   const code = enrollmentCode("11111111-1111-4111-8111-111111111111", "22222222-2222-4222-8222-222222222222");
   const once = buildSimMessage(baseOptions({ enrollCode: code }));
-  assert.equal(headerValue(once.raw, "Subject"), `Invoice INV-1008 for April services ${code}`);
-  const twice = buildSimMessage(baseOptions({ enrollCode: code, subject: `Already ${code}` }));
-  assert.equal(headerValue(twice.raw, "Subject"), `Already ${code}`, "not added again");
+  assert.equal(headerValue(once.raw, "Subject"), "Invoice INV-1008 for April services", "the subject is left alone");
+  assert.equal(once.raw.split(code).length - 1, 1, "the code appears once");
+  assert.ok(once.raw.slice(once.raw.indexOf("\r\n\r\n")).includes(code), "and it is in the body");
+  const twice = buildSimMessage(baseOptions({ enrollCode: code, subject: "Replaced" }));
+  assert.equal(headerValue(twice.raw, "Subject"), "Replaced");
+  assert.equal(twice.raw.split(code).length - 1, 1);
   assert.equal(headerValue(buildSimMessage(baseOptions({ subject: "Line one\r\nBcc: attacker@example.com" })).raw, "Bcc"), null, "a line break in the subject cannot add a header");
 
   const a = buildSimMessage(baseOptions({ freshId: true }));
@@ -322,9 +326,9 @@ test("a simulated test message reaches the real ingress route, is captured under
         assert.equal(first.status, 200);
         const body = first.body as { status: string; eventId: string };
         assert.equal(body.status, "unassigned", "nobody enrolled the feed yet");
-        const event = (await pool.query<{ source_identity: string | null; mail: { subject: string } | null }>("select source_identity, mail from inbound_events where id = $1", [body.eventId])).rows[0]!;
+        const event = (await pool.query<{ source_identity: string | null; mail: { subject: string; text: string } | null }>("select source_identity, mail from inbound_events where id = $1", [body.eventId])).rows[0]!;
         assert.equal(event.source_identity, "sender:billing@vendor.example.com");
-        assert.ok(event.mail?.subject.includes(code), "the captured message carries the code");
+        assert.ok(event.mail?.text.includes(code), "the captured message carries the code in its text");
 
         const again = await sendSimulated(options, toRoute);
         assert.equal(again.status, 200, "the same message again is a repeat");
@@ -340,4 +344,14 @@ test("a simulated test message reaches the real ingress route, is captured under
       }
     }),
   );
+});
+
+test("withBodyLine appends to a plain or HTML body and refuses a multipart or base64 body", () => {
+  assert.equal(withBodyLine("From: a@example.com\r\nSubject: s\r\n\r\nHello\r\n", "Code X"), "From: a@example.com\r\nSubject: s\r\n\r\nHello\r\nCode X\r\n");
+  assert.equal(withBodyLine("From: a@example.com\r\nSubject: s\r\n\r\nHello", "Code X"), "From: a@example.com\r\nSubject: s\r\n\r\nHello\r\nCode X\r\n");
+  assert.equal(withBodyLine("From: a@example.com\r\nSubject: s", "Code X"), "From: a@example.com\r\nSubject: s\r\n\r\nCode X\r\n");
+  assert.match(withBodyLine("Content-Type: text/html\r\n\r\n<p>Hi</p>\r\n", "Code X"), /<p>Code X<\/p>/);
+  assert.throws(() => withBodyLine("Content-Type: multipart/alternative; boundary=b\r\n\r\n", "Code X"), SimUsageError);
+  assert.throws(() => withBodyLine("Content-Transfer-Encoding: base64\r\n\r\nSGk=", "Code X"), SimUsageError);
+  assert.throws(() => withBodyLine("Subject: s\r\n\r\nHi", "a\nb"), SimUsageError);
 });

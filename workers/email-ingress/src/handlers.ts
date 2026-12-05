@@ -32,9 +32,11 @@ export type EmailResult =
  * the rest of the stream is still drained so the digest covers every byte.
  *
  *   2xx                   delivered
- *   400 or 401            the message is refused with a short reason (`setReject`, a permanent failure)
+ *   a message over the    refused with a short reason (`setReject`, a permanent failure); the only permanent
+ *   drain limit           rejection, because the sender caused it
  *   anything else, or     this throws, so Cloudflare answers the sender with a temporary SMTP failure and the sender
- *   a network error       retries; the app deduplicates redeliveries
+ *   a network error       retries; the app deduplicates redeliveries. That includes 400 and 401, which can only mean
+ *                         the Worker and the app disagree (secret, key id, clock, version), never a fault of the sender.
  */
 export async function handleEmail(message: EmailMessageLike, env: Env, deps: Deps): Promise<EmailResult> {
   const ingress = ingressTarget(env);
@@ -68,14 +70,10 @@ export async function handleEmail(message: EmailMessageLike, env: Env, deps: Dep
   await response.body?.cancel().catch(() => undefined); // Release the connection; the answer is in the status.
 
   if (response.status >= 200 && response.status < 300) return "delivered";
-  if (response.status === 400) {
-    message.setReject("The message was refused.");
-    return "rejected";
-  }
-  if (response.status === 401) {
-    message.setReject("Delivery is not authorized.");
-    return "rejected";
-  }
+  // A 400 or a 401 can only come from this Worker's own request: a secret or key id that differs from the app's, a clock
+  // that drifted past the replay window, or a body the app's schema refuses after a one-sided deploy. The sender had no
+  // part in it, so a permanent rejection would bounce real mail (and a mailing list may drop a member that bounces)
+  // over an operator mistake. Temp-failing lets the sender's server retry for days while the configuration is fixed.
   throw new Error(`The ingress endpoint answered ${response.status}; asking the sender to retry.`);
 }
 

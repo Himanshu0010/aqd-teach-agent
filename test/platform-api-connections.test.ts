@@ -1,7 +1,7 @@
 // Gmail connections through the owner APIs: no key means "import instead", a link is started and refreshed through the
 // allowlisted Composio client, the mailbox comes from Composio and never from the request, one account at a time, and
 // revoking stops the research that was reading through it.
-import { send, testDatabaseUrl, withApi, withEnv, worker, type Reply } from "./helpers/platform-api";
+import { PHONES, send, testDatabaseUrl, withApi as withApiBase, withEnv, worker, type Api, type Reply } from "./helpers/platform-api";
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import * as connectionRoute from "../app/api/agent/connections/[id]/route";
@@ -15,6 +15,9 @@ import { composioServer, executed, TEST_KEY, toolCalls, type RecordedRequest } f
 import { ACTOR, newGmailConnection, newSkill, seedGmailRun } from "./fixtures/research-data";
 
 const skip = !testDatabaseUrl();
+/** The operator approves alice and bob to connect Gmail (AQD_GMAIL_OWNER_PHONES); carol is not approved. */
+const APPROVED = { AQD_GMAIL_OWNER_PHONES: `${PHONES.alice},${PHONES.bob}` };
+const withApi = (fn: (api: Api) => Promise<void>, options: { env?: Record<string, string | undefined> } = {}) => withApiBase(fn, { env: { ...APPROVED, ...options.env } });
 const LINK = "https://connect.composio.dev/link/lk_test_123";
 
 /** Runs fn with the global fetch answered by a scripted Composio server (the routes use the global fetch) and the key set. */
@@ -23,7 +26,7 @@ async function withComposio<T>(options: Parameters<typeof composioServer>[0], fn
   const original = globalThis.fetch;
   globalThis.fetch = server.fetch;
   try {
-    return await withEnv({ COMPOSIO_API_KEY: TEST_KEY }, () => fn(server.requests));
+    return await withEnv({ COMPOSIO_API_KEY: TEST_KEY, ...APPROVED }, () => fn(server.requests));
   } finally {
     globalThis.fetch = original;
   }
@@ -60,6 +63,64 @@ test("without a Composio key Gmail is unavailable and the owner is told to impor
     // The alias alone works.
     await withEnv({ COMPOSION_API_KEY: "ck_alias_cccccccc" }, async () => {
       assert.equal((await send(connectionsRoute.GET, alice, "GET", "/api/agent/connections")).body.gmailAvailable, true);
+    });
+  });
+});
+
+test("a person the operator has not approved cannot see, start, or finish a Gmail connection, however the key is set", { skip }, async () => {
+  await withApi(async (api) => {
+    const { pool, alice, carol } = api;
+    await withComposio({ execute: (slug) => profileOf("owner@example.com")(slug), other: () => ({ data: { redirect_url: LINK, status: "initiated" } }) }, async (requests) => {
+      // Carol has a key on the deployment and a session, but is not in AQD_GMAIL_OWNER_PHONES.
+      assert.equal((await send(connectionsRoute.GET, carol, "GET", "/api/agent/connections")).body.gmailAvailable, false);
+      const start = await send(connectionsRoute.POST, carol, "POST", "/api/agent/connections");
+      assert.deepEqual([start.status, start.body.code], [403, "gmail_not_approved"]);
+      const carolAgent = await api.agentOf(carol);
+      const pending = await createConnection(pool, carolAgent.id, { vendor: "composio_connect", accountLabel: "Gmail" }, ACTOR);
+      const finish = await send(connectionRoute.GET, carol, "GET", `/api/agent/connections/${pending.id}`, { id: pending.id });
+      assert.deepEqual([finish.status, finish.body.code], [403, "gmail_not_approved"]);
+      assert.equal((await pool.query("select status, mailbox from connections where id = $1", [pending.id])).rows[0].status, "pending");
+      assert.equal(requests.length, 0, "Composio was never asked on behalf of someone who may not connect");
+
+      // The approved person sees it as available.
+      assert.equal((await send(connectionsRoute.GET, alice, "GET", "/api/agent/connections")).body.gmailAvailable, true);
+    });
+    // With nobody approved (or a malformed list) Gmail is off for everyone, whatever the key.
+    for (const phones of [undefined, "", "not a phone"]) {
+      await withEnv({ AQD_GMAIL_OWNER_PHONES: phones, COMPOSIO_API_KEY: TEST_KEY }, async () => {
+        assert.equal((await send(connectionsRoute.GET, alice, "GET", "/api/agent/connections")).body.gmailAvailable, false, String(phones));
+        assert.equal((await send(connectionsRoute.POST, alice, "POST", "/api/agent/connections")).status, 403);
+      });
+    }
+  });
+});
+
+test("another owner cannot take over a mailbox the first owner connected, even after it was revoked, and the first owner can connect it again", { skip }, async () => {
+  await withApi(async (api) => {
+    const { pool, alice, bob } = api;
+    // Composio's one consumer key keeps pointing at alice's account after she revokes: that grant is not hers to give away.
+    await withComposio({ execute: (slug) => profileOf("alice.private@example.com")(slug), other: () => ({ data: { redirect_url: LINK, status: "initiated" } }) }, async () => {
+      const aliceStart = await send(connectionsRoute.POST, alice, "POST", "/api/agent/connections");
+      const aliceId = (aliceStart.body as ConnectionStartResponse).connection.id;
+      const connected = await send(connectionRoute.GET, alice, "GET", `/api/agent/connections/${aliceId}`, { id: aliceId });
+      assert.deepEqual([connected.status, connected.body.connection.status, connected.body.connection.mailbox], [200, "active", "alice.private@example.com"]);
+      assert.equal((await send(connectionRoute.DELETE, alice, "DELETE", `/api/agent/connections/${aliceId}`, { id: aliceId })).status, 200);
+
+      // Bob, also approved, starts a link (the key is already connected, so there is nothing to consent to) and finishes it.
+      const bobStart = await send(connectionsRoute.POST, bob, "POST", "/api/agent/connections");
+      assert.equal(bobStart.status, 201, bobStart.text);
+      const bobId = (bobStart.body as ConnectionStartResponse).connection.id;
+      const taken = await send(connectionRoute.GET, bob, "GET", `/api/agent/connections/${bobId}`, { id: bobId });
+      assert.deepEqual([taken.status, taken.body.code], [409, "connection_unavailable"]);
+      assert.match(taken.body.error, /already connected by someone else/);
+      assert.ok(!taken.text.includes("alice.private"), "the mailbox is not named to the other person");
+      assert.deepEqual((await pool.query("select status, mailbox from connections where id = $1", [bobId])).rows[0], { status: "pending", mailbox: null });
+
+      // Alice, who connected it first, can connect it again.
+      const again = await send(connectionsRoute.POST, alice, "POST", "/api/agent/connections");
+      const againId = (again.body as ConnectionStartResponse).connection.id;
+      const reconnected = await send(connectionRoute.GET, alice, "GET", `/api/agent/connections/${againId}`, { id: againId });
+      assert.deepEqual([reconnected.status, reconnected.body.connection.status], [200, "active"]);
     });
   });
 });

@@ -69,7 +69,7 @@ const LIST_ID = "invoices-team.example.org";
 function relayedTestMessage(code: string) {
   return inboundMail({
     from: "owner@team.example.org",
-    subject: `Test message ${code}`,
+    text: `Test message ${code}`,
     headers: [["List-Id", `<${LIST_ID}>`]],
     auth: { dkim: [{ domain: "googlegroups.com" }], spf: null, dmarc: null },
   });
@@ -143,7 +143,7 @@ test("a relay that is configured does not trust other signers, so a DKIM pass fo
       const code = enrollmentCode(owner.agent.id, owner.skill.id);
       const lookalike = inboundMail({
         from: "owner@team.example.org",
-        subject: `Test message ${code}`,
+        text: `Test message ${code}`,
         headers: [["List-Id", `<${LIST_ID}>`]],
         auth: { dkim: [{ domain: "googlegroups.com.evil.example" }], spf: null, dmarc: null },
       });

@@ -106,13 +106,28 @@ export function composioApiKey(): string | undefined {
  * (or widen) the list; the error names the variable, never its value.
  */
 export function platformOperatorPhones(): string[] {
-  const configured = optional("AQD_PLATFORM_OPERATOR_PHONES");
+  return phoneList("AQD_PLATFORM_OPERATOR_PHONES");
+}
+
+/**
+ * Phone numbers of the people who may connect Gmail, from AQD_GMAIL_OWNER_PHONES (same format and rules as the operator
+ * list). Unset or blank means nobody: Gmail is off. The one Composio key serves one Gmail account for the whole deployment
+ * and nothing in the platform proves that the person who finishes the link owns that account, so the operator names who
+ * may bind it. Combined with the one-active-connection rule and the per-mailbox claim, only a named person can ever read
+ * that mailbox, and only the first of them to connect it.
+ */
+export function gmailOwnerPhones(): string[] {
+  return phoneList("AQD_GMAIL_OWNER_PHONES");
+}
+
+function phoneList(name: string): string[] {
+  const configured = optional(name);
   if (configured === undefined) return [];
   const phones: string[] = [];
   for (const entry of configured.split(",")) {
     if (entry.trim() === "") continue;
     const phone = canonicalizePhone(entry);
-    if (phone === null) throw new Error("AQD_PLATFORM_OPERATOR_PHONES must be a comma-separated list of phone numbers in international format, for example +12025550100.");
+    if (phone === null) throw new Error(`${name} must be a comma-separated list of phone numbers in international format, for example +12025550100.`);
     if (!phones.includes(phone)) phones.push(phone);
   }
   return phones;

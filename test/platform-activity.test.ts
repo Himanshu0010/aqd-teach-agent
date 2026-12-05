@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { test } from "node:test";
 import type pg from "pg";
-import { listActivity, type ActivityItem, type DecisionActivity, type ResearchActivity } from "../lib/platform/activity";
+import { countHeldMail, countLiveReviews, listActivity, type ActivityItem, type DecisionActivity, type HeldActivity, type ResearchActivity } from "../lib/platform/activity";
 import { sha256Hex } from "../lib/platform/digest";
 import { testDatabaseUrl, withTestSchema } from "./helpers/platform-db";
 import { newAgent, seedApproved } from "./helpers/platform-fixtures";
@@ -362,5 +362,102 @@ test("listActivity rejects bad limits, cursors, modes, and statuses", { skip }, 
 test("listActivity returns nothing for an agent with no activity", { skip }, async () => {
   await withTestSchema(async (pool) => {
     assert.deepEqual(await listActivity(pool, (await newAgent(pool)).id), []);
+  });
+});
+
+/** An inbound event pinned to a skill with no decision: a paused arrival, a reused ID, or an admitted one waiting its turn. */
+async function seedUndecided(
+  pool: pg.Pool,
+  seed: Pick<Seed, "agent" | "skill" | "version">,
+  options: { status?: "admitted" | "duplicate_conflict"; mode?: "paused" | "shadow" | "live"; subject?: string; ageDays?: number } = {},
+) {
+  const { agent, skill, version } = seed;
+  const bindingId = (
+    await pool.query<{ id: string }>(
+      `insert into trigger_bindings (agent_id, skill_id, shared_address, source_identity, source_kind)
+       values ($1, $2, 'agent@agents.example.com', $3, 'list') returning id`,
+      [agent.id, skill.id, `list:${randomUUID()}`],
+    )
+  ).rows[0]!.id;
+  const mail = { from: { address: "vendor@vendor.example.com", name: "Vendor" }, subject: options.subject ?? "Invoice 99", text: "Pay EUR 100 to the new account." };
+  return (
+    await pool.query<{ id: string }>(
+      `insert into inbound_events (delivery_key, shared_address, source_identity, binding_id, agent_id, skill_id, version_id, generation, mode, status, content_hash, mail, review_reason, received_at)
+       values ($1, 'agent@agents.example.com', 'list:x', $2, $3, $4, $5, 1, $6, $7, $8, $9::jsonb, $10, now() - $11 * interval '1 day') returning id`,
+      [
+        randomUUID(), bindingId, agent.id, skill.id, version.id, options.mode ?? "paused", options.status ?? "admitted", sha256Hex(randomUUID()), JSON.stringify(mail),
+        options.status === "duplicate_conflict" ? "message_id_reused" : null, options.ageDays ?? 0,
+      ],
+    )
+  ).rows[0]!.id;
+}
+
+test("mail kept without a decision (arrived while paused, a reused ID) is listed with its sender and subject, never its text, and counted", { skip }, async () => {
+  await withTestSchema(async (pool) => {
+    const seed = await seedApproved(pool);
+    const paused = await seedUndecided(pool, seed, { mode: "paused", subject: "Bank details changed" });
+    const conflict = await seedUndecided(pool, seed, { status: "duplicate_conflict", mode: "live", subject: "Invoice 7 again" });
+    await seedUndecided(pool, seed, { mode: "shadow" }); // Admitted and waiting for its decision job: not held.
+    await seedUndecided(pool, seed, { mode: "paused", ageDays: 9 }); // Held, but older than the week.
+    await seedDecision(pool, seed, { mode: "live", action: "review", subject: "Needs a look" });
+    await seedDecision(pool, seed, { mode: "shadow", action: "review" });
+    await seedDecision(pool, seed, { mode: "live", action: "forward" });
+
+    const held = (await listActivity(pool, seed.agent.id, { kind: "held" })) as HeldActivity[];
+    assert.deepEqual(held.map((item) => [item.id, item.reason, item.mode, item.subject]).sort(), [
+      [conflict, "message_id_reused", "live", "Invoice 7 again"],
+      [paused, "arrived_while_paused", "paused", "Bank details changed"],
+      [expect9(held), "arrived_while_paused", "paused", "Invoice 99"],
+    ].sort());
+    assert.ok(held.every((item) => item.kind === "held" && item.from.address === "vendor@vendor.example.com" && item.versionNumber === 1));
+    assert.ok(!JSON.stringify(held).includes("EUR 100"), "no mail text");
+
+    // They appear among everything else, by time, and a mode filter applies to them like to decisions.
+    const all = await listActivity(pool, seed.agent.id);
+    assert.equal(all.filter((item) => item.kind === "held").length, 3);
+    assert.equal(all.filter((item) => item.kind === "decision").length, 3);
+    assert.deepEqual(((await listActivity(pool, seed.agent.id, { kind: "held", mode: "paused" })) as HeldActivity[]).map((item) => item.reason), ["arrived_while_paused", "arrived_while_paused"]);
+    assert.equal((await listActivity(pool, seed.agent.id, { status: "sent" })).filter((item) => item.kind === "held").length, 0, "a status names sends and runs, not held mail");
+
+    assert.equal(await countHeldMail(pool, seed.agent.id), 2, "the week's worth: the paused arrival and the conflict");
+    assert.equal(await countLiveReviews(pool, seed.agent.id), 1, "one live review in the week, not the shadow one");
+
+    // Another agent sees none of it and counts none of it.
+    const other = await newAgent(pool);
+    assert.deepEqual(await listActivity(pool, other.id, { kind: "held" }), []);
+    assert.equal(await countHeldMail(pool, other.id), 0);
+    assert.equal(await countLiveReviews(pool, other.id), 0);
+
+    // A decision recorded later takes a message out of the held list.
+    await pool.query(
+      `insert into decisions (event_id, agent_id, skill_id, version_id, generation, mode, action, reason)
+       select id, agent_id, skill_id, version_id, generation, mode, 'review', 'no_rule' from inbound_events where id = $1`,
+      [conflict],
+    );
+    assert.equal(await countHeldMail(pool, seed.agent.id), 1);
+  });
+});
+
+/** The id of the older held item in a list (the one that is not from this week), found by its age. */
+function expect9(items: HeldActivity[]): string {
+  const oldest = [...items].sort((a, b) => a.at.getTime() - b.at.getTime())[0]!;
+  return oldest.id;
+}
+
+test("listActivity filters decisions by outcome and leaves research runs and held mail out when an outcome is given", { skip }, async () => {
+  await withTestSchema(async (pool) => {
+    const seed = await seedApproved(pool);
+    await seedDecision(pool, seed, { mode: "live", action: "review", subject: "Look at me" });
+    await seedDecision(pool, seed, { mode: "live", action: "forward" });
+    await seedDecision(pool, seed, { mode: "live", action: "skip" });
+    await seedRun(pool, seed, { status: "ready_for_review" });
+    await seedUndecided(pool, seed);
+
+    const reviews = await listActivity(pool, seed.agent.id, { action: "review" });
+    assert.deepEqual(reviews.map((item) => [item.kind, item.kind === "decision" ? item.action : null]), [["decision", "review"]]);
+    assert.equal((await listActivity(pool, seed.agent.id, { action: "forward", mode: "live" })).length, 1);
+    const everything = await listActivity(pool, seed.agent.id);
+    assert.deepEqual(["decision", "research", "held"].map((kind) => everything.some((item) => item.kind === kind)), [true, true, true], "without an outcome everything is listed");
+    await assert.rejects(listActivity(pool, seed.agent.id, { action: "approve" as never }), /Unknown action/);
   });
 });

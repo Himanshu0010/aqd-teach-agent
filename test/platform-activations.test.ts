@@ -301,8 +301,8 @@ test("enrollBinding enrolls the identity the captured message authenticated as a
     const received = (await pool.query("select received_at from inbound_events where id = $1", [input.eventId])).rows[0].received_at as Date;
     assert.deepEqual(binding.verification, { method: "captured_message", eventId: input.eventId, receivedAt: received.toISOString() });
 
-    const sender = await enrollBinding(pool, await enroll(pool, seed, "sender:boss@example.com", { codeIn: "text" }), "owner:test");
-    assert.deepEqual([sender.sourceKind, sender.sourceIdentity], ["sender", "sender:boss@example.com"], "the code may be in the text instead of the subject");
+    const sender = await enrollBinding(pool, await enroll(pool, seed, "sender:boss@example.com"), "owner:test");
+    assert.deepEqual([sender.sourceKind, sender.sourceIdentity], ["sender", "sender:boss@example.com"]);
 
     const events = await pool.query("select target, detail from audit_events where operation = 'binding.enroll' order by created_at");
     assert.equal(events.rows.length, 2);
@@ -370,6 +370,8 @@ test("enrollBinding accepts only an unassigned message that carries the skill's 
     await attempt({ status: "rejected" }, EnrollmentProofError);
     await attempt({ mail: null }, EnrollmentProofError);
     await attempt({ code: enrollmentCode(seed.agent.id, seed.skill.id).slice(0, -1) }, EnrollmentProofError);
+    // A Subject can be placed above a signed one by anyone holding a genuine signed message, so only the body proves ownership.
+    await attempt({ codeIn: "subject" }, EnrollmentProofError);
     await attempt({ sourceIdentity: null }, /did not authenticate as a list or a sender/);
     await attempt({ sourceIdentity: "not an identity" }, /did not authenticate as a list or a sender/);
     assert.equal((await pool.query("select count(*)::int as n from trigger_bindings")).rows[0].n, 0);

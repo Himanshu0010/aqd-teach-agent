@@ -51,7 +51,7 @@ test("the owner APIs carry a skill from a description to a live, auditable skill
     const agent = profile.body as AgentView;
     assert.equal(profile.headers.get("cache-control"), "no-store");
     assert.deepEqual(agent.platform, { configured: true, sharedAddress: "agent@agents.example.com", outboundDisabled: false, gmailAvailable: false, narrationAvailable: false, isOperator: false });
-    assert.deepEqual(agent.counts, { browserSkills: 0, emailSkills: 0, shadowSkills: 0, liveSkills: 0, awaitingOwner: 0, unknownEffects: 0, subagents: 0, connections: 0 });
+    assert.deepEqual(agent.counts, { browserSkills: 0, emailSkills: 0, shadowSkills: 0, liveSkills: 0, awaitingOwner: 0, unknownEffects: 0, heldMail: 0, reviewMail: 0, subagents: 0, connections: 0 });
     assert.equal((await send(agentRoute.GET, alice, "GET", "/api/agent")).body.id, agent.id, "the same agent on the next visit");
     assert.equal((await pool.query("select count(*)::int as n from personal_agents where owner_id = $1", [alice.user.id])).rows[0].n, 1);
 
@@ -163,6 +163,8 @@ test("the owner APIs carry a skill from a description to a live, auditable skill
     assert.deepEqual(version.recipients, [{ id: "finance", address: "finance@example.com", label: "Finance", source: "owner" }]);
     assert.ok(version.rules.length > 0 && version.manualMarkdown.length > 0);
     assert.equal((await send(approveRoute.POST, alice, "POST", approveUrl, { id: skillId, body: { runId, revision: 2, digest: fresh.digest } })).status, 409, "a replayed approval does not mint a second version");
+    const freshJobs = await pool.query("select payload from jobs where kind = 'replay.fresh' and agent_id = $1", [agent.id]);
+    assert.deepEqual(freshJobs.rows.map((row) => row.payload), [{ versionId: version.id }], "approval queues exactly one fresh simulation for the new version");
     detail = await detailOf(api, skillId);
     assert.equal(detail.stage, "ready_to_start");
     assert.equal(detail.skill.authoringState, "approved");

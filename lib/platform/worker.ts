@@ -17,7 +17,8 @@
 // Between jobs, each tick sweeps: stalled sends are made `unknown` (reconcileStalledEffects), research runs whose Gmail
 // connection was revoked are failed (settleRevokedRuns, for a revocation whose caller died before settling them), research
 // runs that nothing will move on any more are failed (failStalledRuns, for a job whose lease ran out on its last attempt),
-// and, at most hourly, expired evidence and old mail text are purged (retention.ts).
+// and, at most hourly, expired evidence and old mail text are purged (retention.ts) and the Flue journal is rotated once it
+// is a day old (flue-store.ts).
 //
 // Concurrency: at most `concurrency` handlers run at once; research and replay (minutes of model time, for people who are
 // onboarding) together never take the slots reserved for sends and decisions (for people whose agent is already live); a
@@ -35,10 +36,11 @@ import { parseJobPayload, type JobKind } from "./contracts";
 import { CohortsNotAssignedError, EvidenceSourceNotFoundError } from "./evidence";
 import { stopPlatformFlue } from "./flue";
 import { completeJob, failJob, heartbeat, leaseJobs, type Job } from "./jobs";
-import { handleMailDecide } from "./decide";
+import { handleMailDecide, recordFailedDecisions } from "./decide";
 import { DEFAULT_SEND_DEADLINE_MS, handleOutboxSend, reconcileStalledEffects } from "./outbox";
 import { createResearchHandlers, EVIDENCE_CONCURRENCY, failRunOfFailedJob, failStalledRuns, settleRevokedRuns } from "./research";
 import { freshSimulation, ReplayError, ReplayInterruptedError } from "./replay";
+import type { FlueStoreState } from "./flue-store";
 import { purgeExpiredEvidence } from "./retention";
 import type { PlatformStages } from "./stage-io";
 import { attachmentCheckerFor, setAttachmentChecker, StageInputError } from "./stages";
@@ -54,6 +56,10 @@ const STOP_SETTLE_MARGIN_MS = 15_000;
 const DEFAULT_RETENTION_INTERVAL_MS = 60 * 60 * 1000;
 /** After a failed purge, try again sooner than the normal interval. */
 const RETENTION_RETRY_MS = 5 * 60 * 1000;
+/** How often the worker looks for messages whose decision job failed for good. */
+const FAILED_DECISIONS_INTERVAL_MS = 30 * 1000;
+/** How soon the worker looks again for an idle moment to rotate the Flue journal. */
+const FLUE_BUSY_RETRY_MS = 60 * 1000;
 const MAX_BACKOFF_MS = 5 * 60 * 1000;
 const BASE_BACKOFF_MS = 5_000;
 const MAX_REVOKED_PER_SWEEP = 100;
@@ -145,8 +151,20 @@ export type PlatformWorkerOptions = {
    * `concurrency - 1`. Default half of `concurrency`, at most 2 (so 2 of the default 4).
    */
   reservedSlots?: number;
+  /**
+   * Retention for the Flue journal (flue-store.ts): how old it is, and how to replace it with an empty one. The worker
+   * rotates it when it is past its age and no handler is running, or without waiting once it is twice that age. Left out,
+   * the worker never rotates (tests, or a journal that lives in memory).
+   */
+  flueStore?: FlueStoreRotation;
   /** Replaces the handler of a kind. A seam for tests of the loop itself; production wiring leaves it out. */
   handlers?: Partial<Record<JobKind, JobHandler>>;
+};
+
+export type FlueStoreRotation = {
+  state(now: Date): Promise<FlueStoreState>;
+  /** Stops the Flue runtime, deletes the journal, and starts a fresh one. */
+  rotate(now: Date): Promise<string[]>;
 };
 
 export type TickResult = {
@@ -174,7 +192,23 @@ export type WorkerHealth = {
   failedJobs: number;
   /** Handlers running in this process right now. */
   inFlight: number;
+  /** What is over its target right now, in a sentence each (see healthAlerts). Empty when nothing is. */
+  alerts: string[];
 };
+
+/** A due job that has waited this long means the worker is behind (the plan's target: 60 seconds from accepted event to decision). */
+export const QUEUE_WAIT_ALERT_MS = 60_000;
+
+/** The alert sentences for a health reading. Pure. */
+export function healthAlerts(health: Omit<WorkerHealth, "alerts">): string[] {
+  const alerts: string[] = [];
+  if (health.oldestQueuedAgeMs !== null && health.oldestQueuedAgeMs > QUEUE_WAIT_ALERT_MS) {
+    alerts.push(`the oldest due job has waited ${Math.round(health.oldestQueuedAgeMs / 1000)} s`);
+  }
+  if (health.unknownEffects > 0) alerts.push(`${health.unknownEffects} send(s) with an unknown outcome need a person`);
+  if (health.failedJobs > 0) alerts.push(`${health.failedJobs} job(s) failed for good in the last 24 hours`);
+  return alerts;
+}
 
 export interface PlatformWorker {
   /** The lease owner this worker records on every job it leases. */
@@ -279,6 +313,8 @@ class Worker implements PlatformWorker {
   private stopping = false;
   private stopped: Promise<void> | undefined;
   private nextRetentionAt = 0;
+  private nextFlueCheckAt = 0;
+  private nextFailedDecisionsAt = 0;
   /** Mail decisions are being held back for want of a usable shared address (logged when it changes). */
   private decisionsWaiting = false;
 
@@ -554,6 +590,7 @@ class Worker implements PlatformWorker {
             running.lost = true;
             running.abort.abort(new Error("The job lease was lost."));
             this.logger.warn("job.lease_lost", { kind: running.job.kind, jobId: running.job.id, agentId: running.job.agentId, attempt: running.job.attempts });
+            void this.stopModelWork(running.job);
           }
         })
         .catch((error: unknown) => this.logger.warn("job.heartbeat_failed", { kind: running.job.kind, jobId: running.job.id, error: describeFailure(error) }))
@@ -561,6 +598,24 @@ class Worker implements PlatformWorker {
           running.beating = false;
         });
     }, every);
+  }
+
+  /**
+   * When a job was cancelled (a research run the owner cancelled), stops the model work it had open instead of letting it
+   * run to the end for a result nobody wants. A lease that was merely taken over by another worker is left alone: that
+   * worker re-attaches to the same attempts.
+   */
+  private async stopModelWork(job: Job): Promise<void> {
+    const cancel = this.options.stages.cancelJobAttempts;
+    if (cancel === undefined) return;
+    try {
+      const { rows } = await this.pool.query<{ status: string }>("select status from jobs where id = $1 and agent_id = $2", [job.id, job.agentId]);
+      if (rows[0]?.status !== "cancelled") return;
+      const stopped = await cancel.call(this.options.stages, job.id, job.agentId);
+      if (stopped > 0) this.logger.info("job.model_work_stopped", { kind: job.kind, jobId: job.id, attempts: stopped });
+    } catch (error) {
+      this.logger.warn("job.model_work_stop_failed", { kind: job.kind, jobId: job.id, error: describeFailure(error) });
+    }
   }
 
   private abandon(running: Running): void {
@@ -575,10 +630,10 @@ class Worker implements PlatformWorker {
     const { pool, stages, transport, gmailFor } = this.options;
     const research = createResearchHandlers({ stages, gmailFor });
     const defaults: Record<JobKind, JobHandler> = {
-      "research.interpret": (job) => research["research.interpret"](pool, job),
-      "research.acquire": (job) => research["research.acquire"](pool, job),
-      "research.evidence": (job) => research["research.evidence"](pool, job),
-      "research.synthesize": (job) => research["research.synthesize"](pool, job),
+      "research.interpret": (job, context) => research["research.interpret"](pool, job, { signal: context.signal }),
+      "research.acquire": (job, context) => research["research.acquire"](pool, job, { signal: context.signal }),
+      "research.evidence": (job, context) => research["research.evidence"](pool, job, { signal: context.signal }),
+      "research.synthesize": (job, context) => research["research.synthesize"](pool, job, { signal: context.signal }),
       "mail.decide": (job, context) => handleMailDecide(pool, job, { stages, sharedAddress: leasedAddress(context) }),
       "outbox.send": (job) =>
         handleOutboxSend(pool, job, {
@@ -586,7 +641,7 @@ class Worker implements PlatformWorker {
           sendDeadlineMs: this.sendDeadlineMs,
           ...(this.options.backoffMs === undefined ? {} : { backoffMs: this.options.backoffMs }),
         }),
-      "replay.fresh": (job) => this.replayFresh(job),
+      "replay.fresh": (job, context) => this.replayFresh(job, context.signal),
     };
     return { ...defaults, ...this.options.handlers };
   }
@@ -609,7 +664,7 @@ class Worker implements PlatformWorker {
     else this.logger.info("mail.decide_resumed", {});
   }
 
-  private async replayFresh(job: Job): Promise<"done" | "retry"> {
+  private async replayFresh(job: Job, signal?: AbortSignal): Promise<"done" | "retry"> {
     const { versionId } = parseJobPayload("replay.fresh", job.payload);
     try {
       await freshSimulation(this.pool, {
@@ -617,6 +672,7 @@ class Worker implements PlatformWorker {
         versionId,
         stages: this.options.stages,
         jobId: job.id,
+        ...(signal === undefined ? {} : { signal }),
         ...(this.options.sharedAddress === undefined ? {} : { sharedAddress: this.options.sharedAddress }),
       });
       return "done";
@@ -641,7 +697,22 @@ class Worker implements PlatformWorker {
     await this.sweepOutbox();
     await this.sweepRevokedRuns();
     await this.sweepStalledRuns();
+    await this.sweepFailedDecisions();
     await this.sweepRetention();
+    await this.sweepFlueStore();
+  }
+
+  /** A message whose decision job failed for good gets a visible `review` decision, so it does not vanish (decide.ts). */
+  private async sweepFailedDecisions(): Promise<void> {
+    const at = this.now();
+    if (at.getTime() < this.nextFailedDecisionsAt) return;
+    this.nextFailedDecisionsAt = at.getTime() + FAILED_DECISIONS_INTERVAL_MS;
+    try {
+      const recorded = await recordFailedDecisions(this.pool);
+      if (recorded > 0) this.logger.warn("decide.failed_recorded", { messages: recorded });
+    } catch (error) {
+      this.logger.error("sweep.failed_decisions_failed", { error: describeFailure(error) });
+    }
   }
 
   /** A send whose attempt started and whose job will never run again must become `unknown`, so an operator can settle it. */
@@ -699,10 +770,39 @@ class Worker implements PlatformWorker {
     try {
       const counts = await purgeExpiredEvidence(this.pool, at);
       this.nextRetentionAt = at.getTime() + this.retentionIntervalMs;
-      if (counts.evidenceRefs + counts.replayItems + counts.mailsCleared > 0) this.logger.info("retention.purged", { ...counts });
+      if (Object.values(counts).some((count) => count > 0)) this.logger.info("retention.purged", { ...counts });
     } catch (error) {
       this.nextRetentionAt = at.getTime() + Math.min(this.retentionIntervalMs, RETENTION_RETRY_MS);
       this.logger.error("sweep.retention_failed", { error: describeFailure(error) });
+    }
+  }
+
+  /**
+   * Replaces the Flue journal once it is past its age, which is what bounds how long the mail a stage saw stays on disk. It
+   * waits for an idle moment (checking again a minute later) unless the journal is overdue, when it does not wait: stopping
+   * the runtime lets Flue finish what it is running, and an attempt that loses its instance fails once and is retried.
+   */
+  private async sweepFlueStore(): Promise<void> {
+    const store = this.options.flueStore;
+    if (store === undefined) return;
+    const at = this.now();
+    if (at.getTime() < this.nextFlueCheckAt) return;
+    try {
+      const state = await store.state(at);
+      if (state === "none" || state === "fresh") {
+        this.nextFlueCheckAt = at.getTime() + this.retentionIntervalMs;
+        return;
+      }
+      if (state === "due" && this.running.size > 0) {
+        this.nextFlueCheckAt = at.getTime() + FLUE_BUSY_RETRY_MS;
+        return;
+      }
+      const removed = await store.rotate(at);
+      this.nextFlueCheckAt = at.getTime() + this.retentionIntervalMs;
+      this.logger.info("flue.rotated", { reason: state, filesRemoved: removed.length, inFlight: this.running.size });
+    } catch (error) {
+      this.nextFlueCheckAt = at.getTime() + Math.min(this.retentionIntervalMs, RETENTION_RETRY_MS);
+      this.logger.error("sweep.flue_rotation_failed", { error: describeFailure(error) });
     }
   }
 
@@ -717,13 +817,14 @@ class Worker implements PlatformWorker {
          (select count(*) from jobs where status = 'failed' and updated_at > now() - interval '24 hours')::int as failed_jobs`,
     );
     const row = rows[0]!;
-    return {
+    const reading = {
       queued: row.queued,
       oldestQueuedAgeMs: row.oldest_ms === null ? null : Math.max(0, Math.round(row.oldest_ms)),
       unknownEffects: row.unknown_effects,
       failedJobs: row.failed_jobs,
       inFlight: this.running.size,
     };
+    return { ...reading, alerts: healthAlerts(reading) };
   }
 }
 

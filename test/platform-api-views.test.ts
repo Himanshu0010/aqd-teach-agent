@@ -18,6 +18,8 @@ import {
   agentView,
   bindingItem,
   bindingView,
+  diffManuals,
+  findingsView,
   capturedMessages,
   connectionView,
   effectView,
@@ -79,7 +81,10 @@ test("platformStatus reports what the deployment can do and never throws on a br
     assert.deepEqual(await platformStatus(null, { isOperator: false }), { configured: false, sharedAddress: null, outboundDisabled: false, gmailAvailable: false, narrationAvailable: false, isOperator: false });
   });
   await withEnv({ ...clean, AQD_AGENT_EMAIL_ADDRESS: " Agent@Agents.Example.com ", COMPOSIO_API_KEY: "ck_x_iiiiiiii", OPENAI_API_KEY: "sk-test" }, async () => {
-    assert.deepEqual(await platformStatus(null, { isOperator: true }), { configured: false, sharedAddress: "agent@agents.example.com", outboundDisabled: false, gmailAvailable: true, narrationAvailable: true, isOperator: true });
+    assert.deepEqual(await platformStatus(null, { isOperator: true, isGmailOwner: true }), { configured: false, sharedAddress: "agent@agents.example.com", outboundDisabled: false, gmailAvailable: true, narrationAvailable: true, isOperator: true });
+    // A key alone does not make Gmail available to someone the operator has not approved.
+    assert.equal((await platformStatus(null, { isOperator: true })).gmailAvailable, false);
+    assert.equal((await platformStatus(null, { isOperator: true, isGmailOwner: false })).gmailAvailable, false);
   });
   // Settings that do not parse read as unavailable, not as an error.
   await withEnv({ ...clean, AQD_AGENT_EMAIL_ADDRESS: "not an address", COMPOSIO_API_KEY: "ck_a_jjjjjjjj", COMPOSION_API_KEY: "ck_b_kkkkkkkk", OPENAI_API_KEY: "   " }, async () => {
@@ -235,6 +240,40 @@ test("an approved run shows its version and offers nothing more to approve", { s
   });
 });
 
+test("the binding view says whether a whole group can be a feed and counts recent mail that matched no feed", { skip }, async () => {
+  await withApi(async ({ pool, alice }) => {
+    const agent = await ensurePersonalAgent(pool, alice.user.id);
+    const { skill } = await seedApproved(pool, { agent });
+    const event = (status: string, reason: string | null, address: string, ageDays: number, withAgent = false) =>
+      pool.query(
+        `insert into inbound_events (delivery_key, shared_address, status, content_hash, review_reason, received_at)
+         values ($1, $2, $3, $4, $5, now() - $6 * interval '1 day')`,
+        [randomUUID(), address, status, "0".repeat(64), reason, ageDays],
+      );
+    await event("unassigned", "no_binding", "agent@agents.example.com", 1);
+    await event("unassigned", "no_binding", "agent@agents.example.com", 6);
+    await event("unassigned", "no_binding", "agent@agents.example.com", 8); // Older than a week.
+    await event("unassigned", "enrollment_test", "agent@agents.example.com", 1); // A test message is not a silent drop.
+    await event("unassigned", "no_binding", "other@agents.example.com", 1); // Another address.
+    await event("rejected", "wrong_recipient", "agent@agents.example.com", 1);
+
+    await withEnv({ AQD_AGENT_EMAIL_ADDRESS: "agent@agents.example.com", AQD_TRUSTED_LIST_RELAY_DOMAINS: undefined }, async () => {
+      const view = await bindingView(pool, agent.id, skill.id);
+      assert.equal(view.groupFeeds, false, "no relay is trusted, so a feed is one sender");
+      assert.equal(view.unmatchedRecent, 2);
+    });
+    await withEnv({ AQD_AGENT_EMAIL_ADDRESS: "agent@agents.example.com", AQD_TRUSTED_LIST_RELAY_DOMAINS: "googlegroups.com" }, async () => {
+      assert.equal((await bindingView(pool, agent.id, skill.id)).groupFeeds, true);
+    });
+    await withEnv({ AQD_AGENT_EMAIL_ADDRESS: "agent@agents.example.com", AQD_TRUSTED_LIST_RELAY_DOMAINS: "not a domain" }, async () => {
+      assert.equal((await bindingView(pool, agent.id, skill.id)).groupFeeds, false, "a broken setting reads as no group feeds");
+    });
+    await withEnv({ AQD_AGENT_EMAIL_ADDRESS: undefined }, async () => {
+      assert.equal((await bindingView(pool, agent.id, skill.id)).unmatchedRecent, 0, "with no address there is nothing to count");
+    });
+  });
+});
+
 test("an activation view carries the version's number and the generation", { skip }, async () => {
   await withApi(async ({ pool, alice }) => {
     const agent = await ensurePersonalAgent(pool, alice.user.id);
@@ -276,4 +315,67 @@ test("bindings, imports, effects, and the detail of a skill that is not the agen
     assert.equal((await agentView(pool, agent, { isOperator: false, browserProcedureIds: [] })).counts.browserSkills, 0, "only procedures the caller verified are counted");
     assert.equal(profile.createdAt, agent.createdAt.toISOString());
   });
+});
+
+// ---------------------------------------------------------------------------------------------------------------
+// What the research found, and what a new manual changes
+
+const finding = (id: string, support: number, extra: Partial<{ description: string; evidenceIds: string[] }> = {}) => ({
+  id,
+  description: extra.description ?? `Description of ${id}`,
+  evidenceIds: extra.evidenceIds ?? ["e1", "e2", "e3", "e4"],
+  counterexampleIds: [],
+  support,
+});
+
+test("findingsView merges every batch into patterns, exceptions, gaps and caveats, strongest first, without repeating one", () => {
+  assert.equal(findingsView([]), null, "before any batch there is nothing to show");
+  const view = findingsView([
+    { patterns: [finding("vendor-invoices", 5), finding("statements", 2)], exceptions: [finding("bank-change", 3)], gaps: [], outcomeNotes: ["Most forwards here are inferred, not confirmed."] },
+    { patterns: [finding("vendor-invoices", 5), finding("receipts", 9)], exceptions: [], gaps: [finding("no-examples-of-refunds", 1)], outcomeNotes: ["Most forwards here are inferred, not confirmed.", "Few labelled examples."] },
+  ])!;
+  assert.deepEqual(view.patterns.map((entry) => entry.id), ["receipts", "vendor-invoices", "statements"], "strongest first, the same finding once");
+  assert.deepEqual(view.exceptions.map((entry) => entry.id), ["bank-change"]);
+  assert.deepEqual(view.gaps.map((entry) => entry.id), ["no-examples-of-refunds"]);
+  assert.deepEqual(view.outcomeNotes, ["Most forwards here are inferred, not confirmed.", "Few labelled examples."]);
+  assert.deepEqual(view.patterns[0]!.evidenceIds, ["e1", "e2", "e3"], "at most three example messages per finding");
+  const many = findingsView([{ patterns: Array.from({ length: 30 }, (_, index) => finding(`p${index}`, index)), exceptions: [], gaps: [], outcomeNotes: [] }])!;
+  assert.equal(many.patterns.length, 20, "bounded");
+});
+
+test("diffManuals says which rules and destinations a proposed manual adds, drops and changes against the running one", () => {
+  const rule = (id: string, extra: Record<string, unknown> = {}) => ({ id, priority: 50, all: [{ type: "from_domain" as const, domains: ["vendor.example.com"] }], action: "forward" as const, recipientId: "finance", rationale: "Because.", evidenceIds: [], counterexampleIds: [], support: 0, ...extra });
+  const finance = { id: "finance", address: "finance@example.com", label: "Finance", source: "owner" as const };
+  const current = { version: 2, rules: [rule("keep"), rule("drop"), rule("retarget"), rule("repriority"), rule("reword"), rule("rewire")], recipients: [finance] };
+  const audit = { id: "audit", address: "audit@example.com", label: "Audit", source: "owner" as const };
+  const next = diffManuals(current, {
+    rules: [
+      rule("keep"),
+      rule("new-rule"),
+      rule("retarget", { action: "review", recipientId: undefined }),
+      rule("repriority", { priority: 90 }),
+      rule("reword", { all: [{ type: "from_domain" as const, domains: ["other.example.com"] }] }),
+      rule("rewire", { recipientId: "audit" }),
+    ] as never,
+    recipients: [finance, audit],
+  });
+  assert.equal(next.fromVersion, 2);
+  assert.deepEqual([next.rulesAdded, next.rulesRemoved], [["new-rule"], ["drop"]]);
+  assert.deepEqual(next.rulesChanged, [
+    { id: "retarget", what: ["action", "destination"] },
+    { id: "repriority", what: ["priority"] },
+    { id: "reword", what: ["conditions"] },
+    { id: "rewire", what: ["destination"] },
+  ]);
+  assert.deepEqual([next.destinationsAdded, next.destinationsRemoved, next.destinationsChanged], [["Audit <audit@example.com>"], [], []]);
+  assert.equal(next.unchanged, false);
+
+  // A destination whose address changed moves every rule that forwards to it, and is said once as a destination.
+  const moved = diffManuals({ version: 2, rules: [rule("keep")], recipients: [finance] }, { rules: [rule("keep")] as never, recipients: [{ ...finance, address: "finance+new@example.com" }] });
+  assert.deepEqual(moved.destinationsChanged, ["Finance <finance+new@example.com>"]);
+  assert.deepEqual(moved.rulesChanged, [{ id: "keep", what: ["destination"] }]);
+
+  const same = diffManuals({ version: 1, rules: [rule("keep")], recipients: [finance] }, { rules: [rule("keep")] as never, recipients: [finance] });
+  assert.equal(same.unchanged, true);
+  assert.deepEqual(diffManuals({ version: 1, rules: [rule("keep")], recipients: [finance] }, { rules: [rule("keep")] as never, recipients: [] }).destinationsRemoved, ["Finance <finance@example.com>"]);
 });

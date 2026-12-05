@@ -258,3 +258,23 @@ test("the route accepts POST only and runs on Node", () => {
   for (const method of ["GET", "PUT", "PATCH", "DELETE", "HEAD"]) assert.equal(exported[method], undefined, `${method} is not handled`);
   assert.equal(exported.runtime, "nodejs");
 });
+
+test("an unattributable message whose authentication ended in a transient error is a 503, so the sender retries", { skip }, async () => {
+  const logs: string[] = [];
+  await withRoute(async (pool) => {
+    const feed = await seedFeed(pool, { mode: "live" });
+    const before = await countRows(pool, "select 1 from inbound_events");
+    const temperror = { dkim: [{ domain: "vendor.example.com", result: "temperror" }], spf: null, dmarc: { domain: "vendor.example.com", result: "temperror" } };
+    const mail = feed.mail({ messageId: "<route-temperror@vendor.example.com>", text: "Text that must never reach a log.", auth: temperror });
+
+    const response = await POST(await ingressRequest(ingressBody(mail)));
+    assert.equal(response.status, 503);
+    assert.deepEqual(await json(response), { error: "unavailable" });
+    assert.equal(await countRows(pool, "select 1 from inbound_events"), before);
+
+    const retried = await POST(await ingressRequest(ingressBody(feed.mail({ messageId: "<route-temperror@vendor.example.com>" }))));
+    assert.equal(retried.status, 200);
+    assert.equal((await json(retried)).status, "admitted");
+  }, logs);
+  assert.ok(!logs.join("\n").includes("Text that must never reach a log."), "no mail content reached the log");
+});

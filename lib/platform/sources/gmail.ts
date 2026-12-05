@@ -48,7 +48,7 @@ export class GmailMessageNotFoundError extends Error {
   }
 }
 
-export type GmailConnectionProblem = "not_found" | "wrong_vendor" | "not_active" | "revoked" | "no_mailbox" | "single_user_key";
+export type GmailConnectionProblem = "not_found" | "wrong_vendor" | "not_active" | "revoked" | "no_mailbox" | "single_user_key" | "mailbox_claimed";
 
 /** A connection cannot be read through: it is missing, someone else's, not active, revoked, has no approved mailbox, or the key is shared. */
 export class GmailConnectionError extends Error {
@@ -363,6 +363,27 @@ export async function assertGmailBindable(db: Queryable, exceptConnectionId?: st
   await assertSingleActive(db, exceptConnectionId ?? null);
 }
 
+/**
+ * Before activating a Gmail connection for `agentId` with the mailbox Composio reports: refuses when a connection of any
+ * other agent, revoked or not, already holds that mailbox. The one Composio key keeps its grant after a connection is
+ * revoked, so without this a second person could take over the account the first one connected, simply by finishing a
+ * link while the key still points at it. The first agent to connect a mailbox keeps the claim until an operator clears
+ * it (by removing the mailbox from the old connection row). The same agent may connect it again. Call it under the same
+ * lock as assertGmailBindable. Only a count comes back, so nothing about the other agent is revealed.
+ */
+export async function assertMailboxUnclaimed(db: Queryable, agentId: string, mailbox: string): Promise<void> {
+  const { rows } = await db.query<{ n: number }>(
+    "select count(*)::int as n from connections where vendor = 'composio_connect' and mailbox = $1 and agent_id <> $2",
+    [mailbox.trim().toLowerCase(), agentId],
+  );
+  if (rows[0]!.n > 0) {
+    throw new GmailConnectionError(
+      "mailbox_claimed",
+      "This Gmail account was already connected by someone else on this deployment. Ask the operator to release it before connecting it again.",
+    );
+  }
+}
+
 async function assertSingleActive(db: Queryable, exceptConnectionId: string | null): Promise<void> {
   // Deliberately not scoped to one agent: this is the platform-wide rule. Only a count comes back.
   const { rows } = await db.query<{ n: number }>(
@@ -511,7 +532,7 @@ export async function acquireFromGmail(db: Queryable, input: AcquireFromGmailInp
     }
 
     // 3. Store what is evidence, with outcomes from the owner's forwards.
-    const counters = await store(db, { agentId, runId, sourceId, owner: profile.emailAddress.toLowerCase(), fetched, listed: listed.size, skipped, errored });
+    const counters = await store(db, { agentId, runId, sourceId, fetched, listed: listed.size, skipped, errored });
     return { counters, pages, stoppedBy };
   } catch (error) {
     // A failure that no retry can cure leaves the source unusable; say so.
@@ -561,10 +582,13 @@ async function readableSource(db: Queryable, agentId: string, runId: string, sou
 
 async function store(
   db: Queryable,
-  input: { agentId: string; runId: string; sourceId: string; owner: string; fetched: readonly FetchedGmailMessage[]; listed: number; skipped: number; errored: number },
+  input: { agentId: string; runId: string; sourceId: string; fetched: readonly FetchedGmailMessage[]; listed: number; skipped: number; errored: number },
 ): Promise<GmailCounters> {
-  const { agentId, sourceId, owner, fetched } = input;
-  const ownerSent = (message: FetchedGmailMessage) => message.from === owner || message.labelIds.includes("SENT");
+  const { agentId, sourceId, fetched } = input;
+  // Only Gmail's own SENT label says a message was sent by the owner. A From header equal to the owner's address proves
+  // nothing: anyone can write it, and a forged "Fwd:" with a From of the owner's address and a To of the attacker's would
+  // otherwise make that address look like a destination the owner has used.
+  const ownerSent = (message: FetchedGmailMessage) => message.labelIds.includes("SENT");
 
   // The owner's forwards by thread, earliest first.
   const forwards = new Map<string, { at: number; destination: string | null }[]>();

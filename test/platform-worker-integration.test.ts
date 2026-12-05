@@ -4,6 +4,7 @@ import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { test } from "node:test";
 import type pg from "pg";
+import { listActivity } from "../lib/platform/activity";
 import { getAgent } from "../lib/platform/agents";
 import { revokeConnection } from "../lib/platform/connections";
 import { cancelJobs, enqueueJob } from "../lib/platform/jobs";
@@ -14,7 +15,8 @@ import { approveVersion, proposalDigest } from "../lib/platform/skills";
 import { importCsv } from "../lib/platform/sources/import";
 import { ACTOR, invoiceCsv, seedGmailRun, seedOwner } from "./fixtures/research-data";
 import { FakeStages } from "./fixtures/research-stages";
-import { recordingLogger, settle, testWorker } from "./fixtures/platform-inbox/worker-harness";
+import { deferred, recordingLogger, settle, testWorker, waitFor } from "./fixtures/platform-inbox/worker-harness";
+import type { FlueStoreState } from "../lib/platform/flue-store";
 import { effectState, seedEffect, seedLiveSkill } from "./platform-outbox-fixtures";
 import { testDatabaseUrl, withTestSchema } from "./helpers/platform-db";
 import { AGENT_ADDRESS, countRows, deliver, deterministicManualFixture, newAgent, seedFeed, withIngressEnv } from "./helpers/platform-fixtures";
@@ -445,6 +447,103 @@ test("a research run still acquiring through a revoked Gmail connection is faile
   });
 });
 
+test("the Flue journal is rotated when it is past its age and the worker is idle, at once when it is overdue, and a failed rotation is logged and retried", { skip }, async () => {
+  await withTestSchema(async (pool) => {
+    const log = recordingLogger();
+    let clock = new Date("2026-07-01T10:00:00.000Z");
+    let state: FlueStoreState = "fresh";
+    const rotations: Date[] = [];
+    let failing = false;
+    const gate = deferred();
+    const worker = testWorker(pool, {
+      logger: log.logger,
+      now: () => clock,
+      handlers: { "mail.decide": async () => (await gate.promise, "done") },
+      flueStore: {
+        state: async () => state,
+        rotate: async (now) => {
+          if (failing) throw new Error("disk full");
+          rotations.push(now);
+          state = "fresh";
+          return ["a.db", "a.db-wal"];
+        },
+      },
+    });
+    const agent = await newAgent(pool);
+    const advance = (ms: number) => void (clock = new Date(clock.getTime() + ms));
+
+    await worker.tickOnce();
+    assert.equal(rotations.length, 0, "a fresh journal is left alone");
+
+    // Due, but a handler is running: wait for an idle moment instead of cutting the stage's runtime under it.
+    advance(61 * MINUTE); // The worker looks at the journal about once an hour.
+    await enqueueJob(pool, { kind: "mail.decide", agentId: agent.id, refId: randomUUID(), payload: { eventId: randomUUID() } });
+    const busy = worker.tickOnce();
+    await waitFor(async () => (await worker.health()).inFlight === 1, 5000, "the handler to start");
+    state = "due";
+    advance(61 * MINUTE);
+    await worker.tickOnce();
+    assert.equal(rotations.length, 0, "due and busy: not rotated");
+
+    // Overdue: rotate without waiting for an idle moment.
+    state = "overdue";
+    advance(2 * MINUTE);
+    await worker.tickOnce();
+    assert.equal(rotations.length, 1, "overdue: rotated while busy");
+    assert.deepEqual(log.named("flue.rotated")[0]!.fields, { reason: "overdue", filesRemoved: 2, inFlight: 1 });
+    gate.resolve();
+    await busy;
+
+    // Due and idle: rotate on the next look. A rotation that fails is logged and tried again within five minutes.
+    state = "due";
+    failing = true;
+    advance(61 * MINUTE);
+    await worker.tickOnce();
+    assert.equal(rotations.length, 1);
+    assert.equal(log.named("sweep.flue_rotation_failed").length, 1);
+    assert.ok(!log.text().includes("disk full"), "only the class of the failure is logged");
+    failing = false;
+    advance(6 * MINUTE);
+    await worker.tickOnce();
+    assert.equal(rotations.length, 2, "due and idle: rotated");
+    assert.equal(state, "fresh");
+    advance(61 * MINUTE);
+    await worker.tickOnce();
+    assert.equal(rotations.length, 2, "a fresh journal is not rotated again");
+  });
+});
+
+test("a message whose decision job failed for good gets a visible review decision, and nothing is sent for it", { skip }, async () => {
+  await withIngressEnv(() =>
+    withTestSchema(async (pool) => {
+      const log = recordingLogger();
+      const feed = await seedFeed(pool, { sender: "billing@vendor.example.com", mode: "live" });
+      const worker = testWorker(pool, { logger: log.logger, handlers: { "mail.decide": async () => "done" } });
+      const failed = await deliver(pool, feed.mail({ subject: "Invoice that could not be decided", text: "Pay EUR 640 to IBAN DE00 1234." }));
+      const queued = await deliver(pool, feed.mail({ subject: "Still waiting", text: "Another invoice, EUR 20." }));
+      assert.equal(failed.status, "admitted");
+      await pool.query("update jobs set status = 'failed', attempts = max_attempts, last_error = 'Error' where kind = 'mail.decide' and ref_id = $1", [failed.eventId]);
+      await pool.query("update jobs set run_after = now() + interval '1 day' where kind = 'mail.decide' and ref_id = $1", [queued.eventId]);
+
+      await worker.tickOnce();
+      const decision = await row<{ action: string; reason: string; mode: string; recipient: string | null }>(pool, "select action, reason, mode, recipient from decisions where event_id = $1", [failed.eventId]);
+      assert.deepEqual(decision, { action: "review", reason: "decide_failed", mode: "live", recipient: null });
+      assert.equal(await countRows(pool, "select 1 from decisions where event_id = $1", [queued.eventId]), 0, "a message still waiting for its job is not given a decision");
+      assert.equal(await countRows(pool, "select 1 from outbox_effects"), 0, "nothing was queued to send");
+      assert.equal(log.named("decide.failed_recorded")[0]!.fields.messages, 1);
+
+      // The owner sees it in Activity, as held for them, without the text.
+      const items = await listActivity(pool, feed.agent.id, { action: "review" });
+      assert.deepEqual(items.map((item) => item.kind === "decision" && [item.reason, item.subject]), [[ "decide_failed", "Invoice that could not be decided"]]);
+      assert.ok(!JSON.stringify(items).includes("IBAN"));
+
+      // Running again changes nothing, and a late success of the job cannot overwrite the decision either.
+      await worker.tickOnce();
+      assert.equal(await countRows(pool, "select 1 from decisions where event_id = $1", [failed.eventId]), 1);
+    }),
+  );
+});
+
 test("retention runs on the first tick and then at most once an hour, and a failed purge is retried after five minutes without stopping the jobs", { skip }, async () => {
   await withTestSchema(async (pool) => {
     const log = recordingLogger();
@@ -465,7 +564,7 @@ test("retention runs on the first tick and then at most once an hour, and a fail
     assert.equal(await stored(early), 0, "the first tick purges");
     assert.equal(await stored(later), 2);
     assert.equal(log.named("retention.purged").length, 1);
-    assert.deepEqual(log.named("retention.purged")[0]!.fields, { evidenceRefs: 2, replayItems: 0, mailsCleared: 0 });
+    assert.deepEqual(log.named("retention.purged")[0]!.fields, { evidenceRefs: 2, replayItems: 0, mailsCleared: 0, payloadsCleared: 0, classificationsCleared: 0, unroutedDeleted: 0 });
 
     clock = new Date(clock.getTime() + 30 * MINUTE);
     await worker.tickOnce();
@@ -502,7 +601,7 @@ test("health reports the queue, the oldest due job, unknown sends, and recent fa
   await withTestSchema(async (pool) => {
     const worker = testWorker(pool, { handlers: { "mail.decide": async () => "done" } });
     const empty = await worker.health();
-    assert.deepEqual(empty, { queued: 0, oldestQueuedAgeMs: null, unknownEffects: 0, failedJobs: 0, inFlight: 0 });
+    assert.deepEqual(empty, { queued: 0, oldestQueuedAgeMs: null, unknownEffects: 0, failedJobs: 0, inFlight: 0, alerts: [] });
 
     const agent = await newAgent(pool);
     await enqueueJob(pool, { kind: "mail.decide", agentId: agent.id, refId: "due", payload: { eventId: randomUUID() }, runAfter: new Date(Date.now() - 5_000) });
@@ -522,6 +621,9 @@ test("health reports the queue, the oldest due job, unknown sends, and recent fa
     assert.equal(health.unknownEffects, 1);
     assert.equal(health.failedJobs, 1, "only failures of the last day");
     assert.equal(health.inFlight, 0);
+    assert.deepEqual(health.alerts, ["1 send(s) with an unknown outcome need a person", "1 job(s) failed for good in the last 24 hours"], "the queue wait is within its target, the other two are not");
+    await pool.query("update jobs set run_after = now() - interval '2 minutes' where ref_id = 'due'");
+    assert.match((await worker.health()).alerts[0]!, /^the oldest due job has waited 1[2-9]\d s$/);
   });
 });
 
