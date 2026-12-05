@@ -1,0 +1,19 @@
+From: "Vendor Billing" <billing@vendor.example.com>
+To: finance-team@example.org
+Subject: Invoice INV-1009
+Date: Wed, 08 Apr 2026 08:30:00 +0000
+Message-ID: <inv-1009@vendor.example.com>
+MIME-Version: 1.0
+Content-Type: multipart/mixed; boundary="fixture-mixed"
+
+--fixture-mixed
+Content-Type: text/plain; charset=utf-8
+
+See attached.
+--fixture-mixed
+Content-Type: application/pdf; name="invoice-1009.pdf"
+Content-Disposition: attachment; filename="invoice-1009.pdf"
+Content-Transfer-Encoding: base64
+
+JVBERi0xLjQKJSBzeW50aGV0aWMgZml4dHVyZSBhdHRhY2htZW50CiUlRU9GCg==
+--fixture-mixed--

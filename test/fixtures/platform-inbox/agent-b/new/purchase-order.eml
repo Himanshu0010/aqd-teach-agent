@@ -1,0 +1,9 @@
+From: "Supplies Orders" <orders@supplies.example.net>
+To: purchasing@b-corp.example.net
+Subject: Purchase order PO-5521 confirmation
+Date: Thu, 02 Apr 2026 09:00:00 +0000
+Message-ID: <po-5521@supplies.example.net>
+MIME-Version: 1.0
+Content-Type: text/plain; charset=utf-8
+
+Your purchase order PO-5521 is confirmed. Total: EUR 980.00. Delivery within 5 working days.
