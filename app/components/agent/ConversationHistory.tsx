@@ -82,13 +82,16 @@ export default function ConversationHistory({ refreshKey = 0 }: { refreshKey?: n
 
   async function loadMore() {
     if (!data?.next) return;
+    // A page that was asked for before the owner searched again (or before the log was read afresh) belongs to the old list:
+    // adding it to the new one would mix two searches and hand "Load more" a cursor from the wrong list.
+    const mine = sequence.current;
     setLoadingMore(true);
     setError(undefined);
     try {
       const response = await api<TurnsResponse>(`/api/agent/turns?${turnsQuery(applied, data.next)}`);
-      setData((current) => (current ? { items: [...current.items, ...response.items], next: response.next } : response));
+      if (mine === sequence.current) setData((current) => (current ? { items: [...current.items, ...response.items], next: response.next } : response));
     } catch (caught) {
-      setError(errorMessage(caught, "Could not load more."));
+      if (mine === sequence.current) setError(errorMessage(caught, "Could not load more."));
     } finally {
       setLoadingMore(false);
     }

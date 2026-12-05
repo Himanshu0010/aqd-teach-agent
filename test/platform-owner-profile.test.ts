@@ -206,6 +206,31 @@ test("a review's profile value is refused, not kept pending, when it holds what 
   });
 });
 
+test("a review's profile value that only what the owner was shown held is refused, even when it is too short to be copied wording", { skip }, async () => {
+  await withTestSchema(async (pool) => {
+    const agent = await newAgent(pool);
+    const context = "Which team handles payroll mail? Choices: Accounts Payable, Human Resources. Times below are in Asia/Dubai. Reply in English or Arabic?";
+    const turn = await recordOwnerTurn(pool, { agentId: agent.id, channel: "dashboard", kind: "answers", ownerText: "Human Resources\nArabic\nI am in Dubai", contextText: context });
+    const review = (key: string, value: string) => setProfileField(pool, { agentId: agent.id, key, value, source: "review", turnId: turn.id });
+    // Said only on the page: a team name, a language, a zone's city. None is four words, so the copied-wording check cannot see them.
+    await assert.rejects(review("organisation", "Accounts Payable"), refusedWith("not_own_words"), "a name the owner never said");
+    await assert.rejects(review("language", "English"), refusedWith("not_own_words"), "a language the owner did not choose");
+    await assert.rejects(review("role", "Payroll"), refusedWith("not_own_words"));
+    assert.equal((await getProfileFields(pool, agent.id)).length, 0);
+    // Said by the owner, in this turn: kept, whether or not the page also held it.
+    await review("organisation", "Human Resources");
+    await review("language", "Arabic");
+    await review("timezone", "Asia/Dubai");
+    assert.deepEqual((await getProfileFields(pool, agent.id)).map((field) => [field.key, field.value]), [["organisation", "Human Resources"], ["timezone", "Asia/Dubai"], ["language", "Arabic"]]);
+    // A zone whose city the owner never named is only what the page said.
+    const other = await recordOwnerTurn(pool, { agentId: agent.id, channel: "dashboard", kind: "answers", ownerText: "Yes", contextText: "Times below are in Europe/Paris." });
+    await assert.rejects(setProfileField(pool, { agentId: agent.id, key: "timezone", value: "Europe/Paris", source: "review", turnId: other.id }), refusedWith("not_own_words"));
+    // A turn with nothing shown (a goal, a WhatsApp message) has nothing to copy from.
+    const said = await recordOwnerTurn(pool, { agentId: agent.id, channel: "whatsapp", kind: "message", ownerText: "Call me Dana, I work at Initech" });
+    await setProfileField(pool, { agentId: agent.id, key: "address_as", value: "Dana", source: "review", turnId: said.id });
+  });
+});
+
 test("the owner's zone is their time zone, else the deployment's default", { skip }, async () => {
   await withTestSchema(async (pool) => {
     const agent = await newAgent(pool);

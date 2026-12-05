@@ -83,7 +83,10 @@ test("004 applies on top of 001 to 003, keeps every row that was there, and is r
       await rejectsWith(pool.query("insert into jobs (kind, agent_id, ref_id) values ('memory.review', $1, 'early') returning id", [agentId]), { code: "23514", constraint: "jobs_kind_check" });
       await rejectsWith(pool.query("select * from owner_turns"), { code: "42P01" });
 
-      assert.deepEqual(await migrate(pool), ["004_personal_layer"]);
+      // Everything after 001 to 003 is applied, 004 first. Not a list of names: a later pull request adds 005 and this stays true.
+      const applied = await migrate(pool);
+      assert.equal(applied[0], "004_personal_layer");
+      assert.deepEqual(applied, migrations.slice(3).map((migration) => migration.name));
       assert.deepEqual(await migrate(pool), [], "applied once");
       assert.deepEqual((await pool.query("select name from platform_migrations order by name")).rows.map((row) => row.name), migrations.map((migration) => migration.name));
 

@@ -240,6 +240,7 @@ Retention (`lib/platform/retention.ts`, existing hourly sweep):
 - `owner_turns` older than `AQD_OWNER_TURN_RETENTION_DAYS` (default 180) are deleted. The summary keeps the gist.
 - `owner_notices` older than 90 days are deleted.
 - `email_challenges` past expiry are deleted.
+- The `result` of settled `memory_review` and `owner_summary` stage attempts, once their job is over and they are 7 days old, is replaced by an empty one valid for the stage's schema (`clearOwnerStageResults`). It is the model's rewording of the owner's words (the whole summary), and the attempt row would otherwise keep a second copy past the turns' retention and past a forget. `OwnerPurgeCounts` counts them as `ownerStageResults`.
 
 ## Module layout
 
@@ -264,13 +265,16 @@ lib/platform/owner/
                    (joiners, direction marks and variation selectors are dropped, so Arabic, Persian and emoji text passes),
                    and text aimed at the agent ("ignore previous instructions", "system prompt", "you must now..."). The
                    message names the rule and never echoes the text. scrub replaces each secret span with `[removed]`, drops
-                   lone surrogates, NUL and hidden characters, and is idempotent. Ported from clerk src/memory and
-                   src/summary/text.ts; every pattern is linear.
+                   lone surrogates, NUL and hidden characters, and is idempotent (it runs until nothing is left to take out: removing
+                   one secret can uncover another). A card is searched for among the digit groups, not judged as a whole run, so an
+                   expiry beside it (`4111 1111 1111 1111 12/26`) or a short number before it does not hide it. Ported from clerk
+                   src/memory and src/summary/text.ts; every pattern is linear.
   own-words.ts     ownWordsCheck(db, agentId, text, {turnId?, phone?}) → 'ok' | 'pending' (and ownWordsChecker, which reads
                    the turns once for a batch): an email, link or phone number in `text` that does not appear in the owner's
                    own words (owner_text of OWN_WORDS_KINDS turns after forgot_at, the account phone, the verified notify
                    email) makes it pending; so does copying two or more four-word phrases from the turn's context_text that
-                   the owner did not also say. Links compared without scheme and www.; phones by their last 8 digits.
+                   the owner did not also say. Links compared without scheme and www.; phones by their last 8 digits. An address or link counts
+                   as written only as a whole: `smith@gmail.com` is not in `john.smith@gmail.com`, nor `evil.test` in `notevil.test`.
                    Linear-time regexes (a 100k-character paste must not stall). Another agent's words and turns never help.
   turns.ts         recordOwnerTurn(db, {agentId, channel, kind, skillId?, runId?, ownerText, contextText?, replyText?}) →
                    OwnerTurn (scrubbed and cut to its column; a skill or run that is not the agent's is stored as null);
@@ -393,7 +397,7 @@ PR A registers both stages everywhere the shared stage registries list them, so 
    As built (`profile.ts`):
    - The bounds are per key as in the table, counted in characters (an emoji is one, as the database counts it). A value is one clean line: `cleanText`, then `refusalFor`, then the key's shape. A refusal's message never repeats the value.
    - `setProfileField(db, {agentId, key, value, source, turnId?, phone?})` is the one setter. Replacing is in place: one row per key. The same value written again keeps who wrote it and when, unless it is a dashboard write, which is the owner's word and becomes the source.
-   - For `source 'review'` the setter holds the value to the same gates as memory, and refuses (it never keeps pending, because a profile value is used directly): the turn must be one of this owner's (`not_own_words`), must not have begun before `forgot_at` (`forgotten`), and the value must pass `ownWordsCheck` against that turn (`not_own_words`). PR B's review calls this setter and logs the `ProfileError` code.
+   - For `source 'review'` the setter holds the value to the same gates as memory, and refuses (it never keeps pending, because a profile value is used directly): the turn must be one of this owner's (`not_own_words`), must not have begun before `forgot_at` (`forgotten`), and the value must pass `ownWordsCheck` against that turn (`not_own_words`), with `shownOnly` set: a value (for a zone, its city) that only the turn's `context_text` held and the owner never said is refused even when it is too short to be copied wording. The checks and the write run in one transaction under `select ... for no key update` on the agent's row, so a forget (which updates that row) waits for a write in flight, and a write that starts after it reads the new `forgot_at`. PR B's review calls this setter and logs the `ProfileError` code.
    - `updateProfileFromDashboard(db, agentId, {key: value | null})` validates every value first, applies sets and clears in one transaction together with one `profile` turn whose words are the new values (`Call me: Sam`, `Role: cleared`), and links each value to that turn. Saving what is already saved records no turn.
    - `ProfileError.code` is one of `unknown_key`, `empty`, `too_long`, `refused`, `invalid_timezone`, `invalid_language`, `invalid_setting`, `email_unverified`, `forgotten`, `not_own_words`. The owner API answers every one with 400 `invalid_request` and its message.
 5. **Owner settings.** Notify channel, quiet hours, weekend days and daily cap. Notify email verification comes in PR D. Until then, choosing `email` without a verified address is refused with a clear message.
@@ -414,7 +418,7 @@ PR A registers both stages everywhere the shared stage registries list them, so 
 
    As built (`context.ts`):
    - `purpose` is `'whatsapp'`, `'interpret'` or `'synthesis'`; the summary is read always but rendered for `'whatsapp'` only.
-   - Pending memory entries are never read. A summary written before `forgot_at` is not read.
+   - Pending memory entries are never read. A summary is read only when it was written after `forgot_at` and also covers a turn after it (`upto_at`): one being written while the owner forgot lands after the forget but is made of turns from before it.
    - An entry is rendered as one line (whitespace collapsed), so it can never open a section of its own or fake the header.
    - Over the cap, the oldest notes go first ("(N older notes left out to keep this short)"), then the oldest earlier skills ("(N earlier skills left out to keep this short)"), then the end of the summary; the profile and preferences stay. The result never passes 12,000 characters.
    - A `skill_recalls` row that does not parse as `SkillRecall` (`contracts.ts`: the allowlisted record PR B writes) is left out, never repaired. `SkillRecall` is defined in PR A so PR B writes exactly what A reads.
@@ -561,7 +565,7 @@ PR A registers both stages everywhere the shared stage registries list them, so 
   - `MEMORY` lists the active entries, numbered, and keeps that numbering for a day in `owner_settings` or a small kv row. With nothing saved, it replies "I don't have anything saved about you yet.".
   - `FORGET <n>` removes entry n. When the list has changed since it was shown, the reply says so.
   - `FORGET ALL` asks for the same message again within 2 minutes (`owner_settings.forget_requested_at`). The second message:
-    - clears memory, profile fields, summaries and owner turns;
+    - clears memory, profile fields, summaries and owner turns, and the results of the agent's memory-review and summary stage attempts (`clearOwnerStageResults(db, {agentId})` in `retention.ts`);
     - cancels the owner's reminders;
     - sets `personal_agents.forgot_at`;
     - replies with what was cleared.

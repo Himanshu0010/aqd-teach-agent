@@ -105,6 +105,10 @@ export type OwnWordsReference = {
   said: Set<string>;
   /** The four-word phrases of what the agent had shown them in the turn. */
   read: Set<string>;
+  /** Their own words as one run of single-spaced words with a space at each end, to find a run of words in whole. */
+  saidRun: string;
+  /** The same for what the agent had shown them in the turn. */
+  readRun: string;
 };
 
 /** Builds the reference from the owner's words, what they were shown, and the handles that are theirs without their saying so. */
@@ -119,7 +123,24 @@ export function buildReference(input: { ownWords: readonly string[]; shown?: str
     links: new Set(mine.links),
     said: phrasesOf(own),
     read: phrasesOf(input.shown ?? ""),
+    saidRun: wordRun(own),
+    readRun: wordRun(input.shown ?? ""),
   };
+}
+
+/** The words of a text as one run, " a b c ", so that `includes(" b c ")` finds those words and never part of a word. */
+const wordRun = (text: string): string => ` ${wordsOf(text).join(" ")} `;
+
+/**
+ * Whether the words of `text` are in what the agent showed the owner and nowhere in what the owner said: something the agent
+ * put in front of them, not something they told it. A short value (a name, a team, a language) is not four words long, so the
+ * copied-phrases check cannot see it come from the page.
+ */
+function onlyShown(reference: OwnWordsReference, text: string): boolean {
+  const words = wordsOf(text);
+  if (words.length === 0) return false;
+  const run = ` ${words.join(" ")} `;
+  return reference.readRun.includes(run) && !reference.saidRun.includes(run);
 }
 
 /** A character that can be part of an address or a host name. */
@@ -142,8 +163,11 @@ function writtenWhole(text: string, handle: string): boolean {
   return false;
 }
 
-/** Whether a text holds a handle or copied wording that is not the owner's own, judged against a reference. */
-export function judgeText(reference: OwnWordsReference, text: string): OwnWordsVerdict {
+/**
+ * Whether a text holds a handle or copied wording that is not the owner's own, judged against a reference. With `shownOnly`, a
+ * text that is nothing but words the agent showed them (and they never said) is not theirs either.
+ */
+export function judgeText(reference: OwnWordsReference, text: string, options: { shownOnly?: string } = {}): OwnWordsVerdict {
   const found = handlesIn(text);
   const numbers = phonesIn(text);
   const foreign =
@@ -156,12 +180,13 @@ export function judgeText(reference: OwnWordsReference, text: string): OwnWordsV
     let copied = 0;
     for (const phrase of wanted) if (!reference.said.has(phrase) && reference.read.has(phrase) && ++copied >= COPIED_PHRASES) return "pending";
   }
+  if (options.shownOnly !== undefined && onlyShown(reference, options.shownOnly)) return "pending";
   return "ok";
 }
 
 /** True when a text has anything that needs comparing, so a plain sentence never costs a database read. Wording is only compared when there is a turn to compare it with. */
-function needsReference(text: string, withTurn: boolean): boolean {
-  if (withTurn && phrasesOf(text).size >= COPIED_PHRASES) return true;
+function needsReference(text: string, withTurn: boolean, shownOnly: string | undefined): boolean {
+  if (withTurn && (shownOnly !== undefined || phrasesOf(text).size >= COPIED_PHRASES)) return true;
   const found = handlesIn(text);
   return found.emails.length > 0 || found.links.length > 0 || phonesIn(text).length > 0;
 }
@@ -177,6 +202,12 @@ export type OwnWordsOptions = {
   turnId?: string;
   /** The phone number of the owner's account (their sign-in number): it is theirs without their saying so in a turn. */
   phone?: string;
+  /**
+   * With `turnId`: a text, usually the value itself, that must also not be only words the agent showed the owner in that turn
+   * (its `context_text`) and that they never said. For a value that is used directly, such as a profile value, where "pending"
+   * is not an option and one that only the page held is not the owner's.
+   */
+  shownOnly?: string;
 };
 
 type TurnRow = { owner_text: string };
@@ -232,9 +263,9 @@ async function loadReference(db: Queryable, agentId: string, options: OwnWordsOp
 export function ownWordsChecker(db: Queryable, agentId: string, options: OwnWordsOptions = {}): (text: string) => Promise<OwnWordsVerdict> {
   let reference: Promise<OwnWordsReference> | undefined;
   return async (text) => {
-    if (!needsReference(text, options.turnId !== undefined)) return "ok";
+    if (!needsReference(text, options.turnId !== undefined, options.shownOnly)) return "ok";
     reference ??= loadReference(db, agentId, options);
-    return judgeText(await reference, text);
+    return judgeText(await reference, text, options.shownOnly === undefined ? {} : { shownOnly: options.shownOnly });
   };
 }
 

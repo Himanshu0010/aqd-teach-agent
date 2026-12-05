@@ -149,7 +149,8 @@ export type SetProfileFieldInput = {
   source: ProfileSource;
   /**
    * The turn the value came from. Required for `source: 'review'`, which refuses a turn that began before the owner's last
-   * forget and a value the owner never wrote in their own words (it does not keep it pending: a profile value is used directly).
+   * forget and a value the owner never wrote in their own words: an address, link or number of someone else's, wording copied from
+   * what they were shown, or a value that only what they were shown held (it does not keep it pending: a profile value is used directly).
    */
   turnId?: string;
   /** The owner's account phone, which counts as theirs without their saying so (for the own-words check of a review). */
@@ -182,7 +183,9 @@ export async function setProfileField(db: Queryable, input: SetProfileFieldInput
     );
     if (!rows[0]) throw new ProfileError("not_own_words", "A profile value from a review needs a turn of this owner.");
     if (rows[0].stale) throw new ProfileError("forgotten", "That was said before the owner asked to be forgotten, so it is not kept.");
-    if ((await ownWordsCheck(tx, input.agentId, value, { turnId, ...(input.phone === undefined ? {} : { phone: input.phone }) })) !== "ok") {
+    // A zone is the owner's when they named its city ("Dubai" for Asia/Dubai), so that is what must not come only from the page.
+    const named = key === "timezone" ? (value.split("/").pop() ?? value).replace(/_/g, " ") : value;
+    if ((await ownWordsCheck(tx, input.agentId, value, { turnId, shownOnly: named, ...(input.phone === undefined ? {} : { phone: input.phone }) })) !== "ok") {
       throw new ProfileError("not_own_words", `${PROFILE_LABELS[key]} has an address, link or number, or wording, that the owner did not write themselves, so it is not kept.`);
     }
     return upsertField(tx, input.agentId, key, value, "review", turnId);

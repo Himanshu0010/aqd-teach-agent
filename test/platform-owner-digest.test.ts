@@ -341,6 +341,19 @@ test("a digest fits its channel: 1,500 characters for WhatsApp and 4,000 for ema
   assert.ok(worst.length <= 1500);
 });
 
+test("when nothing but a cut is left, the cut never falls in the middle of an emoji", () => {
+  // Eighty skills waiting on the owner: no detail is left to drop, so the text itself is cut. Whatever the alignment, the cut
+  // must not leave half of an emoji (a lone surrogate, a broken character on the owner's phone).
+  for (let pad = 0; pad < 4; pad++) {
+    const waiting = Array.from({ length: 80 }, (_, i) => ({ id: randomUUID(), title: `${"x".repeat(pad)}${i % 10}😀😀😀`, state: "needs_answers" as const }));
+    for (const channel of ["whatsapp", "email"] as const) {
+      const { body } = renderDigest(factsOf({ skills: [], waiting }), { ...options, channel });
+      assert.ok(body.length <= DIGEST_LIMITS[channel], `${channel} ${pad}: ${body.length}`);
+      assert.ok(body.isWellFormed(), `${channel} with ${pad} padding ends in half an emoji`);
+    }
+  }
+});
+
 test("the digest reads a reason through the Activity tab's own formatter, and shows an unknown code as written", () => {
   const unknown = factsOf({ skills: [skillFacts({ review: [{ at: "2026-11-10T10:05:00.000Z", local: "Tue 14:05", mode: "live", subject: "S", senderDomain: "v.test", reason: "something_new:x" }], reviewCount: 1 })] });
   assert.ok(renderDigest(unknown, options).body.includes('"S" from v.test, Tue 14:05: something_new:x'));

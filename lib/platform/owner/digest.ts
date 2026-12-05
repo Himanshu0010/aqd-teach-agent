@@ -10,7 +10,7 @@
 import { describeReason } from "../../../app/components/agent/format";
 import type { ActivationMode } from "../contracts";
 import type { Queryable } from "../db";
-import { scrub } from "./refusals";
+import { cutText, scrub } from "./refusals";
 import { formatLocalBrief } from "./time";
 import { ownerZone } from "./profile";
 
@@ -301,6 +301,7 @@ export function renderDigest(facts: DigestFacts, options: RenderDigestOptions): 
       if (body.length <= limit) break search;
     }
   }
-  if (body.length > limit) body = `${body.slice(0, limit - 1).trimEnd()}…`;
+  // cutText never ends in half an emoji: a lone surrogate in a message to the owner is a broken character on their phone.
+  if (body.length > limit) body = cutText(body, limit);
   return { subject, body, quiet };
 }

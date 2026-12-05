@@ -35,8 +35,17 @@ const PAYLOADS: Payloads = {
   "schedule.run": () => ({ scheduleId: randomUUID(), occurrence: new Date().toISOString() }),
   "notice.send": () => ({ noticeId: randomUUID() }),
 };
-/** The personal layer's kinds: no handler is wired for them by default, so a worker that is not given one must leave their jobs queued. */
+/**
+ * The personal layer's kinds. Which of them the default wiring has a handler for depends on which pull requests have landed, so a
+ * test of "no handler, so it stays queued" takes the handler out itself (`withoutHandlers`) instead of counting on there being none.
+ */
 const PERSONAL_KINDS: readonly JobKind[] = ["memory.review", "summary.roll", "schedule.run", "notice.send"];
+
+/** Handlers for a test worker that has none for `kinds` whatever the default wiring holds (an explicit undefined replaces a default), plus the given ones. */
+const withoutHandlers = (kinds: readonly JobKind[], handlers: Partial<Record<JobKind, JobHandler>> = {}): Partial<Record<JobKind, JobHandler | undefined>> => ({
+  ...Object.fromEntries(kinds.map((kind) => [kind, undefined])),
+  ...handlers,
+});
 
 /** Queues one job of `kind` for the agent (a payload valid for the kind, unless one is given). */
 async function enqueue(pool: pg.Pool, agentId: string, kind: JobKind, options: { payload?: Record<string, unknown>; maxAttempts?: number; runAfter?: Date } = {}): Promise<Job> {
@@ -96,8 +105,8 @@ test("a kind with no handler stays queued: never leased, never failed, and it ru
     for (const kind of PERSONAL_KINDS) waiting.set(kind, await enqueue(pool, agent.id, kind));
     const decision = await enqueue(pool, agent.id, "mail.decide");
 
-    // The default wiring has no handler for these kinds, however many ticks go by.
-    const worker = testWorker(pool, { handlers: { "mail.decide": done } });
+    // A worker with no handler for these kinds leaves them, however many ticks go by.
+    const worker = testWorker(pool, { handlers: withoutHandlers(PERSONAL_KINDS, { "mail.decide": done }) });
     assert.deepEqual(await worker.tickOnce(), { leased: 1, done: 1, retried: 0, failed: 0, lost: 0, released: 0 });
     for (let tick = 0; tick < 3; tick++) assert.deepEqual(await worker.tickOnce(), { leased: 0, done: 0, retried: 0, failed: 0, lost: 0, released: 0 });
     assert.equal((await jobRow(pool, decision.id)).status, "done", "the kinds it can run still run");
@@ -114,7 +123,7 @@ test("a kind with no handler stays queued: never leased, never failed, and it ru
 
     // A worker that has a handler for one of them runs that one and still leaves the rest.
     const ran: string[] = [];
-    const capable = testWorker(pool, { handlers: { "memory.review": async (job) => (ran.push(job.id), "done") } });
+    const capable = testWorker(pool, { handlers: withoutHandlers(PERSONAL_KINDS, { "memory.review": async (job) => (ran.push(job.id), "done") }) });
     assert.deepEqual(await capable.tickOnce(), { leased: 1, done: 1, retried: 0, failed: 0, lost: 0, released: 0 });
     assert.deepEqual(ran, [waiting.get("memory.review")!.id]);
     assert.equal((await jobRow(pool, waiting.get("memory.review")!.id)).status, "done");
