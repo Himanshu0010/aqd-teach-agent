@@ -84,7 +84,8 @@ agents/platform/
   classify-mail.ts     'platform-classify-mail'
   evidence-reviewer.ts subagent template (defineSubagent), mounted only when attached and enabled
 workers/email-ingress/
-  wrangler.jsonc, src/index.ts, src/signing.ts (byte-identical algorithm to lib/platform/mail/signing.ts), test/
+  wrangler.jsonc, src/index.ts (runtime wiring), src/handlers.ts (handleEmail, handleFetch), src/message.ts (header parsing, send validation, MIME building),
+  src/signing.ts (byte-identical copy of lib/platform/mail/signing.ts, asserted by a root test), src/types.ts, test/, README.md
 app/api/agent/...      owner-scoped APIs (below)
 app/api/platform/ingress/email/route.ts   public, signed
 app/components/agent/  personal agent home UI
@@ -164,7 +165,7 @@ Shared by `workers/email-ingress/src/signing.ts` and `lib/platform/mail/signing.
 - Headers: `x-aqd-key-id`, `x-aqd-timestamp` (unix seconds), `x-aqd-signature` = lowercase hex `HMAC-SHA256(secret, canonical)`.
 - `canonical` = `${METHOD}\n${pathname}\n${timestamp}\n${keyId}\n${sha256hex(rawBody)}`.
 - Verifier: constant-time compare, key id must match, `|now − timestamp| ≤ 300`, body ≤ 1 MiB. Verify before JSON parsing.
-- `POST /api/platform/ingress/email` body (JSON): `{ v: 1, envelope: { from, to }, receivedAt, rawSize, rawSha256, raw: base64 | null, truncated: boolean, cfAuthenticationResults: string | null }`. The Worker reads at most 512 KiB of raw MIME. Over the cap it sends `raw: null, truncated: true` and the app records a review reason.
+- `POST /api/platform/ingress/email` body (JSON): `{ v: 1, envelope: { from, to }, receivedAt, rawSize, rawSha256, raw: base64 | null, truncated: boolean, cfAuthenticationResults: string | null }`. The Worker reads at most 512 KiB of raw MIME. Over the cap it sends `raw: null, truncated: true` and the app records a review reason. `rawSize` and `rawSha256` always describe the whole message (the Worker drains and hashes the rest of the stream), and `cfAuthenticationResults` is the first `Authentication-Results` field read in order from the raw headers, since `Headers.get` joins repeated fields; it is `null` when there is none.
 - App responses: `200 { status: 'admitted' | 'duplicate' | 'unassigned' | 'contested' | 'rejected', eventId }` only after the transaction commits. `401` bad signature. `400` malformed body. `5xx` transient. The Worker throws on any non-2xx except 400/401 so Cloudflare returns a temporary SMTP failure and the sender retries. On 400/401 it calls `message.setReject()` with a short reason.
 - Delivery key: `sha256(source_identity + '\n' + normalized Message-ID)`, or a content fingerprint (from, to, subject, date, first 4 KiB of text) when Message-ID is missing. A repeat key with the same `content_hash` → `duplicate`. Same key with different content → `duplicate_conflict` and review. Because `inbound_events.delivery_key` is unique, the conflicting copy is stored under `sha256(delivery key + '\n' + content_hash)`, so a retry of that copy dedups the same way.
 - Worker `/send` (outbound): `POST /send`, same signing scheme with the send credential, body `{ v: 1, effectKey, from, to, subject, text }`. The Worker builds a `text/plain; charset=utf-8` MIME message with header `X-AQD-Effect: <effectKey>` and sends through `env.SEND_EMAIL`. Response `200 { accepted: true, messageId }` or `4xx/5xx { accepted: false, error }`.
@@ -209,6 +210,18 @@ Template id `evidence-reviewer`, version 1. Defined once with `defineSubagent` i
 | `replay.fresh` | skill version | Fresh simulation on holdout, read-only. |
 
 Leases are 60 s with heartbeat. A lease is identified by the job id, the lease owner, and the attempt number (`attempts` counts leases), and `heartbeat`, `completeJob`, and `failJob` take the job exactly as `leaseJobs` returned it, so a handler left over from an expired lease cannot extend or settle a later lease of the same job, even one held by the same worker. Expired leases return to the queue with backoff for replay-safe work. `outbox.send` is never retried automatically after an attempt reached `started` without a proven rejection; it becomes `unknown` and needs an operator.
+
+### Outbound mail (`lib/platform/outbox.ts`, `lib/platform/transport/`)
+
+`outbox_effects.payload` is `{ from, to, subject, text }` (the wire fields `v` and `effectKey` may also be present and must then match), and `payload_hash = digestOf(payload)`. `handleOutboxSend(pool, job, { transport })` runs in two short transactions around the transport call:
+
+1. **Tx A.** Lock the effect (scoped to the job's agent). Anything but `pending` is left alone, except `authorized` with a `started` attempt: that is a crash (or a second concurrent run) after the send began, so the attempt and the effect become `unknown` and nothing is sent. For a `pending` effect, a shared lock on the stop control and a `FOR UPDATE` lock on the activation row serialize against `setOutboundDisabled` and `setActivation`; then it checks the global stop, then the activation (generation, version, `live`, recipient allowed), then the payload hash and shape, then reserves one unit of `send_counters` with a single conditional upsert. A failed policy check ends the effect `suppressed`; a wrong record (hash, shape, recipient) ends it `failed`. Otherwise the effect becomes `authorized` and an attempt is inserted as `started`. Every outcome is audited with a reason code and never with mail content.
+2. **Send** through `MailTransport.send(message, signal)` under a deadline (default 45 s). A throw, a hang, or a malformed answer is `unknown`.
+3. **Tx B.** `accepted` → attempt `accepted` with the provider message id, effect `sent`. `rejected` and permanent → `failed`. `rejected` and not permanent (the transport proved nothing was accepted) → the cap unit is released, the effect returns to `pending`, and the job is re-queued with backoff (`failed` instead when the job has no attempts left or its lease was lost). `unknown` → attempt and effect `unknown`. If a second run already marked the effect `unknown`, the first run's definite answer replaces that guess.
+
+`resolveUnknownEffect(db, agentId, effectId, 'sent' | 'not_sent', actor)` settles an `unknown` effect after an operator checked: `sent` records it, `not_sent` leaves it `failed` and releases the cap unit. A manual resend is a separate action.
+
+Transports return `accepted`, `rejected` (with `permanent`), or `unknown`, and return `rejected` only when they can prove nothing was accepted. `cloudflare-worker` signs `POST` with the send credential: `200 {accepted: true}` is accepted, a 4xx with `{accepted: false}` is a permanent rejection, and a timeout, network error, 5xx, or anything else is unknown. `cloudflare-rest` calls `POST /accounts/{id}/email/sending/send` with the effect key as `X-AQD-Effect`: 200 is accepted (a hard bounce or suppressed recipient is a permanent rejection), 400/401/403/404 are permanent rejections, 409 and 429 are non-permanent rejections, and everything else is unknown. `fake` records sends and plays scripted outcomes.
 
 ## Owner APIs
 
