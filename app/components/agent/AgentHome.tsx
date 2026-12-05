@@ -8,17 +8,18 @@ import ConnectionsTab from "./ConnectionsTab";
 import PlatformNotice from "./PlatformNotice";
 import SkillsTab from "./SkillsTab";
 import SubagentsTab from "./SubagentsTab";
+import YouTab from "./YouTab";
 import { attentionActivityFilters, type ActivityFilters, type Attention } from "./format";
 import type { Catalog } from "./useAgentCatalog";
 import type { WhatsAppRunSummary } from "@/lib/run-feed";
 import type { ProcedureSummary } from "@/lib/types";
 import styles from "./agent.module.css";
 
-export type AgentTab = "skills" | "subagents" | "connections" | "activity";
+export type AgentTab = "skills" | "subagents" | "connections" | "activity" | "you";
 /** Where to open the home: a tab, and for the activity tab the filters to start with. */
 export type HomeTarget = { tab: AgentTab; activity?: Partial<ActivityFilters> };
 
-/** The signed-in home: "Your agent", its numbers, and the Skills, Subagents, Connections and Activity tabs. */
+/** The signed-in home: "Your agent", its numbers, and the Skills, Subagents, Connections, Activity and You tabs. */
 export default function AgentHome({
   catalog,
   onReloadCatalog,
@@ -56,6 +57,7 @@ export default function AgentHome({
     { id: "subagents", label: "Subagents", count: ready ? catalog.agent.counts.subagents : undefined },
     { id: "connections", label: "Connections", count: ready ? catalog.agent.counts.connections : undefined },
     { id: "activity", label: "Activity" },
+    { id: "you", label: "You" },
   ];
 
   function attention(targetTab: Attention["target"], key: Attention["key"]) {
@@ -102,6 +104,7 @@ export default function AgentHome({
         {tab === "subagents" && (unconfigured ? <PlatformNotice what="Subagents" /> : <SubagentsTab skills={skillChoices} onChanged={onReloadCatalog} />)}
         {tab === "connections" && (unconfigured ? <PlatformNotice what="Connections" /> : <ConnectionsTab onChanged={onReloadCatalog} />)}
         {tab === "activity" && (unconfigured ? <PlatformNotice what="Activity" /> : <ActivityTab key={activity.key} skills={skillChoices} initialFilters={activity.filters} onChanged={onReloadCatalog} />)}
+        {tab === "you" && (unconfigured ? <PlatformNotice what="Your profile" /> : <YouTab />)}
       </div>
     </div>
   );

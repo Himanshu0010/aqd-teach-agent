@@ -8,17 +8,24 @@ import type {
   DecisionAction,
   EffectStatus,
   GoalBrief,
+  NotifyChannel,
   ObservedOutcome,
+  OwnerChannel,
+  OwnerTurnKind,
   Predicate,
+  ProfileKey,
   Question,
   Recipient,
   ResearchStatus,
   Rule,
   SubagentStageName,
+  Weekday,
 } from "@/lib/platform/contracts";
 import type {
   ConnectionView,
   EmailSkillDetail,
+  OwnerSettingsView,
+  ProfileFieldView,
   ResearchSourceView,
   ResearchView,
   SkillStage,
@@ -919,4 +926,157 @@ export const NO_SPEECH_TEXT = "We could not hear anything in that recording. Try
 /** Why a transcript cannot be used, or null when it has words: a silent or inaudible recording comes back blank. */
 export function transcriptProblem(transcript: string | null | undefined): string | null {
   return typeof transcript === "string" && transcript.trim() !== "" ? null : NO_SPEECH_TEXT;
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// You: the profile, the notification settings, and the conversation log
+
+/** The profile fields in the order the form shows them, with what each is called, what it is for, and an example. */
+export const PROFILE_FIELDS: readonly { key: ProfileKey; label: string; hint: string; placeholder: string }[] = [
+  { key: "address_as", label: "What to call you", hint: "How the agent addresses you.", placeholder: "Sam" },
+  { key: "organisation", label: "Organisation", hint: "Where you work.", placeholder: "Acme Trading" },
+  { key: "role", label: "Role", hint: "What you do there.", placeholder: "Finance manager" },
+  { key: "timezone", label: "Time zone", hint: "A city or region name, such as Asia/Dubai. An offset like GMT+4 is not accepted: it ignores daylight saving.", placeholder: "Asia/Dubai" },
+  { key: "language", label: "Language", hint: "The language the agent answers you in.", placeholder: "English" },
+  { key: "working_hours", label: "Working hours", hint: "When you are usually at work.", placeholder: "Sun to Thu, 9 to 6" },
+  { key: "reply_style", label: "How you like replies", hint: "For example short, or detailed.", placeholder: "Short and plain" },
+];
+
+/** Where a profile value came from, in words the owner recognises. */
+export function profileSourceText(source: ProfileFieldView["source"]): string {
+  return source === "dashboard" ? "You typed this here" : "The agent picked this up from something you told it";
+}
+
+export type ProfileDrafts = Partial<Record<ProfileKey, string>>;
+
+/** The drafts the form starts from: every field that is set, with its value. */
+export function profileDraftsOf(fields: readonly Pick<ProfileFieldView, "key" | "value">[]): ProfileDrafts {
+  return Object.fromEntries(fields.map((field) => [field.key, field.value]));
+}
+
+/**
+ * What the owner changed: each key whose draft differs from what is saved. A new value sets it, and a blank draft of a
+ * field that is set clears it (null). Keys left alone are not sent.
+ */
+export function profileChanges(fields: readonly Pick<ProfileFieldView, "key" | "value">[], drafts: Readonly<ProfileDrafts>): Partial<Record<ProfileKey, string | null>> {
+  const saved = new Map(fields.map((field) => [field.key, field.value] as const));
+  const changes: Partial<Record<ProfileKey, string | null>> = {};
+  for (const { key } of PROFILE_FIELDS) {
+    const draft = (drafts[key] ?? "").trim();
+    const current = saved.get(key);
+    if (draft === "") {
+      if (current !== undefined) changes[key] = null;
+    } else if (draft !== current) {
+      changes[key] = draft;
+    }
+  }
+  return changes;
+}
+
+/** What is wrong with a draft before it is sent, per key: too long, or a time zone given as an offset. The server checks the rest. */
+export function profileProblems(drafts: Readonly<ProfileDrafts>, limits: Readonly<Record<ProfileKey, number>>): Partial<Record<ProfileKey, string>> {
+  const problems: Partial<Record<ProfileKey, string>> = {};
+  for (const { key } of PROFILE_FIELDS) {
+    const value = (drafts[key] ?? "").trim();
+    if (Array.from(value).length > limits[key]) problems[key] = `At most ${limits[key]} characters.`;
+    else if (key === "timezone" && value !== "" && !/^[A-Za-z][A-Za-z0-9_+-]*(?:\/[A-Za-z0-9_+-]+)+$|^(?:UTC|GMT)$/i.test(value)) {
+      problems[key] = "Use a city or region name such as Asia/Dubai, not an offset like GMT+4.";
+    }
+  }
+  return problems;
+}
+
+export const NOTIFY_CHANNELS: readonly { value: NotifyChannel; label: string }[] = [
+  { value: "whatsapp", label: "WhatsApp" },
+  { value: "email", label: "Email" },
+  { value: "none", label: "Nowhere: only tell me when I ask" },
+];
+
+export const WEEKDAY_CHOICES: readonly { value: Weekday; label: string }[] = [
+  { value: "mon", label: "Mon" },
+  { value: "tue", label: "Tue" },
+  { value: "wed", label: "Wed" },
+  { value: "thu", label: "Thu" },
+  { value: "fri", label: "Fri" },
+  { value: "sat", label: "Sat" },
+  { value: "sun", label: "Sun" },
+];
+
+/** 1260 is "21:00": the value of a time input. */
+export function minutesToTime(minutes: number): string {
+  const clamped = Math.min(Math.max(Math.trunc(minutes), 0), 1439);
+  return `${String(Math.floor(clamped / 60)).padStart(2, "0")}:${String(clamped % 60).padStart(2, "0")}`;
+}
+
+/** "21:00" is 1260; null when it is not a time of day. */
+export function timeToMinutes(time: string): number | null {
+  const match = /^(\d{2}):(\d{2})$/.exec(time);
+  if (!match) return null;
+  const hours = Number(match[1]);
+  const minutes = Number(match[2]);
+  return hours <= 23 && minutes <= 59 ? hours * 60 + minutes : null;
+}
+
+/** "21:00 to 09:00", or a sentence when the two are the same (no quiet hours). */
+export function quietHoursText(start: number, end: number): string {
+  return start === end ? "No quiet hours" : `${minutesToTime(start)} to ${minutesToTime(end)}`;
+}
+
+export type SettingsDraft = { notifyChannel: NotifyChannel; quietStart: string; quietEnd: string; weekend: Weekday[]; dailyCap: string };
+
+export function settingsDraftOf(settings: OwnerSettingsView): SettingsDraft {
+  return {
+    notifyChannel: settings.notifyChannel,
+    quietStart: minutesToTime(settings.quietStart),
+    quietEnd: minutesToTime(settings.quietEnd),
+    weekend: [...settings.weekend],
+    dailyCap: String(settings.dailyCap),
+  };
+}
+
+/** What is wrong with the settings before they are sent, or null. Choosing email needs a verified address. */
+export function settingsProblem(draft: SettingsDraft, settings: Pick<OwnerSettingsView, "notifyEmailVerified" | "maxDailyCap">): string | null {
+  if (timeToMinutes(draft.quietStart) === null || timeToMinutes(draft.quietEnd) === null) return "Give the quiet hours as times of day.";
+  if (!/^\d{1,2}$/.test(draft.dailyCap.trim()) || Number(draft.dailyCap) > settings.maxDailyCap) return `The most messages a day must be a whole number from 0 to ${settings.maxDailyCap}.`;
+  if (draft.notifyChannel === "email" && !settings.notifyEmailVerified) return "Email needs an address you have verified, and there is no way to verify one yet. Choose WhatsApp or nowhere.";
+  return null;
+}
+
+/** The settings that differ from what is saved, as the PATCH body wants them; empty when nothing changed. */
+export function settingsChanges(settings: OwnerSettingsView, draft: SettingsDraft): Partial<{ notifyChannel: NotifyChannel; quietStart: number; quietEnd: number; weekend: Weekday[]; dailyCap: number }> {
+  const changes: ReturnType<typeof settingsChanges> = {};
+  if (draft.notifyChannel !== settings.notifyChannel) changes.notifyChannel = draft.notifyChannel;
+  const start = timeToMinutes(draft.quietStart);
+  const end = timeToMinutes(draft.quietEnd);
+  if (start !== null && start !== settings.quietStart) changes.quietStart = start;
+  if (end !== null && end !== settings.quietEnd) changes.quietEnd = end;
+  const order = WEEKDAY_CHOICES.map((choice) => choice.value);
+  const weekend = order.filter((day) => draft.weekend.includes(day));
+  if (weekend.join() !== order.filter((day) => settings.weekend.includes(day)).join()) changes.weekend = weekend;
+  const cap = Number(draft.dailyCap);
+  if (Number.isInteger(cap) && cap !== settings.dailyCap) changes.dailyCap = cap;
+  return changes;
+}
+
+/** What each kind of turn is called in the history. */
+export const TURN_KIND_TEXT: Record<OwnerTurnKind, string> = {
+  goal: "What you asked for",
+  answers: "Your answers",
+  approval: "Approval",
+  activation: "Start or pause",
+  message: "Message",
+  memory: "Memory note",
+  profile: "About you",
+  reminder: "Reminder",
+};
+
+export const TURN_CHANNEL_TEXT: Record<OwnerChannel, string> = { dashboard: "Dashboard", whatsapp: "WhatsApp" };
+
+/** The query string for the turns route: empty parts are left out. */
+export function turnsQuery(search: string, before?: string | null, limit = 30): string {
+  const params = new URLSearchParams();
+  if (search.trim() !== "") params.set("q", search.trim());
+  if (before) params.set("before", before);
+  params.set("limit", String(limit));
+  return params.toString();
 }

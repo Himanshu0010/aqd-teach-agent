@@ -157,6 +157,7 @@ fieldset.fieldGroup { border: 0; margin: 0; padding: 0; min-width: 0; }
 .checkRow input { margin-top: .3em; }
 .checkRow small { display: block; color: var(--muted); font-size: 12px; }
 .actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.dayList { grid-auto-flow: column; justify-content: start; gap: 6px 16px; overflow-x: auto; }
 .stack { display: grid; gap: 14px; min-width: 0; }
 
 /* Switch */
@@ -204,6 +205,14 @@ fieldset.fieldGroup { border: 0; margin: 0; padding: 0; min-width: 0; }
 .activityTime { color: var(--muted); font-size: 12px; white-space: nowrap; }
 .activityActions { grid-column: 1 / -1; display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
 .loadMore { display: flex; justify-content: center; padding: 14px; border-top: 1px solid var(--line); }
+
+/* You: the conversation history */
+.turnText, .turnReply { margin: 0; white-space: pre-line; overflow-wrap: anywhere; }
+.turnReply { color: var(--muted); font-size: 13px; }
+.turnContext { color: var(--muted); font-size: 13px; }
+.turnContext summary { cursor: pointer; }
+.turnContext p { margin: 4px 0 0; white-space: pre-line; overflow-wrap: anywhere; }
+.historySearch { padding: 14px 18px; border-bottom: 1px solid var(--line); }
 
 .spinner { display: inline-block; flex: 0 0 18px; width: 18px; height: 18px; border: 2px solid var(--accent-soft); border-top-color: var(--accent); border-radius: 50%; animation: spin .85s linear infinite; }
 @keyframes spin { to { transform: rotate(360deg); } }
