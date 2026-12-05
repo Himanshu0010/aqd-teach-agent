@@ -16,7 +16,7 @@ import { enqueueJob } from "../jobs";
 import { carriesEnrollmentCode } from "./enrollment-capture";
 import { parseMime } from "./mime";
 import { verifyRequest, type VerifyFailure, type VerifyResult } from "./signing";
-import { contentHash, deliveryKey, sourceCandidates, type SourceOptions } from "./source";
+import { authenticationIsInconclusive, contentHash, deliveryKey, sourceCandidates, type SourceOptions } from "./source";
 
 /** The path the Email Worker posts to; the signature covers it. */
 export const INGRESS_PATH = "/api/platform/ingress/email";
@@ -26,6 +26,15 @@ export const MAX_INGRESS_BODY_BYTES = 1024 * 1024;
 /** Stands in for the source in the delivery key of mail that authenticated as nothing. */
 const UNVERIFIED_SOURCE = "unverified";
 const MAX_STORE_ATTEMPTS = 3;
+
+/**
+ * A message could not be attributed because a DKIM, SPF or DMARC check ended in a transient error (`temperror`). Nothing
+ * was stored. The caller must answer with a temporary failure, so the sender redelivers once the check can complete,
+ * instead of the message being acknowledged as unassigned and lost.
+ */
+export class InconclusiveAuthenticationError extends Error {
+  override name = "InconclusiveAuthenticationError";
+}
 
 /** The credentials or the shared address the ingress needs are not configured, so the platform cannot take mail. */
 export class IngressNotConfiguredError extends Error {
@@ -152,7 +161,8 @@ export async function admit(db: Queryable, body: IngressBody, options: AdmitOpti
     rawSize: body.rawSize,
   });
   const candidates = sourceCandidates(mail, body.envelope, options.source);
-  const stored = await inTransaction(db, (tx) => routeAndStore(tx, { sharedAddress, mail, candidates, receivedAt: body.receivedAt }));
+  const inconclusive = authenticationIsInconclusive(mail, options.source);
+  const stored = await inTransaction(db, (tx) => routeAndStore(tx, { sharedAddress, mail, candidates, receivedAt: body.receivedAt, inconclusive }));
   return { ok: true, status: stored.status, eventId: stored.eventId };
 }
 
@@ -216,10 +226,10 @@ function headerSection(head: string | null | undefined): Uint8Array {
 // ---------------------------------------------------------------------------------------------------------------
 // Routing
 
-type RouteInput = { sharedAddress: string; mail: NormalizedMail; candidates: string[]; receivedAt: string };
+type RouteInput = { sharedAddress: string; mail: NormalizedMail; candidates: string[]; receivedAt: string; inconclusive: boolean };
 
 async function routeAndStore(tx: Queryable, input: RouteInput): Promise<Stored> {
-  const { sharedAddress, mail, candidates, receivedAt } = input;
+  const { sharedAddress, mail, candidates, receivedAt, inconclusive } = input;
   const base: EventBase = { sharedAddress, messageId: mail.messageId, contentHash: contentHash(mail), receivedAt };
   const resolution = await resolveBinding(tx, sharedAddress, candidates);
 
@@ -254,6 +264,9 @@ async function routeAndStore(tx: Queryable, input: RouteInput): Promise<Stored> 
     return stored;
   }
 
+  // No feed claimed the message. When a check ended in a transient error, a feed it belongs to may be the very thing the
+  // missing verdict would have shown, so ask the sender to try again. Storing it as unassigned would lose it for good.
+  if (inconclusive) throw new InconclusiveAuthenticationError("A DKIM, SPF, or DMARC check ended in a transient error.");
   const identity = candidates[0] ?? null;
   const key = deliveryKey(identity ?? UNVERIFIED_SOURCE, mail);
   if (resolution.status === "contested") {
@@ -261,7 +274,9 @@ async function routeAndStore(tx: Queryable, input: RouteInput): Promise<Stored> 
   }
   // No binding. A message that carries the enrollment code of a real skill is a captured test message and keeps its mail
   // so the owner can enroll its feed; anything else, including a made-up code, keeps metadata only.
-  const captured = await carriesEnrollmentCode(tx, `${mail.subject}\n${mail.text}`);
+  // Only the body counts: a DKIM body hash covers the text, while a Subject can be placed above the signed one by anyone
+  // holding a genuine signed message from that sender.
+  const captured = await carriesEnrollmentCode(tx, mail.text);
   return storeEvent(tx, {
     ...unrouted(key, "unassigned", base),
     sourceIdentity: identity,

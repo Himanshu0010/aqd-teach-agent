@@ -159,18 +159,17 @@ test("handleEmail refuses a message past the drain limit without calling the app
   assert.ok(message.reads <= MAX_DRAIN_BYTES / megabyte.byteLength + 3, "reading stopped near the limit instead of running to the end");
 });
 
-test("handleEmail rejects the message with a short reason when the app answers 400 or 401", async () => {
+test("handleEmail temp-fails, without a permanent rejection, when the app answers 400 or 401 because that can only be configuration drift", async () => {
   for (const status of [400, 401]) {
     const message = inbound(rawMail());
     const { deps } = makeDeps(status);
-    assert.equal(await handleEmail(message, makeEnv(), deps), "rejected", String(status));
-    assert.equal(message.rejections.length, 1);
-    assert.ok(message.rejections[0]!.length > 0 && message.rejections[0]!.length <= 60, message.rejections[0]);
+    await assert.rejects(handleEmail(message, makeEnv(), deps), new RegExp(`answered ${status}`), String(status));
+    assert.deepEqual(message.rejections, [], `${status} must not bounce the sender`);
   }
 });
 
 test("handleEmail throws, without rejecting, for every other answer so Cloudflare temp-fails the SMTP transaction", async () => {
-  for (const status of [500, 502, 503, 504, 429, 403, 404, 408, 302]) {
+  for (const status of [400, 401, 500, 502, 503, 504, 429, 403, 404, 408, 302]) {
     const message = inbound(rawMail());
     const { deps } = makeDeps(status);
     await assert.rejects(handleEmail(message, makeEnv(), deps), /answered \d+/, String(status));

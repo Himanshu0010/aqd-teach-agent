@@ -8,6 +8,7 @@ import {
   admitInbound,
   INGRESS_PATH,
   IngressNotConfiguredError,
+  InconclusiveAuthenticationError,
   MAX_INGRESS_BODY_BYTES,
   parseIngressBody,
   verifyIngress,
@@ -295,32 +296,108 @@ test("a test message carrying an enrollment code keeps its mail and its best aut
     const code = enrollmentCode(seed.agent.id, seed.skill.id);
 
     // DKIM and DMARC for the From domain, and SPF for a different envelope sender: the From identity is the best one.
-    const inSubject = await deliver(
+    const inText = await deliver(
       pool,
       inboundMail({
         from: "lead@example.net",
         envelopeFrom: "bounce@mail.example.net",
-        subject: `Enroll me ${code}`,
+        text: `Please enroll this feed.\n${code}`,
         auth: { dkim: [{ domain: "example.net" }], dmarc: { domain: "example.net" }, spf: { domain: "mail.example.net", mailfrom: "bounce@mail.example.net" } },
       }),
     );
-    assert.equal(inSubject.status, "unassigned");
-    const subjectRow = await eventRow(pool, inSubject.eventId);
-    assert.equal(subjectRow.source_identity, "sender:lead@example.net");
-    assert.match(subjectRow.mail?.subject ?? "", new RegExp(code));
-    assert.equal(subjectRow.agent_id, null);
-    assert.equal(subjectRow.review_reason, "enrollment_test");
+    assert.equal(inText.status, "unassigned");
+    const textRow = await eventRow(pool, inText.eventId);
+    assert.equal(textRow.source_identity, "sender:lead@example.net");
+    assert.match(textRow.mail?.text ?? "", new RegExp(code));
+    assert.equal(textRow.agent_id, null);
+    assert.equal(textRow.review_reason, "enrollment_test");
     assert.equal((await decideJobs(pool)).length, 0);
 
-    // The code in the text counts too, in any letter case.
-    const inText = await deliver(pool, inboundMail({ from: "lead@example.net", text: `Please enroll this feed.\n${code.toUpperCase()}` }));
-    assert.equal(inText.status, "unassigned");
-    assert.match((await eventRow(pool, inText.eventId)).mail?.text ?? "", /enroll this feed/);
+    // In any letter case.
+    const upper = await deliver(pool, inboundMail({ from: "lead@example.net", text: `Please enroll this feed.\n${code.toUpperCase()}` }));
+    assert.equal(upper.status, "unassigned");
+    assert.match((await eventRow(pool, upper.eventId)).mail?.text ?? "", /enroll this feed/);
+
+    // The Subject does not count. A signature covers the body, while a Subject can be placed above a signed one by anyone
+    // holding a genuine signed message from that sender, so a code there proves nothing about who sent it.
+    const inSubject = await deliver(pool, inboundMail({ from: "lead@example.net", subject: `Enroll me ${code}`, text: "Please enroll this feed." }));
+    assert.equal(inSubject.status, "unassigned");
+    const subjectRow = await eventRow(pool, inSubject.eventId);
+    assert.equal(subjectRow.mail, null, "a code in the subject alone keeps no mail");
+    assert.equal(subjectRow.review_reason, "no_binding");
 
     // The recorded event is what enrollBinding enrolls from.
-    const binding = await enrollBinding(pool, { agentId: seed.agent.id, skillId: seed.skill.id, eventId: inSubject.eventId }, "owner:test");
+    const binding = await enrollBinding(pool, { agentId: seed.agent.id, skillId: seed.skill.id, eventId: inText.eventId }, "owner:test");
     assert.equal(binding.sourceIdentity, "sender:lead@example.net");
     assert.equal(binding.sharedAddress, AGENT_ADDRESS);
+  });
+});
+
+test("a replayed signed message with a second Subject cannot enroll the signer's feed", { skip }, async () => {
+  await inSchema(async (pool) => {
+    const attacker = await seedApproved(pool);
+    const code = enrollmentCode(attacker.agent.id, attacker.skill.id);
+    // The attacker holds a message billing@vendor.example.com really signed, and sends it from their own server with their
+    // code in a Subject placed above the signed one. DKIM and DMARC pass for the vendor's domain; SPF passes for the attacker's.
+    const replay = inboundMail({
+      from: "billing@vendor.example.com",
+      envelopeFrom: "mallory@attacker.example.net",
+      subject: `aqd-enroll-${code.slice("aqd-enroll-".length)}`,
+      text: "Invoice INV-9 attached.",
+      headers: [["Subject", "Invoice INV-9"]],
+      auth: { dkim: [{ domain: "vendor.example.com" }], dmarc: { domain: "vendor.example.com" }, spf: { domain: "attacker.example.net", mailfrom: "mallory@attacker.example.net" } },
+    });
+    const delivered = await deliver(pool, replay);
+    assert.equal(delivered.status, "unassigned");
+    const row = await eventRow(pool, delivered.eventId);
+    assert.equal(row.mail, null, "a code in a Subject keeps nothing, so there is nothing to enroll from");
+    await assert.rejects(enrollBinding(pool, { agentId: attacker.agent.id, skillId: attacker.skill.id, eventId: delivered.eventId }, "owner:mallory"), EnrollmentProofError);
+
+    // Even with the code in the text, the duplicated header leaves the message malformed, so the vendor's From is not offered:
+    // the best the attacker gets is the identity of their own envelope sender.
+    const withText = inboundMail({
+      from: "billing@vendor.example.com",
+      envelopeFrom: "mallory@attacker.example.net",
+      subject: "aqd-enroll-0",
+      text: `Invoice INV-9 attached. ${code}`,
+      headers: [["Subject", "Invoice INV-9"]],
+      auth: { dkim: [{ domain: "vendor.example.com" }], dmarc: { domain: "vendor.example.com" }, spf: { domain: "attacker.example.net", mailfrom: "mallory@attacker.example.net" } },
+    });
+    const second = await deliver(pool, withText);
+    const secondRow = await eventRow(pool, second.eventId);
+    assert.equal(secondRow.source_identity, "sender:mallory@attacker.example.net");
+    assert.notEqual(secondRow.source_identity, "sender:billing@vendor.example.com");
+  });
+});
+
+test("mail no feed claims because a check ended in a transient error is not stored, so the sender retries and the retry is admitted", { skip }, async () => {
+  await inSchema(async (pool) => {
+    const feed = await seedFeed(pool, { sender: "billing@vendor.example.com", mode: "live" });
+    const temperror = { dkim: [{ domain: "vendor.example.com", result: "temperror" }], spf: { domain: "vendor.example.com", result: "temperror", mailfrom: "billing@vendor.example.com" }, dmarc: { domain: "vendor.example.com", result: "temperror" } };
+    const message = { messageId: "<retry-1@vendor.example.com>" };
+
+    const before = await countRows(pool, "select 1 from inbound_events");
+    const first = feed.mail({ ...message, auth: temperror });
+    await assert.rejects(deliver(pool, first), InconclusiveAuthenticationError);
+    assert.equal(await countRows(pool, "select 1 from inbound_events"), before, "nothing was recorded, so nothing is lost");
+    assert.equal((await decideJobs(pool)).length, 0);
+
+    // Only the DMARC lookup failed: the feed enrolled by From does not match, and the message must not be dropped either.
+    const dmarcOnly = feed.mail({ ...message, auth: { dkim: [{ domain: "vendor.example.com" }], spf: null, dmarc: { domain: "vendor.example.com", result: "temperror" } } });
+    await assert.rejects(deliver(pool, dmarcOnly), InconclusiveAuthenticationError);
+
+    // The sender's redelivery authenticates and is admitted to the feed.
+    const retried = await deliver(pool, feed.mail(message));
+    assert.equal(retried.status, "admitted");
+    assert.equal((await decideJobs(pool)).length, 1);
+
+    // A verdict that is final, a failure, is not retried: that message is simply not from the feed.
+    const failed = await deliver(pool, feed.mail({ messageId: "<failed-1@vendor.example.com>", auth: { dkim: [{ domain: "vendor.example.com", result: "fail" }], spf: null, dmarc: { domain: "vendor.example.com", result: "fail" } } }));
+    assert.equal(failed.status, "unassigned");
+
+    // A transient error from an issuer nobody trusts says nothing: it is not a reason to hold the delivery.
+    const unknown = await deliver(pool, inboundMail({ from: "someone@elsewhere.example.net", auth: { issuer: "mx.other.example", dkim: [{ domain: "elsewhere.example.net", result: "temperror" }], spf: null, dmarc: null } }));
+    assert.equal(unknown.status, "unassigned");
   });
 });
 
@@ -328,7 +405,7 @@ test("a test message that failed authentication keeps its mail but names no iden
   await inSchema(async (pool) => {
     const seed = await seedApproved(pool);
     const code = enrollmentCode(seed.agent.id, seed.skill.id);
-    const delivered = await deliver(pool, inboundMail({ from: "lead@example.net", subject: `Enroll ${code}`, auth: null }));
+    const delivered = await deliver(pool, inboundMail({ from: "lead@example.net", text: `Enroll ${code}`, auth: null }));
     assert.equal(delivered.status, "unassigned");
     const row = await eventRow(pool, delivered.eventId);
     assert.equal(row.source_identity, null);
@@ -397,7 +474,7 @@ test("a real code keeps the mail whoever sent it, and what is kept is what enrol
 test("an enrolled feed wins over a message that carries an enrollment code", { skip }, async () => {
   await inSchema(async (pool) => {
     const feed = await seedFeed(pool);
-    const delivered = await deliver(pool, feed.mail({ subject: `Re: ${enrollmentCode(feed.agent.id, feed.skill.id)}` }));
+    const delivered = await deliver(pool, feed.mail({ text: `Re: ${enrollmentCode(feed.agent.id, feed.skill.id)}` }));
     assert.equal(delivered.status, "admitted");
     assert.equal((await eventRow(pool, delivered.eventId)).agent_id, feed.agent.id);
   });

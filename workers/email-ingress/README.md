@@ -15,7 +15,7 @@ The wire formats and the signing scheme are in [docs/platform/ARCHITECTURE.md](.
 
 - Reads `message.raw` once. The first 512 KiB is kept; every byte is hashed (SHA-256, streamed with the runtime's `DigestStream`) and counted, so `rawSize` and `rawSha256` describe the whole message. A larger message goes as `raw: null, truncated: true`. A message past 64 MiB is refused with `setReject`.
 - `cfAuthenticationResults` is the **first** `Authentication-Results` field, read in order from the raw headers. It is not `message.headers.get(...)`: Cloudflare's docs warn that `Headers` joins repeated fields, so there is no telling where Cloudflare's field ends. `null` means the message had none.
-- The app answers `2xx`: done. `400` or `401`: `message.setReject(...)` with a short reason (a permanent SMTP failure, so check the credential before a rotation). Anything else, or a network error: the handler **throws**, and Cloudflare answers the sender with a temporary SMTP failure so it retries. The app deduplicates redeliveries.
+- The app answers `2xx`: done. Anything else, including `400` and `401`, or a network error: the handler **throws**, and Cloudflare answers the sender with a temporary SMTP failure so it retries. The app deduplicates redeliveries. A `400` or `401` can only mean the Worker and the app disagree (a secret or key id changed on one side, a clock past the 5 minute window, a version mismatch), never a fault of the sender, so it must not bounce real mail while you fix the configuration. Only a message over the Worker's own size limit is rejected permanently (`message.setReject(...)`).
 
 **Outbound (`handleFetch`)**
 

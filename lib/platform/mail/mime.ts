@@ -69,8 +69,9 @@ export async function parseMime(raw: string | Uint8Array, opts: ParseMimeOptions
   const sender = soleSender(email);
   const from = { address: cleanAddress(sender?.address), name: clip(cleanLine(sender?.name ?? ""), MAX_DISPLAY_NAME) };
   // Nothing to parse is only malformed when something was expected; a truncated delivery arrives with no raw at all.
-  const malformed = bytes.byteLength === 0 ? !envelope.truncated : from.address === "";
+  const malformed = bytes.byteLength === 0 ? !envelope.truncated : from.address === "" || hasDuplicatedSingleton(email);
   const authSource = explicitAuth !== undefined ? explicitAuth : firstHeaderValue(email, "authentication-results");
+  const body = bodyText(email);
 
   return {
     messageId: messageId(email.messageId),
@@ -80,7 +81,7 @@ export async function parseMime(raw: string | Uint8Array, opts: ParseMimeOptions
     replyTo: addressList(email.replyTo)[0] ?? null,
     subject: clip(cleanLine(email.subject ?? ""), MAX_SUBJECT),
     date: isoDate(email.date),
-    text: bodyText(email),
+    text: body.text,
     attachments: email.attachments.slice(0, MAX_ATTACHMENTS).map((attachment) => ({
       filename: attachment.filename === null ? null : clip(cleanLine(attachment.filename), MAX_FILENAME) || null,
       mimeType: clip(cleanLine(attachment.mimeType).toLowerCase(), MAX_MIME_TYPE) || "application/octet-stream",
@@ -89,6 +90,9 @@ export async function parseMime(raw: string | Uint8Array, opts: ParseMimeOptions
     headers: allowlistedHeaders(email),
     authResults: authResultsFrom(authSource ?? null),
     ...envelope,
+    // A body cut at MAX_TEXT counts as truncated: a review rule or a classifier looking for a phrase past the cut would
+    // never see it, so the message must not be decided (or forwarded as if whole) on the part that was read.
+    truncated: envelope.truncated || body.clipped,
     malformed,
   };
 }
@@ -159,10 +163,12 @@ function clip(value: string, max: number): string {
   return last >= 0xd800 && last <= 0xdbff ? cut.slice(0, -1) : cut;
 }
 
-function bodyText(email: Email): string {
+/** The text policy and the model read, and whether it was cut at MAX_TEXT (so something past the cut was never read). */
+function bodyText(email: Email): { text: string; clipped: boolean } {
   const plain = cleanText(email.text ?? "");
   const text = plain !== "" || email.html === undefined ? plain : cleanText(htmlToText(email.html));
-  return clip(text, MAX_TEXT);
+  const clipped = text.length > MAX_TEXT;
+  return { text: clipped ? clip(text, MAX_TEXT) : text, clipped };
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -179,6 +185,26 @@ function soleSender(email: Email): { address: string; name: string } | undefined
   if (headers.length !== 1) return undefined;
   const senders = mailboxes(addressParser(headers[0]!.value));
   return senders.length === 1 ? senders[0] : undefined;
+}
+
+/**
+ * Headers RFC 5322 allows at most once. A DKIM signature selects a header from the bottom up, so a second copy placed
+ * above the signed one is not covered by it: whoever holds one genuine signed message can prepend a `Subject`, `Date`,
+ * `To` or `Message-ID` of their choosing and the signature still verifies. A message with two of any of them has headers
+ * nobody vouches for, so it is malformed (policy reviews it and source identity does not attribute it by its headers).
+ */
+const SINGLETON_HEADERS: ReadonlySet<string> = new Set([
+  "from", "sender", "reply-to", "to", "cc", "bcc", "date", "message-id", "subject", "in-reply-to", "references",
+]);
+
+function hasDuplicatedSingleton(email: Email): boolean {
+  const seen = new Set<string>();
+  for (const header of email.headers) {
+    if (!SINGLETON_HEADERS.has(header.key)) continue;
+    if (seen.has(header.key)) return true;
+    seen.add(header.key);
+  }
+  return false;
 }
 
 /** Flattens groups such as `Team: a@example.com, b@example.com;` into their members. */

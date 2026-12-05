@@ -42,6 +42,9 @@ export type Envelope = {
  *   verdict always wins over a DKIM pass.
  * - `sender:<envelope sender>` when SPF passed for the envelope sender's domain.
  *
+ * A malformed message gets only the last kind: its headers (including a duplicated Subject, Date or To that a replayer
+ * placed above the signed copy) are not covered by any signature, so neither its From nor its List-Id is believed.
+ *
  * The shared address is never offered as a source. Every identity returned satisfies the `SourceIdentity` schema.
  */
 export function sourceCandidates(mail: NormalizedMail, envelope: Envelope, options: SourceOptions = {}): string[] {
@@ -56,7 +59,9 @@ export function sourceCandidates(mail: NormalizedMail, envelope: Envelope, optio
     if (v.is(SourceIdentity, identity) && !candidates.includes(identity)) candidates.push(identity);
   };
 
-  const listId = parseListId(mail.headers["list-id"]);
+  // A malformed message (more than one From, or a second copy of a header that may appear once) has headers that no
+  // signature vouches for, so nothing is attributed by them. Only the envelope sender, checked by SPF, can still be.
+  const listId = mail.malformed ? null : parseListId(mail.headers["list-id"]);
   if (listId !== null && dkimDomains.some((domain) => relays.some((relay) => isSameOrParentDomain(relay, domain)))) {
     offer(`list:${listId}`);
   }
@@ -65,6 +70,7 @@ export function sourceCandidates(mail: NormalizedMail, envelope: Envelope, optio
   const fromAddress = mail.from.address.trim().toLowerCase();
   const fromDomain = domainOf(fromAddress);
   if (
+    !mail.malformed &&
     fromDomain !== null &&
     fromAddress !== shared &&
     fromIsAuthenticated(auth, dkimDomains, fromDomain)
@@ -78,6 +84,18 @@ export function sourceCandidates(mail: NormalizedMail, envelope: Envelope, optio
     offer(`sender:${envelopeAddress}`);
   }
   return candidates;
+}
+
+/**
+ * Whether a trusted issuer reported a transient failure (`temperror`, a DNS timeout during a check) for DKIM, SPF or
+ * DMARC. Such a verdict is not final: the same message redelivered a little later may authenticate, so a delivery that
+ * could not be attributed because of it should be asked to retry rather than acknowledged and dropped.
+ */
+export function authenticationIsInconclusive(mail: NormalizedMail, options: SourceOptions = {}): boolean {
+  const auth = mail.authResults;
+  const issuers = options.trustedIssuers ?? DEFAULT_TRUSTED_ISSUERS;
+  if (auth === null || auth.issuer === null || !issuers.includes(auth.issuer)) return false;
+  return [...auth.dkim, auth.spf, auth.dmarc].some((result) => result?.result === "temperror");
 }
 
 /**

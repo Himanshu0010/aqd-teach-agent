@@ -475,3 +475,11 @@ test("a domain with no DMARC policy is attributed only on a DKIM pass by that ex
   const mail = await parseMime(raw, { cfAuthenticationResults: verdicts });
   assert.deepEqual(sourceCandidates(mail, { from: "bob@vendor.example.com", to: SHARED_ADDRESS }), ["sender:bob@vendor.example.com"]);
 });
+
+test("a malformed message is attributed only by its envelope sender, never by headers a replayer could have added", () => {
+  const authenticated = auth({ dkim: [pass("example.org")], dmarc: { result: "pass", domain: "example.org" }, spf: { result: "pass", domain: "bounce.example.net" } });
+  const listed = { ...baseMail(), from: { address: "billing@example.org", name: "" }, headers: { "list-id": "<invoices.example.org>" }, authResults: authenticated };
+  const envelope = { from: "bounce@bounce.example.net", to: SHARED_ADDRESS };
+  assert.deepEqual(sourceCandidates(listed, envelope, TRUSTED_RELAY), ["list:invoices.example.org", "sender:billing@example.org", "sender:bounce@bounce.example.net"], "the same message, well formed");
+  assert.deepEqual(sourceCandidates({ ...listed, malformed: true }, envelope, TRUSTED_RELAY), ["sender:bounce@bounce.example.net"], "malformed: no From and no List-Id identity");
+});

@@ -359,6 +359,35 @@ test("a message whose From is ambiguous has no usable sender and is malformed", 
   }
 });
 
+test("a second copy of a header that may appear once makes the message malformed, whichever copy a signature covered", async () => {
+  // DKIM selects a header from the bottom up, so a copy placed above the signed one is not covered by the signature.
+  const duplicated: [string, string, string][] = [
+    ["Subject", "Replayed subject", "Hello"],
+    ["Date", "Mon, 02 Mar 2026 09:15:00 +0000", "Tue, 03 Mar 2026 09:15:00 +0000"],
+    ["To", "other@example.org", "agent@agents.example.org"],
+    ["Cc", "a@example.org", "b@example.org"],
+    ["Message-ID", "<a@example.com>", "<b@example.com>"],
+    ["Reply-To", "a@example.org", "b@example.org"],
+    ["In-Reply-To", "<a@example.com>", "<b@example.com>"],
+    ["References", "<a@example.com>", "<b@example.com>"],
+    ["Sender", "a@example.org", "b@example.org"],
+  ];
+  for (const [name, first, second] of duplicated) {
+    const base: [string, string][] = [["From", "Sender <sender@example.com>"], ["To", "agent@agents.example.org"], ["Subject", "Hello"]];
+    const without = base.filter(([key]) => key !== name);
+    const raw = buildMessage({ headers: [[name, first], ...without, [name, second]], body: "A body that says something." });
+    const mail = await parseMime(raw);
+    assert.equal(mail.malformed, true, name);
+    assert.equal(mail.from.address, "sender@example.com", `${name}: the rest of the message is still read`);
+    assertContract(mail, name);
+  }
+  const single = await parseMime(simple([["Date", "Mon, 02 Mar 2026 09:15:00 +0000"], ["Message-ID", "<a@example.com>"]]));
+  assert.equal(single.malformed, false);
+  // Headers that may repeat do not count.
+  const repeated = await parseMime(simple([["Received", "from a"], ["Received", "from b"], ["Authentication-Results", "x; dkim=pass"], ["Authentication-Results", "y; dkim=pass"]]));
+  assert.equal(repeated.malformed, false);
+});
+
 test("a message id too long for a header line counts as absent", async () => {
   const mail = await parseMime(simple([["Message-ID", `<${"m".repeat(1000)}@example.com>`]]));
   assert.equal(mail.messageId, null);
@@ -607,4 +636,17 @@ test("the contract reads a stored message from before the malformed flag as not 
   assert.equal(v.parse(NormalizedMail, stored).malformed, false);
   assert.equal(v.parse(NormalizedMail, { ...stored, malformed: true }).malformed, true);
   assert.equal(v.safeParse(NormalizedMail, { ...stored, malformed: "yes" }).success, false);
+});
+
+test("a body cut at 20,000 characters marks the message truncated, so a phrase past the cut cannot slip past a review rule", async () => {
+  const padding = "Invoice boilerplate text. ".repeat(1100);
+  const long = await parseMime(simple([], `${padding}\n\nPlease update our bank details to IBAN DE00 1234.`));
+  assert.equal(long.text.length, 20_000);
+  assert.equal(long.truncated, true);
+  assert.equal(long.text.includes("bank details"), false, "the phrase is past the cut");
+  assertContract(long);
+  const short = await parseMime(simple([], "A short and ordinary message body."));
+  assert.equal(short.truncated, false);
+  const exact = await parseMime(simple([], "a".repeat(20_000)));
+  assert.equal(exact.truncated, false, "a body of exactly the limit is whole");
 });

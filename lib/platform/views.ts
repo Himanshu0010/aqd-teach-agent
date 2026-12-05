@@ -666,7 +666,7 @@ export type CapturedMessageView = {
 export type BindingView = {
   /** The address to add to the mailing group; null when the deployment has none configured. */
   sharedAddress: string | null;
-  /** The skill's enrollment code: put it in the subject or text of a test message sent through the feed. */
+  /** The skill's enrollment code: put it in the text (body) of a test message sent through the feed. */
   enrollmentCode: string;
   /** The steps, in order, in words for the owner. */
   instructions: string[];
@@ -735,7 +735,7 @@ export async function bindingView(db: Queryable, agentId: string, skillId: strin
       sharedAddress === null
         ? "The shared agent address has not been set up on this deployment yet. Ask the person who runs it to set AQD_AGENT_EMAIL_ADDRESS."
         : `Add ${sharedAddress} to the mailing group (or the forwarding rule) whose mail this skill should handle.`,
-      `Send one message through that group that contains this code in the subject or the text: ${code}`,
+      `Send one message through that group that contains this code in the body (not the subject): ${code}`,
       `When the message reaches ${where}, it appears here as a test message. Choose it to enroll that feed.`,
       "From the next email on that feed, the skill picks mail up. In shadow mode it only logs what it would have done.",
     ],

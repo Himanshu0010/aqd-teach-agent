@@ -255,7 +255,7 @@ function toBinding(row: BindingRow): TriggerBinding {
 
 /**
  * The code that marks a message as this skill's enrollment test message: `aqd-enroll-` and 24 hex characters derived
- * from the agent and skill ids. The owner puts it in the subject or text of a message that reaches the shared address
+ * from the agent and skill ids. The owner puts it in the text (body) of a message that reaches the shared address
  * through the feed to enroll, and the dashboard shows it to them. Ingress keeps the mail of an unassigned message that
  * carries a code of this form, so that it can be enrolled from.
  */
@@ -276,7 +276,7 @@ type CapturedMessageRow = { id: string; shared_address: string; source_identity:
  * Enrolls the feed a captured test message arrived through. The owner never names a feed: the platform enrolls the
  * identity that ingress authenticated for the message, at the address it was delivered to, so owning a feed means being
  * able to get a message with the skill's enrollment code through it. The message must be an unassigned event (nobody
- * has enrolled that feed yet) whose subject or text carries `enrollmentCode(agentId, skillId)`; otherwise
+ * has enrolled that feed yet) whose text carries `enrollmentCode(agentId, skillId)` (the Subject does not count: a replayer can place one above a signed copy); otherwise
  * EnrollmentProofError, with one answer for a missing, foreign, or unmarked message. Enrolling the same feed for the
  * same skill again returns the existing binding. A feed that any other enabled binding holds is rejected with
  * FeedAlreadyEnrolledError.
@@ -320,7 +320,7 @@ export async function enrollBinding(db: Queryable, input: EnrollBindingInput, ac
   });
 }
 
-/** The unassigned event `eventId`, provided it carries this skill's enrollment code in its subject or text. */
+/** The unassigned event `eventId`, provided it carries this skill's enrollment code in its text. */
 async function capturedTestMessage(db: Queryable, agentId: string, skillId: string, eventId: string): Promise<CapturedMessageRow> {
   const found = isUuid(eventId)
     ? await db.query<CapturedMessageRow>(
@@ -331,7 +331,7 @@ async function capturedTestMessage(db: Queryable, agentId: string, skillId: stri
   const row = found?.rows[0];
   const mail = row ? v.safeParse(NormalizedMail, row.mail) : undefined;
   const code = enrollmentCode(agentId, skillId);
-  if (!row || !mail?.success || !`${mail.output.subject}\n${mail.output.text}`.toLowerCase().includes(code)) {
+  if (!row || !mail?.success || !mail.output.text.toLowerCase().includes(code)) {
     throw new EnrollmentProofError(`No captured test message carries this skill's enrollment code (${code}). Send one through the feed and try again.`);
   }
   return row;

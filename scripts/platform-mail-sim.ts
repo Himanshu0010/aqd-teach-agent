@@ -72,7 +72,7 @@ const USAGE = `Usage: npm run platform:mail-sim -- (--file <path.eml> | --fixtur
   --from <address>     the sender: From header, envelope sender, and the authenticated domain (default: the message's own From)
   --to <address>       the shared agent address it is delivered to (default: AQD_AGENT_EMAIL_ADDRESS)
   --auth pass|fail     whether the Cloudflare Authentication-Results report passing or failing checks (default pass)
-  --enroll-code <code> add the skill's enrollment code to the subject (the owner's test message)
+  --enroll-code <code> add the skill's enrollment code to the message body (the owner's test message)
   --list-id <id>       add a List-Id header (the message arrives through that mailing list)
   --dkim-domain <d>    the relay that signed it, for a message a group re-sent (with --list-id); only that domain authenticates
   --fresh-id           give the message a new Message-ID, so it is not a repeat of an earlier delivery
@@ -205,6 +205,26 @@ export function withHeader(raw: string, name: string, value: string): string {
   return result.join(CRLF) + raw.slice(end);
 }
 
+/**
+ * Adds a line to the end of the body of a single-part message. The enrollment code goes in the body, never the Subject:
+ * a signature covers the body, while anyone holding a signed message can put another Subject above the signed one.
+ * A multipart or base64 body cannot take a plain line safely, so the caller has to put the code there by hand.
+ */
+export function withBodyLine(raw: string, line: string): string {
+  if (/[\r\n]/.test(line)) throw new SimUsageError("A body line cannot contain a line break.");
+  const type = (headerValue(raw, "Content-Type") ?? "text/plain").toLowerCase();
+  const encoding = (headerValue(raw, "Content-Transfer-Encoding") ?? "7bit").toLowerCase();
+  if (type.startsWith("multipart/") || encoding === "base64") {
+    throw new SimUsageError("The enrollment code goes in the message body. This file's body is multipart or base64, so add the code to its text yourself.");
+  }
+  const end = headerEnd(raw);
+  const head = raw.slice(0, end);
+  const body = end >= raw.length ? "" : raw.slice(end + 2 * CRLF.length);
+  const text = type.startsWith("text/html") ? `<p>${line}</p>` : line;
+  const separator = body === "" || body.endsWith(CRLF) ? "" : CRLF;
+  return `${head}${CRLF}${CRLF}${body}${separator}${text}${CRLF}`;
+}
+
 const addressOf = (value: string | null): string | null => {
   const bracketed = value === null ? null : /<([^<>]*)>/.exec(value);
   const address = (bracketed ? bracketed[1]! : (value ?? "")).trim();
@@ -271,9 +291,8 @@ export function buildSimMessage(options: Pick<SimOptions, "source" | "to" | "fro
   }
   if (options.dkimDomain !== undefined && !/^[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+$/.test(options.dkimDomain)) throw new SimUsageError("--dkim-domain must be a domain name.");
   if (options.subject !== undefined) raw = withHeader(raw, "Subject", options.subject.replace(/[\r\n]+/g, " "));
-  if (options.enrollCode !== undefined) {
-    const subject = headerValue(raw, "Subject") ?? "Test message";
-    if (!subject.toLowerCase().includes(options.enrollCode)) raw = withHeader(raw, "Subject", `${subject} ${options.enrollCode}`);
+  if (options.enrollCode !== undefined && !raw.slice(headerEnd(raw)).toLowerCase().includes(options.enrollCode)) {
+    raw = withBodyLine(raw, `Enrollment code: ${options.enrollCode}`);
   }
   if (options.freshId) {
     const id = addressOf(headerValue(raw, "Message-ID")?.replace(/[<>]/g, "") ?? null);
