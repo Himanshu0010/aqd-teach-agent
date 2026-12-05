@@ -4,6 +4,7 @@
 import { ActivationInput } from "@/lib/platform/contracts";
 import { ApiError, json, readJsonBody, requireEmailSkill, withOwner } from "@/lib/platform/api";
 import { getActivation, setActivation } from "@/lib/platform/activations";
+import { refreshSkillRecallSafely } from "@/lib/platform/owner/recall";
 import { recordActivationTurn } from "@/lib/platform/owner/record";
 import { getVersion } from "@/lib/platform/skills";
 import { activationView } from "@/lib/platform/views";
@@ -35,6 +36,8 @@ export async function POST(req: Request, ctx: RouteContext<"/api/agent/skills/[i
       version: version.version,
       previous: previous === null ? null : { mode: previous.mode, versionId: previous.versionId },
     });
+    // The skill's recall says which mode it is in: rebuilt on every change. Never fails the change.
+    await refreshSkillRecallSafely(db, agent.id, id);
     return json(await activationView(db, agent.id, activation));
   });
 }

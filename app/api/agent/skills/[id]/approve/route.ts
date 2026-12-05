@@ -5,6 +5,7 @@ import { ApproveInput } from "@/lib/platform/contracts";
 import { json, readJsonBody, requireEmailSkill, withOwner } from "@/lib/platform/api";
 import { getActivation } from "@/lib/platform/activations";
 import { enqueueJob } from "@/lib/platform/jobs";
+import { refreshSkillRecallSafely } from "@/lib/platform/owner/recall";
 import { recordApprovalTurn } from "@/lib/platform/owner/record";
 import { EVALUATOR_VERSION } from "@/lib/platform/policy";
 import { getResearchRun } from "@/lib/platform/research";
@@ -34,6 +35,8 @@ export async function POST(req: Request, ctx: RouteContext<"/api/agent/skills/[i
     await enqueueJob(db, { kind: "replay.fresh", agentId: agent.id, refId: version.id, payload: { versionId: version.id } });
     // The approval goes in the owner's conversation log (rendered by the system, not their words). Never fails the approval.
     await recordApprovalTurn(db, skill, version);
+    // What the next skill's research can say "last time you said..." about. Rebuilt from the approved version; never fails the approval.
+    await refreshSkillRecallSafely(db, agent.id, id);
     return json(versionView(version, await getActivation(db, agent.id, id)), 201);
   });
 }

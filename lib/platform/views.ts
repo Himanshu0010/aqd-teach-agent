@@ -33,6 +33,12 @@
 //   GET    /api/agent/profile                          ProfileView
 //   PATCH  /api/agent/profile                          ProfileView
 //   GET    /api/agent/turns                            TurnsResponse
+//   GET    /api/agent/memory                           MemoryView
+//   POST   /api/agent/memory                           MemoryAddResponse (201)
+//   PATCH  /api/agent/memory/[id]                      MemoryView
+//   DELETE /api/agent/memory/[id]                      MemoryView
+//   POST   /api/agent/memory/[id]/confirm              MemoryView
+//   POST   /api/agent/forget                           ForgetResponse
 //   POST   /api/agent/effects/[id]                     EffectView
 //   POST   /api/agent/controls/outbound                { outboundDisabled: boolean }
 // Errors are `{ error: string, code: string }` with the status the table in lib/platform/api.ts gives.
@@ -51,6 +57,7 @@ import type { Connection } from "./connections";
 import {
   isUuid,
   ManualProposal,
+  SkillRecall,
   SourceIdentity,
   type ActivationMode,
   type AuthoringState,
@@ -62,6 +69,9 @@ import {
   type EvidenceSourceKind,
   type EvidenceFindings,
   type GoalBrief,
+  type MemorySource,
+  type MemoryState,
+  type MemoryTarget,
   type NotifyChannel,
   type ObservedOutcome,
   type OwnerChannel,
@@ -79,6 +89,9 @@ import {
 } from "./contracts";
 import type { Queryable } from "./db";
 import { isOutboundDisabled } from "./controls";
+import { ownerContext } from "./owner/context";
+import type { ForgetCounts } from "./owner/forget";
+import { MEMORY_LIMITS, PENDING_MEMORY_DAYS } from "./owner/memory";
 import { getOwnerSettings, getProfileFields, MAX_DAILY_CAP, PROFILE_LIMITS } from "./owner/profile";
 import { zoneFor } from "./owner/time";
 import { OWN_WORDS_KINDS, type OwnerTurn } from "./owner/turns";
@@ -566,6 +579,11 @@ export type ResearchView = {
   proposal: ManualProposal | null;
   /** The held-out replay of this revision: agreement, forward precision, review rate, per-rule counts. */
   metrics: StoredReplayMetrics | null;
+  /**
+   * Destinations the owner approved in their other skills, offered as one-click "add" chips where they approve destinations
+   * (never added by themselves). Only for a run that is published (waiting for answers, or for review); empty otherwise.
+   */
+  knownDestinations: KnownDestination[];
   /** Messages the proposal cites (and the replay disagreed on), for evidence links. Missing entries have expired. */
   evidence: Record<string, EvidenceView>;
   /** The approval digest of exactly what this view shows; send it back with the run id and revision. Only for a run ready for review. */
@@ -682,6 +700,7 @@ export async function researchView(db: Queryable, agent: Pick<PersonalAgent, "id
     recipients: run.recipients,
     proposal,
     metrics,
+    knownDestinations: PUBLISHED.includes(run.status) ? await knownDestinations(db, agent.id, run.skillId) : [],
     evidence: proposal === null ? {} : await evidenceViews(db, agent.id, run.sourceId, citedEvidenceIds(proposal, metrics, findings)),
     digest,
     approvedVersion,
@@ -1313,4 +1332,130 @@ export function turnView(turn: OwnerTurn): TurnView {
     createdAt: iso(turn.createdAt),
     cursor: turn.cursor,
   };
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Memory: what the agent remembers about the owner (docs/platform/PERSONAL_LAYER.md, PR B)
+
+export type MemoryEntryView = {
+  id: string;
+  target: MemoryTarget;
+  text: string;
+  /** `pending` entries are suggestions: they wait for the owner and no model has seen them. */
+  state: MemoryState;
+  source: MemorySource;
+  /** Where it came from, in words: "added by you", "from your answers in Invoice triage", "from WhatsApp". */
+  origin: string;
+  skillId: string | null;
+  skillTitle: string | null;
+  createdAt: string;
+  updatedAt: string;
+};
+
+export type MemoryView = {
+  /** Entries in force, oldest first. */
+  preferences: MemoryEntryView[];
+  notes: MemoryEntryView[];
+  /** Suggestions waiting for the owner to confirm or dismiss, oldest first. */
+  pending: MemoryEntryView[];
+  /** Characters of active text per list, and what each list may hold. */
+  usage: Record<MemoryTarget, { used: number; limit: number }>;
+  limits: { entry: number; entries: number; pending: number; pendingDays: number };
+  /** The newest rolling summary of their conversations (written by the summariser), or null. Nothing from before their last forget. */
+  summary: { text: string; uptoAt: string } | null;
+};
+
+/** The answer to adding an entry: what happened to it, and memory as it is now. */
+export type MemoryAddResponse = { outcome: "added" | "pending" | "confirmed" | "duplicate" | "already_pending"; view: MemoryView };
+
+/** The answer to forgetting everything: what was cleared (counts only). */
+export type ForgetResponse = { cleared: ForgetCounts };
+
+/** Where an entry came from, in words the owner recognises. Pure: the entry's source, and the turn it was learned from when there still is one. */
+export function memoryOrigin(source: MemorySource, turn: { kind: OwnerTurnKind; channel: OwnerChannel } | null, skillTitle: string | null): string {
+  if (source === "dashboard") return "added by you";
+  if (source === "whatsapp" || turn?.channel === "whatsapp") return "from WhatsApp";
+  if (turn === null) return "picked up from something you told your agent";
+  const where = skillTitle === null ? "" : ` in ${skillTitle}`;
+  if (turn.kind === "answers") return `from your answers${where}`;
+  if (turn.kind === "goal") return `from what you asked for${where}`;
+  return "picked up from something you told your agent";
+}
+
+type MemoryViewRow = {
+  id: string;
+  target: MemoryTarget;
+  text: string;
+  state: MemoryState;
+  source: MemorySource;
+  skill_id: string | null;
+  skill_title: string | null;
+  turn_kind: OwnerTurnKind | null;
+  turn_channel: OwnerChannel | null;
+  created_at: Date;
+  updated_at: Date;
+};
+
+export async function memoryView(db: Queryable, agentId: string): Promise<MemoryView> {
+  const [{ rows }, context] = await Promise.all([
+    db.query<MemoryViewRow>(
+      `select m.id, m.target, m.text, m.state, m.source, m.skill_id, s.title as skill_title, t.kind as turn_kind, t.channel as turn_channel, m.created_at, m.updated_at
+       from agent_memories m
+       left join owner_turns t on t.id = m.source_turn_id and t.agent_id = m.agent_id
+       left join skills s on s.id = m.skill_id and s.agent_id = m.agent_id
+       where m.agent_id = $1 order by m.created_at, m.id`,
+      [agentId],
+    ),
+    ownerContext(db, agentId, { purpose: "whatsapp" }),
+  ]);
+  const views: MemoryEntryView[] = rows.map((row) => ({
+    id: row.id,
+    target: row.target,
+    text: row.text,
+    state: row.state,
+    source: row.source,
+    origin: memoryOrigin(row.source, row.turn_kind === null || row.turn_channel === null ? null : { kind: row.turn_kind, channel: row.turn_channel }, row.skill_title),
+    skillId: row.skill_id,
+    skillTitle: row.skill_title,
+    createdAt: iso(row.created_at),
+    updatedAt: iso(row.updated_at),
+  }));
+  const used = (target: MemoryTarget) => views.filter((entry) => entry.state === "active" && entry.target === target).reduce((sum, entry) => sum + Array.from(entry.text).length, 0);
+  return {
+    preferences: views.filter((entry) => entry.state === "active" && entry.target === "preferences"),
+    notes: views.filter((entry) => entry.state === "active" && entry.target === "notes"),
+    pending: views.filter((entry) => entry.state === "pending"),
+    usage: { preferences: { used: used("preferences"), limit: MEMORY_LIMITS.chars.preferences }, notes: { used: used("notes"), limit: MEMORY_LIMITS.chars.notes } },
+    limits: { entry: MEMORY_LIMITS.entry, entries: MEMORY_LIMITS.entries, pending: MEMORY_LIMITS.pending, pendingDays: PENDING_MEMORY_DAYS },
+    summary: context.summary === null ? null : { text: context.summary.text, uptoAt: iso(context.summary.uptoAt) },
+  };
+}
+
+/** A destination the owner approved in another of their skills, offered as a one-click "add" when they approve destinations for this one. */
+export type KnownDestination = { label: string; address: string; skillTitle: string };
+
+const MAX_KNOWN_DESTINATIONS = 20;
+
+/**
+ * The destinations approved in the agent's other skills (from their recalls), each once, newest skill first. Offered, never
+ * applied: the owner adds one with a click, and a destination only counts once they submit it with their answers.
+ */
+export async function knownDestinations(db: Queryable, agentId: string, exceptSkillId: string): Promise<KnownDestination[]> {
+  const { rows } = await db.query<{ recall: unknown }>(
+    "select recall from skill_recalls where agent_id = $1 and skill_id <> $2 order by updated_at desc, skill_id limit 10",
+    [agentId, exceptSkillId],
+  );
+  const seen = new Set<string>();
+  const destinations: KnownDestination[] = [];
+  for (const row of rows) {
+    const recall = v.safeParse(SkillRecall, row.recall);
+    if (!recall.success) continue;
+    for (const recipient of recall.output.recipients) {
+      const key = recipient.address.toLowerCase();
+      if (seen.has(key) || destinations.length >= MAX_KNOWN_DESTINATIONS) continue;
+      seen.add(key);
+      destinations.push({ label: recipient.label, address: key, skillTitle: recall.output.title });
+    }
+  }
+  return destinations;
 }
