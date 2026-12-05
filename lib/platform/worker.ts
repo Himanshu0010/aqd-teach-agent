@@ -262,6 +262,12 @@ export function healthAlerts(health: Omit<WorkerHealth, "alerts">): string[] {
 export interface PlatformWorker {
   /** The lease owner this worker records on every job it leases. */
   readonly owner: string;
+  /**
+   * The job kinds this worker has a handler for, whether its own or one a caller supplied. A kind that is not listed is never leased: its
+   * jobs wait in the queue for a worker that runs it. Every kind of `JobKind` is listed for a worker built with no overrides, and a test
+   * holds that, because a kind with no handler is a feature that queues work and silently never does it.
+   */
+  readonly handledKinds: readonly JobKind[];
   /** Starts the loop and returns. Throws when the worker was already stopped. */
   start(): Promise<void>;
   /**
@@ -349,6 +355,9 @@ class Worker implements PlatformWorker {
   /** Whether the worker itself decides if mail decisions can be leased (no handler of its own was supplied for them). */
   private readonly gatesDecisions: boolean;
   private readonly handlers: HandlerMap;
+  get handledKinds(): readonly JobKind[] {
+    return (Object.keys(this.handlers) as JobKind[]).filter((kind) => this.handlers[kind] !== undefined);
+  }
   /** Every handler this process is running. A set of runs, not a map by job id: a lapsed lease can be leased to this worker again while the first handler still runs. */
   private readonly running = new Set<Running>();
   private readonly evidenceGates = new Map<string, Gate>();

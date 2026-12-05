@@ -1122,6 +1122,12 @@ export const MEMORY_OUTCOME_TEXT: Record<"added" | "pending" | "confirmed" | "du
   already_pending: "That is already waiting for you to confirm.",
 };
 
+/**
+ * What deleting one entry does not do, said where the owner deletes it (and by `FORGET <n>` on WhatsApp, in the same words): the entry
+ * goes, but the conversation is left as it is, so earlier messages and the summary of them may still mention it.
+ */
+export const DELETE_ENTRY_NOTE = "Earlier messages and the summary of them may still mention it. Forget everything clears those too.";
+
 /** What a forget cleared, in a sentence: only the parts that were not empty. */
 export function clearedText(cleared: ForgetResponse["cleared"]): string {
   const parts = [

@@ -78,6 +78,7 @@ const REASON_TEXT: Record<string, string> = {
   expired: "It waited more than a day and was dropped rather than arrive late.",
   destination_changed: "How to reach you was changed (the channel or the address) before it went.",
   cancelled: "You cancelled the reminder before it was said.",
+  forgotten: "It was waiting when you asked me to forget everything, so it was stopped.",
   destination_not_account_phone: "It was for a phone that is not your account's.",
   no_sender_address: "The agent has no address to send from.",
   not_sent: "WhatsApp was not connected, and it could not be sent.",

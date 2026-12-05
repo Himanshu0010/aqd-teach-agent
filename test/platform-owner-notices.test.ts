@@ -563,7 +563,7 @@ test("what the owner is told about a notice that did not go is a short code of o
     assert.deepEqual([view.status, view.reason], ["failed", "send_failed"]);
     assert.ok(!JSON.stringify(view).includes("verified destination"));
     // Our own codes pass through, and a notice with none has none.
-    for (const code of ["channel_off", "daily_cap", "lease_expired", "cancelled", "destination_changed", "not_sent"]) {
+    for (const code of ["channel_off", "daily_cap", "lease_expired", "cancelled", "forgotten", "destination_changed", "not_sent"]) {
       assert.equal(noticeReasonCode(code), code);
     }
     assert.equal(noticeReasonCode(null), null);
