@@ -209,7 +209,30 @@ export function manualProblem(input: SynthesisInput, proposal: ManualProposal): 
 
   const firstPass = input.previousQuestions.length === 0 && Object.keys(input.answers).length === 0;
   if (firstPass && proposal.questions.length < 3) problems.push("the first pass needs 3 to 7 questions");
+  problems.push(...rememberedProblems(input, proposal));
   return joined(problems);
+}
+
+/**
+ * A question may say which answer the owner gave before (`remembered`), and the page preselects it. What it points at must be
+ * what the stage was shown: a memory entry or an earlier skill that is in the owner context the attempt froze (`memoryIds`,
+ * `recallSkillIds`), and a choice that is one of the question's own. With no owner context both lists are empty, so nothing can
+ * be remembered. The check is in code because a preselected answer is a statement about what the owner said.
+ */
+export function rememberedProblems(input: Pick<SynthesisInput, "memoryIds" | "recallSkillIds">, proposal: Pick<ManualProposal, "questions">): string[] {
+  const memories = new Set(input.memoryIds ?? []);
+  const skills = new Set(input.recallSkillIds ?? []);
+  const problems: string[] = [];
+  for (const question of proposal.questions) {
+    const remembered = question.remembered;
+    if (remembered === undefined) continue;
+    if (remembered.memoryId !== undefined && !memories.has(remembered.memoryId)) problems.push(`question "${question.id}" remembers a memory entry that is not in the owner context`);
+    if (remembered.skillId !== undefined && !skills.has(remembered.skillId)) problems.push(`question "${question.id}" remembers an earlier skill that is not in the owner context`);
+    if (remembered.choiceId !== undefined && !question.choices.some((choice) => choice.id === remembered.choiceId)) {
+      problems.push(`question "${question.id}" remembers a choice that is not one of its choices`);
+    }
+  }
+  return problems;
 }
 
 /**
@@ -345,6 +368,8 @@ const synthesisSpec: StageSpec<SynthesisInput, ManualProposal> = {
   body: (input) => ({
     task: "synthesize_manual",
     revision: input.revision,
+    // What the agent remembers about the owner, or absent: context for the questions, labelled as data in the prompt.
+    owner: input.owner,
     brief: input.brief,
     findings: input.findings,
     evidenceIndex: input.evidenceIndex,
@@ -368,7 +393,7 @@ const interpretSpec: StageSpec<InterpretInput, GoalBrief> = {
   scope: (input) => input.scope,
   attachments: () => undefined,
   initialData: (input, attemptId) => ({ attemptId, scope: input.scope, runId: input.runId }),
-  body: (input) => ({ task: "interpret_goal", title: input.title, goal: input.goal, narration: input.narration, answers: input.answers }),
+  body: (input) => ({ task: "interpret_goal", title: input.title, goal: input.goal, narration: input.narration, answers: input.answers, owner: input.owner }),
   problem: (_input, brief) => briefProblem(brief),
 };
 
