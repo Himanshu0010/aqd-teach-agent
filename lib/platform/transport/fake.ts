@@ -4,7 +4,7 @@ import { describeError, type MailMessage, type MailTransport, type SendOutcome }
 
 export type FakeBehavior =
   | { kind: "accept"; providerMessageId?: string | null }
-  | { kind: "reject"; permanent: boolean; error?: string }
+  | { kind: "reject"; permanent: boolean; error?: string; acceptedByProvider?: boolean }
   | { kind: "unknown"; error?: string }
   /** The transport call itself throws. */
   | { kind: "throw"; error?: Error }
@@ -62,7 +62,12 @@ export class FakeTransport implements MailTransport {
       case "accept":
         return { status: "accepted", providerMessageId: behavior.providerMessageId === undefined ? `fake-${++this.counter}` : behavior.providerMessageId };
       case "reject":
-        return { status: "rejected", permanent: behavior.permanent, error: behavior.error ?? "rejected by the fake transport" };
+        return {
+          status: "rejected",
+          permanent: behavior.permanent,
+          error: behavior.error ?? "rejected by the fake transport",
+          ...(behavior.acceptedByProvider === undefined ? {} : { acceptedByProvider: behavior.acceptedByProvider }),
+        };
       case "unknown":
         return { status: "unknown", error: behavior.error ?? "outcome unknown in the fake transport" };
       case "throw":

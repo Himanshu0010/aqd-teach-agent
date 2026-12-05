@@ -3,7 +3,9 @@
 //   accepted  the provider took the message (a queued receipt counts; delivery and bounces are tracked separately).
 //   rejected  the provider refused it before accepting anything. `permanent` says whether retrying can ever help.
 //   unknown   the transport cannot tell (a timeout, a dropped connection, a 5xx). The message may or may not be out.
-// A transport returns `rejected` only when it can prove nothing was accepted. Anything doubtful is `unknown`.
+// A transport returns `rejected` only when it can prove nothing was accepted. Anything doubtful is `unknown`. The one
+// exception is a rejection with `acceptedByProvider: true`: the provider took the request and then reported this
+// recipient as bounced or suppressed. That outcome is always permanent, and the outbox keeps the daily-cap unit for it.
 import type { MailTransportKind } from "../config";
 
 export type { MailTransportKind };
@@ -19,7 +21,16 @@ export type MailMessage = {
 
 export type SendOutcome =
   | { status: "accepted"; providerMessageId: string | null }
-  | { status: "rejected"; permanent: boolean; error: string }
+  | {
+      status: "rejected";
+      permanent: boolean;
+      error: string;
+      /**
+       * True only when the provider accepted the request and then reported the recipient as bounced or suppressed. The
+       * outbox keeps the reserved cap unit then. Left out, a rejection means nothing was accepted, and the unit is returned.
+       */
+      acceptedByProvider?: boolean;
+    }
   | { status: "unknown"; error: string };
 
 export interface MailTransport {

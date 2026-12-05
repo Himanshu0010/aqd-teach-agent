@@ -41,13 +41,15 @@ test("FakeTransport plays scripted outcomes in order, then the default", async (
     { kind: "reject", permanent: false },
     { kind: "unknown", error: "lost reply" },
     { kind: "accept", providerMessageId: null },
+    { kind: "reject", permanent: true, acceptedByProvider: true, error: "bounced" },
   );
   assert.deepEqual(await transport.send(message(), signal()), { status: "rejected", permanent: true, error: "bad address" });
   assert.deepEqual(await transport.send(message(), signal()), { status: "rejected", permanent: false, error: "rejected by the fake transport" });
   assert.deepEqual(await transport.send(message(), signal()), { status: "unknown", error: "lost reply" });
   assert.deepEqual(await transport.send(message(), signal()), { status: "accepted", providerMessageId: null });
+  assert.deepEqual(await transport.send(message(), signal()), { status: "rejected", permanent: true, acceptedByProvider: true, error: "bounced" });
   assert.deepEqual(await transport.send(message(), signal()), { status: "accepted", providerMessageId: "fake-1" });
-  assert.equal(transport.calls.length, 5);
+  assert.equal(transport.calls.length, 6);
   assert.equal(transport.accepted.length, 2, "only accepted sends count as delivered");
 });
 

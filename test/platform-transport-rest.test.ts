@@ -63,12 +63,12 @@ test("a queued receipt counts as accepted, and a missing message id is stored as
   assert.deepEqual(bare, { status: "accepted", providerMessageId: null });
 });
 
-test("a permanent bounce or a suppressed recipient in a 200 is a permanent rejection", async () => {
+test("a permanent bounce or a suppressed recipient in a 200 is a permanent rejection after the provider accepted the request", async () => {
   const bounced = await send(fakeFetch(respond(200, success({ message_id: "<b@example.com>", delivered: [], permanent_bounces: ["Finance@Example.com"], queued: [] }))).fetch);
   assert.equal(bounced.status, "rejected");
-  assert.ok(bounced.status === "rejected" && bounced.permanent && /bounce/.test(bounced.error));
+  assert.ok(bounced.status === "rejected" && bounced.permanent && bounced.acceptedByProvider === true && /bounce/.test(bounced.error));
   const suppressed = await send(fakeFetch(respond(200, success({ delivered: [], suppressed_recipients: ["finance@example.com"] }))).fetch);
-  assert.ok(suppressed.status === "rejected" && suppressed.permanent && /suppressed/.test(suppressed.error));
+  assert.ok(suppressed.status === "rejected" && suppressed.permanent && suppressed.acceptedByProvider === true && /suppressed/.test(suppressed.error));
 });
 
 test("a bounce for some other address does not reject this send", async () => {
@@ -93,6 +93,7 @@ test("400, 401, 403, and 404 are permanent rejections carrying Cloudflare's erro
     const outcome = await send(fakeFetch(respond(status, failure(code, text))).fetch);
     assert.equal(outcome.status, "rejected", String(status));
     assert.ok(outcome.status === "rejected" && outcome.permanent, String(status));
+    assert.ok(outcome.status === "rejected" && outcome.acceptedByProvider === undefined, "a refusal is proven to precede acceptance, so its cap unit is returned");
     assert.ok(outcome.status === "rejected" && outcome.error.includes(`${status}`) && outcome.error.includes(`${code}`) && outcome.error.includes(text), outcome.status === "rejected" ? outcome.error : "");
   }
 });
@@ -101,7 +102,7 @@ test("409 (sending not ready) and 429 (throttled) are rejected without being per
   for (const [status, code, text] of [[409, 10206, "email.sending_not_ready"], [429, 10004, "throttled"]] as const) {
     const outcome = await send(fakeFetch(respond(status, failure(code, text))).fetch);
     assert.equal(outcome.status, "rejected", String(status));
-    assert.ok(outcome.status === "rejected" && !outcome.permanent, String(status));
+    assert.ok(outcome.status === "rejected" && !outcome.permanent && outcome.acceptedByProvider === undefined, String(status));
   }
 });
 

@@ -4,8 +4,8 @@ import type pg from "pg";
 import { setActivation } from "../lib/platform/activations";
 import { setOutboundDisabled } from "../lib/platform/controls";
 import { digestOf } from "../lib/platform/digest";
-import type { Job } from "../lib/platform/jobs";
-import { handleOutboxSend, OutboxEffectNotFoundError, OutboxStateError, resolveUnknownEffect } from "../lib/platform/outbox";
+import { cancelJobs, failJob, leaseJobs, type Job } from "../lib/platform/jobs";
+import { handleOutboxSend, OutboxEffectNotFoundError, OutboxStateError, reconcileStalledEffects, resolveUnknownEffect } from "../lib/platform/outbox";
 import { FakeTransport } from "../lib/platform/transport/fake";
 import type { MailMessage, MailTransport, SendOutcome } from "../lib/platform/transport/types";
 import { newAgent, approveRun, seedReviewedRun, AUDIT, FINANCE } from "./helpers/platform-fixtures";
@@ -481,11 +481,12 @@ test("an effect left authorized with no attempt record is also made unknown, nev
   });
 });
 
-test("a permanent rejection fails the effect, records the reason, and never retries", { skip }, async () => {
+test("a permanent rejection fails the effect, records the reason, returns the cap unit, and never retries", { skip }, async () => {
   await scenario(async ({ pool, effectId, job, transport }) => {
     transport.script({ kind: "reject", permanent: true, error: "recipient not accepted" });
     await handleOutboxSend(pool, job, { transport });
-    assert.deepEqual(await effectState(pool, effectId), { status: "failed", attempts: [{ attempt: 1, status: "rejected", provider_message_id: null, finished: true }], counter: 1 });
+    assert.deepEqual(await effectState(pool, effectId), { status: "failed", attempts: [{ attempt: 1, status: "rejected", provider_message_id: null, finished: true }], counter: 0 });
+    assert.equal((await auditFor(pool, effectId)).find((row) => row.operation === "outbox.rejected")!.detail.capReleased, true);
     const attempt = await pool.query("select response from effect_attempts where effect_id = $1", [effectId]);
     assert.deepEqual(attempt.rows[0].response, { counterDay: attempt.rows[0].response.counterDay, error: "recipient not accepted", permanent: true });
     await handleOutboxSend(pool, job, { transport });
@@ -737,5 +738,306 @@ test("resolveUnknownEffect joins the caller's transaction when given a client", 
       client.release();
     }
     assert.equal((await effectState(pool, effectId)).status, "unknown");
+  });
+});
+
+// ---------------------------------------------------------------------------------------------------------------
+// The cap unit of a rejection
+
+test("a misconfigured credential that refuses every send does not use up the daily cap", { skip }, async () => {
+  await withOutboundEnv(undefined, () =>
+    withTestSchema(async (pool) => {
+      const seed = await seedLiveSkill(pool, { dailyCap: 2 });
+      const refusing = new FakeTransport().setDefault({ kind: "reject", permanent: true, error: "the Email Worker refused the send (401): bad signature" });
+      for (let index = 0; index < 4; index += 1) {
+        const seeded = await seedEffect(pool, seed);
+        await handleOutboxSend(pool, await leaseSendJob(pool, seeded), { transport: refusing });
+        assert.deepEqual(await effectState(pool, seeded.effectId), { status: "failed", attempts: [{ attempt: 1, status: "rejected", provider_message_id: null, finished: true }], counter: 0 });
+      }
+
+      // The credential is fixed: the very next effect is not suppressed by a cap the failures used up.
+      const working = new FakeTransport();
+      const next = await seedEffect(pool, seed);
+      await handleOutboxSend(pool, await leaseSendJob(pool, next), { transport: working });
+      assert.equal(working.calls.length, 1);
+      assert.deepEqual(await effectState(pool, next.effectId), { status: "sent", attempts: [{ attempt: 1, status: "accepted", provider_message_id: "fake-1", finished: true }], counter: 1 });
+    }));
+});
+
+test("a permanent rejection after the provider accepted the request keeps the cap unit and says so", { skip }, async () => {
+  await scenario(async ({ pool, effectId, job, transport }) => {
+    transport.script({ kind: "reject", permanent: true, acceptedByProvider: true, error: "Cloudflare reported a permanent bounce for the recipient" });
+    await handleOutboxSend(pool, job, { transport });
+    assert.deepEqual(await effectState(pool, effectId), { status: "failed", attempts: [{ attempt: 1, status: "rejected", provider_message_id: null, finished: true }], counter: 1 });
+    const attempt = await pool.query("select response from effect_attempts where effect_id = $1", [effectId]);
+    assert.equal(attempt.rows[0].response.acceptedByProvider, true);
+    const rejected = (await auditFor(pool, effectId)).find((row) => row.operation === "outbox.rejected")!;
+    assert.deepEqual({ permanent: rejected.detail.permanent, capReleased: rejected.detail.capReleased }, { permanent: true, capReleased: false });
+    await handleOutboxSend(pool, job, { transport });
+    assert.equal(transport.calls.length, 1, "never retried");
+  });
+});
+
+test("mail the provider accepted and then bounced still counts against the daily cap", { skip }, async () => {
+  await withOutboundEnv(undefined, () =>
+    withTestSchema(async (pool) => {
+      const seed = await seedLiveSkill(pool, { dailyCap: 1 });
+      const transport = new FakeTransport().script({ kind: "reject", permanent: true, acceptedByProvider: true });
+      const bounced = await seedEffect(pool, seed);
+      const after = await seedEffect(pool, seed);
+      await handleOutboxSend(pool, await leaseSendJob(pool, bounced), { transport });
+      await handleOutboxSend(pool, await leaseSendJob(pool, after), { transport });
+      assert.equal(transport.calls.length, 1);
+      assert.deepEqual(await effectState(pool, after.effectId), { status: "suppressed", attempts: [], counter: 1 });
+    }));
+});
+
+test("a retryable rejection that claims the provider accepted the message cannot be retried: it is unknown, and a rerun sends nothing", { skip }, async () => {
+  await scenario(async ({ pool, effectId, job, transport }) => {
+    transport.script({ kind: "reject", permanent: false, acceptedByProvider: true, error: "contradiction" });
+    await handleOutboxSend(pool, job, { transport, backoffMs: () => 0 });
+    assert.deepEqual(await effectState(pool, effectId), { status: "unknown", attempts: [{ attempt: 1, status: "unknown", provider_message_id: null, finished: true }], counter: 1 });
+    assert.equal((await pool.query("select status from jobs where id = $1", [job.id])).rows[0].status, "leased", "the job is not re-queued");
+    await handleOutboxSend(pool, job, { transport });
+    assert.equal(transport.calls.length, 1);
+  });
+});
+
+test("a rejection never returns the cap unit twice: the operator already released it", { skip }, async () => {
+  await withOutboundEnv(undefined, () =>
+    withTestSchema(async (pool) => {
+      const seed = await seedLiveSkill(pool);
+      // Another send already used one unit, so a second release of this effect's unit would show up as 0 instead of 1.
+      const other = await seedEffect(pool, seed);
+      await handleOutboxSend(pool, await leaseSendJob(pool, other), { transport: new FakeTransport() });
+
+      const seeded = await seedEffect(pool, seed);
+      const job = await leaseSendJob(pool, seeded);
+      const operatorSettlesMidSend: MailTransport = {
+        kind: "fake",
+        async send() {
+          await pool.query("update outbox_effects set status = 'unknown' where id = $1", [seeded.effectId]);
+          await pool.query("update effect_attempts set status = 'unknown' where effect_id = $1", [seeded.effectId]);
+          await resolveUnknownEffect(pool, seed.agent.id, seeded.effectId, "not_sent", "operator:ana");
+          return { status: "rejected", permanent: true, error: "refused" };
+        },
+      };
+      await handleOutboxSend(pool, job, { transport: operatorSettlesMidSend });
+      const state = await effectState(pool, seeded.effectId);
+      assert.deepEqual({ status: state.status, counter: state.counter }, { status: "failed", counter: 1 });
+      assert.deepEqual(await reasons(pool, seeded.effectId), ["outbox.authorized", "outbox.resolved", "outbox.late_result"]);
+    }));
+});
+
+// ---------------------------------------------------------------------------------------------------------------
+// reconcileStalledEffects: authorized effects whose job will never run again
+
+/** A transport whose send starts and then waits for the test, like a worker that stalls or dies after Tx A. */
+function gatedTransport() {
+  let release: (outcome: SendOutcome) => void = () => undefined;
+  let begun: () => void = () => undefined;
+  const started = new Promise<void>((resolve) => (begun = resolve));
+  let calls = 0;
+  const transport: MailTransport = {
+    kind: "fake",
+    send: () => {
+      calls += 1;
+      begun();
+      return new Promise<SendOutcome>((resolve) => (release = resolve));
+    },
+  };
+  return { transport, started, release: (outcome: SendOutcome) => release(outcome), calls: () => calls };
+}
+
+/** The state a worker leaves behind when it dies between Tx A and Tx B, with the attempt started `agoMs` ago. */
+async function strand(pool: pg.Pool, effectId: string, agoMs: number, options: { attempt?: boolean } = {}): Promise<void> {
+  await pool.query("update outbox_effects set status = 'authorized', updated_at = now() - $2 * interval '1 millisecond' where id = $1", [effectId, agoMs]);
+  if (options.attempt === false) return;
+  await pool.query("insert into effect_attempts (effect_id, attempt, status, response, started_at) values ($1, 1, 'started', $2::jsonb, now() - $3 * interval '1 millisecond')", [
+    effectId,
+    JSON.stringify({ counterDay: new Date().toISOString().slice(0, 10) }),
+    agoMs,
+  ]);
+}
+
+const HOUR = 60 * 60 * 1000;
+
+const endings = {
+  "the lease expiring on the final attempt": async (pool: pg.Pool, job: Job) => {
+    await pool.query("update jobs set lease_until = now() - interval '1 second' where id = $1", [job.id]);
+    assert.deepEqual(await leaseJobs(pool, { owner: "another-worker", kinds: ["outbox.send"], limit: 5, leaseMs: 60_000 }), [], "no job is left to lease, so no handler runs");
+    const row = (await pool.query("select status, last_error from jobs where id = $1", [job.id])).rows[0];
+    assert.deepEqual(row, { status: "failed", last_error: "Lease expired on the final attempt." });
+  },
+  "the job being cancelled": async (pool: pg.Pool, job: Job) => {
+    assert.equal((await cancelJobs(pool, { jobIds: [job.id] })).length, 1);
+  },
+  "the worker failing the job after a handler error": async (pool: pg.Pool, job: Job) => {
+    assert.equal(await failJob(pool, job, { error: "handler threw", retryable: false, backoffMs: 0 }), "failed");
+  },
+};
+
+for (const [name, endJob] of Object.entries(endings)) {
+  test(`an effect left authorized by ${name} is made unknown by the sweep, never sent, and the operator can then settle it`, { skip }, async () => {
+    await scenario(
+      async ({ pool, seed, effectId, job }) => {
+        const gate = gatedTransport();
+        const running = handleOutboxSend(pool, job, { transport: gate.transport, sendDeadlineMs: 30_000 });
+        try {
+          await gate.started;
+          assert.deepEqual(await effectState(pool, effectId), { status: "authorized", attempts: [{ attempt: 1, status: "started", provider_message_id: null, finished: false }], counter: 1 });
+
+          await endJob(pool, job);
+          // Stranded: the job is over, and the effect is neither sent nor unknown, so nothing could settle it.
+          await assert.rejects(resolveUnknownEffect(pool, seed.agent.id, effectId, "not_sent", "operator:ana"), OutboxStateError);
+
+          assert.equal(await reconcileStalledEffects(pool, HOUR), 0, "a send that just started is left alone");
+          assert.equal((await effectState(pool, effectId)).status, "authorized");
+
+          await pool.query("update effect_attempts set started_at = now() - interval '2 hours' where effect_id = $1", [effectId]);
+          assert.equal(await reconcileStalledEffects(pool, HOUR), 1);
+          assert.deepEqual(await effectState(pool, effectId), { status: "unknown", attempts: [{ attempt: 1, status: "unknown", provider_message_id: null, finished: true }], counter: 1 });
+          const audit = (await auditFor(pool, effectId)).at(-1)!;
+          assert.deepEqual({ operation: audit.operation, actor: audit.actor, reason: audit.detail.reason, attempt: audit.detail.attempt }, { operation: "outbox.unknown", actor: "outbox", reason: "stalled_after_start", attempt: 1 });
+          const owner = await pool.query("select agent_id from audit_events where target = $1 and operation = 'outbox.unknown'", [effectId]);
+          assert.deepEqual(owner.rows, [{ agent_id: seed.agent.id }]);
+          assert.equal(await reconcileStalledEffects(pool, HOUR), 0, "settled once");
+
+          assert.equal(await resolveUnknownEffect(pool, seed.agent.id, effectId, "not_sent", "operator:ana"), "failed");
+          assert.equal((await effectState(pool, effectId)).counter, 0);
+
+          // The stalled handler finally answers; the operator's decision stands.
+          gate.release({ status: "accepted", providerMessageId: "<late@example.com>" });
+          await running;
+          assert.equal((await effectState(pool, effectId)).status, "failed");
+          assert.equal(gate.calls(), 1, "the transport was called once and never again");
+          assert.deepEqual(await reasons(pool, effectId), ["outbox.authorized", "outbox.unknown:stalled_after_start", "outbox.resolved", "outbox.late_result"]);
+        } finally {
+          gate.release({ status: "unknown", error: "test over" });
+          await running.catch(() => undefined);
+        }
+      },
+      { maxAttempts: 1 },
+    );
+  });
+}
+
+test("a send still running when the sweep marks it unknown records its definite answer afterwards", { skip }, async () => {
+  for (const answer of [
+    { outcome: { status: "accepted", providerMessageId: "<m@example.com>" } satisfies SendOutcome, expected: { status: "sent", counter: 1 } },
+    { outcome: { status: "rejected", permanent: true, error: "refused" } satisfies SendOutcome, expected: { status: "failed", counter: 0 } },
+  ]) {
+    await scenario(async ({ pool, effectId, job }) => {
+      const gate = gatedTransport();
+      const running = handleOutboxSend(pool, job, { transport: gate.transport, sendDeadlineMs: 30_000 });
+      try {
+        await gate.started;
+        assert.equal(await reconcileStalledEffects(pool, 0), 1);
+        assert.equal((await effectState(pool, effectId)).status, "unknown");
+        gate.release(answer.outcome);
+        await running;
+        const state = await effectState(pool, effectId);
+        assert.deepEqual({ status: state.status, counter: state.counter }, answer.expected, "the unit comes back exactly once on a refusal");
+        assert.equal(gate.calls(), 1);
+      } finally {
+        gate.release({ status: "unknown", error: "test over" });
+        await running.catch(() => undefined);
+      }
+    });
+  }
+});
+
+test("reconcileStalledEffects touches only authorized effects older than the threshold", { skip }, async () => {
+  await withOutboundEnv(undefined, () =>
+    withTestSchema(async (pool) => {
+      const seed = await seedLiveSkill(pool);
+      const recent = await seedEffect(pool, seed);
+      const old = await seedEffect(pool, seed);
+      const sent = await seedEffect(pool, seed, { status: "sent" });
+      const pending = await seedEffect(pool, seed);
+      const unknown = await seedEffect(pool, seed, { status: "unknown" });
+      await strand(pool, recent.effectId, 1_000);
+      await strand(pool, old.effectId, 2 * HOUR);
+      await pool.query("update outbox_effects set updated_at = now() - interval '5 hours' where id = any($1)", [[sent.effectId, pending.effectId, unknown.effectId]]);
+
+      assert.equal(await reconcileStalledEffects(pool, HOUR), 1);
+      const statuses = async () => Object.fromEntries(await Promise.all(Object.entries({ recent, old, sent, pending, unknown }).map(async ([name, one]) => [name, (await effectState(pool, one.effectId)).status] as const)));
+      assert.deepEqual(await statuses(), { recent: "authorized", old: "unknown", sent: "sent", pending: "pending", unknown: "unknown" });
+
+      assert.equal(await reconcileStalledEffects(pool, 0), 1, "with no grace, the recent one is stalled too");
+      assert.equal((await statuses()).recent, "unknown");
+    }));
+});
+
+test("an authorized effect with no attempt record is reconciled by the age of its authorization", { skip }, async () => {
+  await scenario(async ({ pool, effectId }) => {
+    await strand(pool, effectId, 2 * HOUR, { attempt: false });
+    assert.equal(await reconcileStalledEffects(pool, 3 * HOUR), 0);
+    assert.equal(await reconcileStalledEffects(pool, HOUR), 1);
+    assert.deepEqual(await effectState(pool, effectId), { status: "unknown", attempts: [], counter: null });
+  });
+});
+
+test("reconcileStalledEffects works through every agent's effects, each audited under its own agent, at most `limit` per call", { skip }, async () => {
+  await withOutboundEnv(undefined, () =>
+    withTestSchema(async (pool) => {
+      const one = await seedLiveSkill(pool);
+      const two = await seedLiveSkill(pool);
+      const effects = [
+        { seed: one, seeded: await seedEffect(pool, one) },
+        { seed: one, seeded: await seedEffect(pool, one) },
+        { seed: two, seeded: await seedEffect(pool, two) },
+      ];
+      for (const [index, { seeded }] of effects.entries()) await strand(pool, seeded.effectId, (index + 2) * HOUR);
+
+      assert.equal(await reconcileStalledEffects(pool, HOUR, { limit: 2 }), 2, "the oldest two first");
+      assert.equal(await reconcileStalledEffects(pool, HOUR, { limit: 2 }), 1);
+      assert.equal(await reconcileStalledEffects(pool, HOUR, { limit: 2 }), 0);
+      for (const { seed, seeded } of effects) {
+        assert.equal((await effectState(pool, seeded.effectId)).status, "unknown");
+        const rows = await pool.query("select agent_id from audit_events where target = $1 and operation = 'outbox.unknown'", [seeded.effectId]);
+        assert.deepEqual(rows.rows, [{ agent_id: seed.agent.id }]);
+      }
+    }));
+});
+
+test("reconcileStalledEffects skips an effect another transaction is settling instead of waiting for it", { skip }, async () => {
+  await scenario(async ({ pool, effectId }) => {
+    await strand(pool, effectId, 2 * HOUR);
+    const client = await pool.connect();
+    try {
+      await client.query("BEGIN");
+      await client.query("select 1 from outbox_effects where id = $1 for update", [effectId]);
+      const timeout = new Promise<never>((_resolve, reject) => setTimeout(() => reject(new Error("the sweep waited on a locked effect")), 3_000).unref());
+      assert.equal(await Promise.race([reconcileStalledEffects(pool, HOUR), timeout]), 0);
+      await client.query("COMMIT");
+    } finally {
+      client.release();
+    }
+    assert.equal(await reconcileStalledEffects(pool, HOUR), 1, "the next sweep catches it");
+  });
+});
+
+test("reconcileStalledEffects joins the caller's transaction when given a client", { skip }, async () => {
+  await scenario(async ({ pool, effectId }) => {
+    await strand(pool, effectId, 2 * HOUR);
+    const client = await pool.connect();
+    try {
+      await client.query("BEGIN");
+      assert.equal(await reconcileStalledEffects(client, HOUR), 1);
+      await client.query("ROLLBACK");
+    } finally {
+      client.release();
+    }
+    assert.equal((await effectState(pool, effectId)).status, "authorized");
+  });
+});
+
+test("reconcileStalledEffects validates its arguments", { skip }, async () => {
+  await scenario(async ({ pool, effectId }) => {
+    await strand(pool, effectId, 2 * HOUR);
+    for (const bad of [-1, Number.NaN, Number.POSITIVE_INFINITY]) await assert.rejects(reconcileStalledEffects(pool, bad), RangeError, String(bad));
+    for (const limit of [0, -1, 1.5, 501]) await assert.rejects(reconcileStalledEffects(pool, HOUR, { limit }), RangeError, String(limit));
+    assert.equal((await effectState(pool, effectId)).status, "authorized", "none of the refused calls changed it");
   });
 });

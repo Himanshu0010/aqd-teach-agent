@@ -6,7 +6,8 @@
 // The effect key travels as the custom header `X-AQD-Effect`, which Cloudflare allows because it starts with `X-`. The
 // response carries `result.message_id`, which is stored as the provider message id.
 //
-//   200 success                 accepted (delivered or queued); a hard bounce or a suppressed recipient is rejected
+//   200 success                 accepted (delivered or queued); a hard bounce or a suppressed recipient is a permanent
+//                               rejection that Cloudflare did accept first (`acceptedByProvider`)
 //   400, 401, 403, 404, ...     rejected, permanently: the request was refused and nothing was sent
 //   409 (sending not ready)     rejected, not permanently: Cloudflare says nothing was sent, so retry after setup
 //   429 (throttled)             rejected, not permanently: refused before sending
@@ -92,8 +93,8 @@ function interpret(status: number, text: string, recipient: string): SendOutcome
     if (!success.success) return { status: "unknown", error: "Cloudflare answered 200 without a success result" };
     const { result } = success.output;
     const has = (list: string[] | undefined) => list?.some((address) => address.toLowerCase() === recipient.toLowerCase()) ?? false;
-    if (has(result.permanent_bounces)) return { status: "rejected", permanent: true, error: "Cloudflare reported a permanent bounce for the recipient" };
-    if (has(result.suppressed_recipients)) return { status: "rejected", permanent: true, error: "Cloudflare dropped the recipient as suppressed" };
+    if (has(result.permanent_bounces)) return { status: "rejected", permanent: true, acceptedByProvider: true, error: "Cloudflare reported a permanent bounce for the recipient" };
+    if (has(result.suppressed_recipients)) return { status: "rejected", permanent: true, acceptedByProvider: true, error: "Cloudflare dropped the recipient as suppressed" };
     return { status: "accepted", providerMessageId: result.message_id ?? null };
   }
   if (PERMANENT_REFUSALS.has(status)) return { status: "rejected", permanent: true, error: refusal(status, json) };

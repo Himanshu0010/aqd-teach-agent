@@ -87,7 +87,7 @@ test("a 4xx with { accepted: false } is a permanent rejection carrying the Worke
   for (const status of [400, 401, 413]) {
     const outcome = await transportWith(fakeFetch(respond(status, { accepted: false, error: "from must be the agent address" })).fetch).send(message(), signal());
     assert.equal(outcome.status, "rejected");
-    assert.ok(outcome.status === "rejected" && outcome.permanent);
+    assert.ok(outcome.status === "rejected" && outcome.permanent && outcome.acceptedByProvider === undefined, "the Worker refused before sending, so nothing was accepted");
     assert.match(outcome.status === "rejected" ? outcome.error : "", new RegExp(`${status}.*from must be the agent address`));
   }
 });
@@ -148,7 +148,7 @@ test("a message that is not a valid send body is rejected permanently before any
   const { fetch, requests } = fakeFetch(respond(200, { accepted: true }));
   const outcome = await transportWith(fetch).send(message({ to: "not an address", effectKey: "short" }), signal());
   assert.equal(outcome.status, "rejected");
-  assert.ok(outcome.status === "rejected" && outcome.permanent);
+  assert.ok(outcome.status === "rejected" && outcome.permanent && outcome.acceptedByProvider === undefined);
   assert.equal(requests.length, 0);
 });
 

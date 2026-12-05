@@ -9,8 +9,10 @@
 //   Tx B  record the outcome.
 //
 // The `started` attempt is the crash marker. If the process dies after Tx A, the effect stays `authorized` with a
-// `started` attempt, and the next run of the job finds exactly that, marks the effect `unknown`, and sends nothing. The
-// only automatic retry is a rejection the transport proves happened before the provider accepted anything.
+// `started` attempt, and the next run of the job finds exactly that, marks the effect `unknown`, and sends nothing. A job
+// may never run again (its last lease expired, it was cancelled, or the worker failed it), so `reconcileStalledEffects`
+// finds such effects without a job. The only automatic retry is a rejection the transport proves happened before the
+// provider accepted anything.
 import type pg from "pg";
 import * as v from "valibot";
 import { audit } from "./audit";
@@ -22,7 +24,10 @@ import { failJob, type Job } from "./jobs";
 import { deadline, describeError, MAX_ERROR_LENGTH, type MailMessage, type MailTransport, type SendOutcome } from "./transport/types";
 
 const ACTOR = "outbox";
-const DEFAULT_SEND_DEADLINE_MS = 45_000;
+/** The longest one transport call may take before the outcome is recorded as unknown. */
+export const DEFAULT_SEND_DEADLINE_MS = 45_000;
+const DEFAULT_RECONCILE_BATCH = 100;
+const MAX_RECONCILE_BATCH = 500;
 
 export type OutboxSendOptions = {
   transport: MailTransport;
@@ -140,7 +145,7 @@ async function authorize(db: pg.Pool, job: Job, effectId: string, now: Date): Pr
 
     // An authorized effect with a started attempt is a send that began and never reported back.
     if (effect.status === "authorized") {
-      await markInterrupted(tx, effect);
+      await markInterrupted(tx, effect, "interrupted_after_start");
       return null;
     }
     if (effect.status !== "pending") return null;
@@ -220,7 +225,7 @@ async function stopSend(tx: Queryable, effect: EffectRow, status: "suppressed" |
 }
 
 /** An effect found `authorized` ran past its authorization without a recorded outcome, so nobody knows if it was sent. */
-async function markInterrupted(tx: Queryable, effect: EffectRow): Promise<void> {
+async function markInterrupted(tx: Queryable, effect: Pick<EffectRow, "id" | "agent_id">, reason: "interrupted_after_start" | "stalled_after_start"): Promise<void> {
   const { rows } = await tx.query<{ attempt: number }>(
     `update effect_attempts set status = 'unknown', finished_at = now(), response = coalesce(response, '{}'::jsonb) || $2::jsonb
      where effect_id = $1 and status = 'started' returning attempt`,
@@ -232,7 +237,7 @@ async function markInterrupted(tx: Queryable, effect: EffectRow): Promise<void> 
     actor: ACTOR,
     operation: "outbox.unknown",
     target: effect.id,
-    detail: { reason: "interrupted_after_start", attempt: rows[0]?.attempt ?? null },
+    detail: { reason, attempt: rows[0]?.attempt ?? null },
   });
 }
 
@@ -262,7 +267,12 @@ async function send(options: OutboxSendOptions, message: MailMessage): Promise<S
 
 function validOutcome(value: SendOutcome): SendOutcome {
   if (value?.status === "accepted") return { status: "accepted", providerMessageId: typeof value.providerMessageId === "string" ? value.providerMessageId.slice(0, 998) : null };
-  if (value?.status === "rejected" && typeof value.permanent === "boolean") return { status: "rejected", permanent: value.permanent, error: shorten(value.error) };
+  if (value?.status === "rejected" && typeof value.permanent === "boolean") {
+    if (value.acceptedByProvider !== true) return { status: "rejected", permanent: value.permanent, error: shorten(value.error) };
+    // Once the provider accepted the message a retry could send it twice, so a rejection after acceptance can only be final.
+    if (!value.permanent) return { status: "unknown", error: "The transport reported a retryable rejection after the provider accepted the message." };
+    return { status: "rejected", permanent: true, acceptedByProvider: true, error: shorten(value.error) };
+  }
   if (value?.status === "unknown") return { status: "unknown", error: shorten(value.error) };
   return { status: "unknown", error: "The transport returned an outcome that is not accepted, rejected, or unknown." };
 }
@@ -317,14 +327,22 @@ async function settle(db: pg.Pool, job: Job, authorized: Authorized, outcome: Se
         return;
 
       case "rejected": {
-        await finishAttempt(tx, effect.id, authorized.attempt, "rejected", null, { error: outcome.error, permanent: outcome.permanent });
+        const acceptedByProvider = outcome.acceptedByProvider === true;
+        await finishAttempt(tx, effect.id, authorized.attempt, "rejected", null, { error: outcome.error, permanent: outcome.permanent, ...(acceptedByProvider ? { acceptedByProvider } : {}) });
+        // A rejection proven to precede acceptance sent nothing, so the reserved cap unit goes back, whether or not a retry
+        // can help. Only a provider that took the message and then bounced it keeps the unit: that mail did go through it.
+        if (!acceptedByProvider) await releaseQuota(tx, effect.skill_id, attempt.response?.counterDay);
         if (outcome.permanent) {
           await setStatus(tx, effect, "failed");
-          await audit(tx, { agentId: effect.agent_id, actor: ACTOR, operation: "outbox.rejected", target: effect.id, detail: { ...base, permanent: true, error: outcome.error } });
+          await audit(tx, {
+            agentId: effect.agent_id,
+            actor: ACTOR,
+            operation: "outbox.rejected",
+            target: effect.id,
+            detail: { ...base, permanent: true, capReleased: !acceptedByProvider, error: outcome.error },
+          });
           return;
         }
-        // Proven rejected before acceptance, so nothing went out and the reserved cap unit is returned.
-        await releaseQuota(tx, effect.skill_id, attempt.response?.counterDay);
         const backoffMs = Math.max(0, Math.round((options.backoffMs ?? defaultBackoffMs)(job.attempts)));
         const requeued = open ? await failJob(tx, job, { error: outcome.error, retryable: true, backoffMs }) : null;
         if (requeued === "queued") {
@@ -368,6 +386,42 @@ function finishAttempt(
 async function releaseQuota(tx: Queryable, skillId: string, day: string | undefined): Promise<void> {
   if (!day) return;
   await tx.query("update send_counters set count = count - 1 where skill_id = $1 and day = $2::date and count > 0", [skillId, day]);
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Effects no job will reconcile
+
+/**
+ * Makes `unknown` every effect that has sat `authorized` for longer than `olderThanMs` since its attempt started. A
+ * started attempt is normally reconciled when its job is leased again, but that never happens when the crash or the
+ * failure came on the job's last allowed lease, or the job was cancelled or failed afterwards. Without this sweep such an
+ * effect would stay `authorized` forever and no operator could settle it.
+ *
+ * Pass at least the lease length plus the send deadline, so a send still running is not touched; if one is touched
+ * anyway, its definite answer later replaces the guess, exactly as when a second run found it. Nothing is sent. Each
+ * effect is changed under its own row lock and audited under its own agent; effects another transaction holds are
+ * skipped and caught by the next sweep. Handles at most `limit` effects (default 100, at most 500). Returns how many
+ * effects became `unknown`.
+ */
+export async function reconcileStalledEffects(db: Queryable, olderThanMs: number, options: { limit?: number } = {}): Promise<number> {
+  if (!Number.isFinite(olderThanMs) || olderThanMs < 0) throw new RangeError("olderThanMs must be a non-negative number.");
+  const limit = options.limit ?? DEFAULT_RECONCILE_BATCH;
+  if (!Number.isInteger(limit) || limit < 1 || limit > MAX_RECONCILE_BATCH) throw new RangeError(`limit must be an integer from 1 to ${MAX_RECONCILE_BATCH}.`);
+
+  return inTransaction(db, async (tx) => {
+    const { rows } = await tx.query<{ id: string; agent_id: string }>(
+      `select e.id, e.agent_id from outbox_effects e
+       where e.status = 'authorized'
+         and coalesce((select max(a.started_at) from effect_attempts a where a.effect_id = e.id and a.status = 'started'), e.updated_at)
+             <= now() - $1 * interval '1 millisecond'
+       order by e.updated_at, e.id
+       limit $2
+       for update of e skip locked`,
+      [olderThanMs, limit],
+    );
+    for (const effect of rows) await markInterrupted(tx, effect, "stalled_after_start");
+    return rows.length;
+  });
 }
 
 // ---------------------------------------------------------------------------------------------------------------
