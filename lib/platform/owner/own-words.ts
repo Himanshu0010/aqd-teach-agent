@@ -6,7 +6,8 @@
 // A text is `pending` (kept out of every model's sight until the owner confirms it) when
 //  - it holds an email address, a link or a phone number that does not appear in the owner's own words: the `owner_text` of
 //    their goal, answers, message, memory, profile and reminder turns after their last forget, the number of their account,
-//    or the email address they verified; or
+//    or the email address they verified. A bare domain name (`evil.test`, `pay.evil.test/path`) is a link here, so "send it to
+//    evil.test" is not theirs unless they wrote it; or
 //  - it copies two or more four-word phrases from what the agent had shown them in the turn (`context_text`) that the owner
 //    did not also say.
 //
@@ -29,6 +30,15 @@ export type OwnWordsVerdict = "ok" | "pending";
 const LOCAL_CHAR = "[^\\s@<>\"'(),;:[\\]]";
 const EMAIL = new RegExp(`(?<!${LOCAL_CHAR})${LOCAL_CHAR}+@[^\\s@<>"'(),;[\\]]+\\.\\p{L}{2,}`, "giu");
 const LINK = /\bhttps?:\/\/[^\s<>"')\]]+|\bwww\.[^\s<>"')\]]+/gi;
+/**
+ * A bare domain name with no scheme: labels of letters, digits and hyphens (at most 63 characters each) joined by dots, an alphabetic
+ * last label of 2 to 24 letters, and an optional path. `evil.test`, `pay.evil.test/path`; not `3.5`, `10.30am` or `e.g.` (the last
+ * label is letters, and at least two). It must start where a run of name characters starts (not after a letter, a digit, an `@`, a
+ * `.`, a `/` or a `-`) and must not run on into more of a name or an address, so the labels of an address (`john.smith@acme.test`) and
+ * the tail of a longer name are not read as a domain. Linear: a label is bounded (a run of letters cannot be re-read from every
+ * position), and a match can only begin at the start of a run, so a pasted blob of dots, hyphens or letters is passed over once.
+ */
+const BARE_DOMAIN = /(?<![\p{L}\p{N}_@./-])(?:[\p{L}\p{N}](?:[\p{L}\p{N}-]{0,61}[\p{L}\p{N}])?\.)+\p{L}{2,24}(?![\p{L}\p{N}@_-])(?:\/[^\s<>"')\]]*)?/giu;
 const ISO_DATE = /\b\d{4}[-/.]\d{1,2}[-/.]\d{1,2}\b/g;
 const SHORT_DATE = /\b\d{1,2}[-/.]\d{1,2}[-/.]\d{2,4}\b/g;
 const CLOCK_TIME = /\b\d{1,2}:\d{2}(?::\d{2})?\b/g;
@@ -38,16 +48,31 @@ const NUMBER_RUN = /\+?\d(?:[\d ().-]{5,}\d)/g;
 const PHONE_DIGITS_MIN = 8;
 const PHONE_DIGITS_MAX = 15;
 
-const trimEnd = (text: string): string => text.replace(/[.,;:!?)]+$/, "");
+/** `text` without the sentence punctuation at its end. A loop, not `/[.,;:!?)]+$/`, which is quadratic on a long run of punctuation that is followed by a letter. */
+const trimEnd = (text: string): string => {
+  let end = text.length;
+  while (end > 0 && ".,;:!?)".includes(text[end - 1]!)) end--;
+  return text.slice(0, end);
+};
 /** A link as it is compared: lower case, no scheme, no "www.", no trailing slash or punctuation. */
 const linkKey = (link: string): string => trimEnd(link.toLowerCase()).replace(/^https?:\/\//, "").replace(/^www\./, "").replace(/\/+$/, "");
 
-/** The email addresses and links in a text (addresses in lower case, links normalised). */
-export function handlesIn(text: string): { emails: string[]; links: string[] } {
-  return {
-    emails: [...text.matchAll(EMAIL)].map((match) => trimEnd(match[0].toLowerCase())),
-    links: [...text.matchAll(LINK)].map((match) => linkKey(match[0])).filter(Boolean),
-  };
+/**
+ * The email addresses and links in a text (addresses in lower case, links normalised). With `bareDomains`, a domain name written with
+ * no scheme (`evil.test/pay`) is a link too: for the texts that are judged (a memory entry, a profile value, a reminder note), where
+ * "send it to evil.test" must not pass as the owner's words. Not for a summary, which is prose: file names and abbreviations would be
+ * taken out of it.
+ */
+export function handlesIn(text: string, options: { bareDomains?: boolean } = {}): { emails: string[]; links: string[] } {
+  const links = [...text.matchAll(LINK)].map((match) => linkKey(match[0])).filter(Boolean);
+  if (options.bareDomains === true) {
+    // What is an address or a link is set aside first, so that nothing is counted twice and the labels of an address are not a domain.
+    for (const match of text.replace(EMAIL, " ").replace(LINK, " ").matchAll(BARE_DOMAIN)) {
+      const link = linkKey(match[0]);
+      if (link !== "") links.push(link);
+    }
+  }
+  return { emails: [...text.matchAll(EMAIL)].map((match) => trimEnd(match[0].toLowerCase())), links };
 }
 
 /** The phone numbers in a text, as digits only. Dates, clock times, addresses and links are set aside first. */
@@ -168,7 +193,7 @@ function writtenWhole(text: string, handle: string): boolean {
  * text that is nothing but words the agent showed them (and they never said) is not theirs either.
  */
 export function judgeText(reference: OwnWordsReference, text: string, options: { shownOnly?: string } = {}): OwnWordsVerdict {
-  const found = handlesIn(text);
+  const found = handlesIn(text, { bareDomains: true });
   const numbers = phonesIn(text);
   const foreign =
     found.emails.some((email) => !reference.emails.has(email) && !writtenWhole(reference.ownLower, email)) ||
@@ -256,7 +281,7 @@ export function removeForeignHandles(reference: OwnWordsReference, text: string)
 /** True when a text has anything that needs comparing, so a plain sentence never costs a database read. Wording is only compared when there is a turn to compare it with. */
 function needsReference(text: string, withTurn: boolean, shownOnly: string | undefined): boolean {
   if (withTurn && (shownOnly !== undefined || phrasesOf(text).size >= COPIED_PHRASES)) return true;
-  const found = handlesIn(text);
+  const found = handlesIn(text, { bareDomains: true });
   return found.emails.length > 0 || found.links.length > 0 || phonesIn(text).length > 0;
 }
 

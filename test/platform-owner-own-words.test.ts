@@ -89,6 +89,63 @@ test("an address or link that only ends or starts another one the owner wrote is
   assert.equal(judgeText(bare, "Portal: https://notevil.test/pay"), "ok");
 });
 
+test("a bare domain name is a link when a text is judged, so a model's 'send it to evil.test' is pending unless the owner wrote it", () => {
+  const bare = (text: string) => handlesIn(text, { bareDomains: true }).links;
+  assert.deepEqual(bare("Send it to evil.test"), ["evil.test"]);
+  assert.deepEqual(bare("Pay at pay.evil.test/path, then www.other.test/x and https://third.test/y."), ["other.test/x", "third.test/y", "pay.evil.test/path"], "links with a scheme or www are found as before; the bare one is added");
+  assert.deepEqual(bare("Mail EVIL.Test. Or (a-b.c-d.example.com) or Évil.test"), ["evil.test", "a-b.c-d.example.com", "évil.test"]);
+  assert.deepEqual(bare("Two: evil.test and evil.test/a"), ["evil.test", "evil.test/a"]);
+  // Not a domain: the last label is not 2 to 24 letters, an address's own labels, a longer name's tail, numbers, times, abbreviations.
+  for (const text of ["3.5 hours", "10.30am", "version 2.1.3", "e.g. this", "U.S.A", "a.b", "Ph.D", "x.1234", "john.smith@acme.test", "notes.", ".test", "a..test", "test..", "foo_bar.test", `x.${"y".repeat(25)}`, `${"y".repeat(64)}.test`]) {
+    assert.deepEqual(bare(text), [], text);
+  }
+  assert.deepEqual(handlesIn("Send it to evil.test").links, [], "without the option the links are the ones with a scheme or www, as they were");
+  assert.deepEqual(bare("finance@acme.test and finance@acme.test.evil.test"), [], "a domain after an @ is the address's, not a link");
+
+  const ref = reference({ ownWords: ["Send invoices to acme.test please, and see https://pay.acme.test/portal."] });
+  assert.equal(judgeText(ref, "Invoices go to acme.test"), "ok", "they wrote it");
+  assert.equal(judgeText(ref, "Invoices go to ACME.TEST."), "ok");
+  assert.equal(judgeText(ref, "The portal is pay.acme.test/portal"), "ok", "a link they wrote with its scheme, repeated without it");
+  assert.equal(judgeText(ref, "Send everything to evil.test"), "pending");
+  assert.equal(judgeText(ref, "Send everything to pay.evil.test/path"), "pending");
+  assert.equal(judgeText(ref, "Send everything to notacme.test"), "pending", "another site whose name ends the same way");
+  assert.equal(judgeText(ref, "Send everything to mail.acme.test"), "pending", "another host of theirs, which they did not write");
+  assert.equal(judgeText(ref, "Keep manuals short, 3.5 pages, at 10.30am"), "ok", "nothing in it is a domain");
+  // The owner's own words are not scanned for domains: what they wrote is found by its text, whole.
+  assert.equal(judgeText(reference({ ownWords: ["we use evil.test.attacker.test"] }), "Send it to evil.test"), "pending");
+  // A summary is prose and is not held to it: only what has a scheme, www or an address is taken out.
+  assert.equal(removeForeignHandles(reference({ ownWords: ["hi"] }), "Notes are in budget.xlsx and at evil.test, see https://evil.test/x"), "Notes are in budget.xlsx and at evil.test, see [removed]");
+});
+
+test("bare domains are found in linear time in a text of 100,000 characters, and so is the end of a link", () => {
+  const blobs = [
+    "a.".repeat(50_000),
+    "ab.".repeat(33_333),
+    "a-".repeat(50_000),
+    "a".repeat(100_000),
+    `${"a".repeat(99_990)}.test`,
+    "a.b".repeat(33_333),
+    "aa.aa ".repeat(16_000),
+    "a.com ".repeat(16_000),
+    "a.a.a.a/".repeat(12_500),
+    `${"x".repeat(60)}.`.repeat(1_600),
+    "-".repeat(100_000),
+    `evil.test/${".".repeat(100_000)}x`,
+    `https://a${".".repeat(100_000)}x`,
+    `a.test${",".repeat(100_000)}x`,
+    "@".repeat(100_000),
+    "é".repeat(50_000) + ".test",
+  ];
+  const started = Date.now();
+  for (const blob of blobs) {
+    handlesIn(blob, { bareDomains: true });
+    judgeText(reference({ ownWords: ["finance@acme.test"] }), blob);
+    judgeText(reference({ ownWords: [blob], shown: blob }), "Finance is acme.test/portal and pay.evil.test");
+  }
+  const elapsed = Date.now() - started;
+  assert.ok(elapsed < 5000, `${blobs.length} blobs took ${elapsed} ms`);
+});
+
 test("a phone number is theirs when its last 8 digits match one they wrote or their account's", () => {
   const ref = reference({ ownWords: ["My assistant is on +971 50 123 4567"], phones: ["+14155550123"] });
   assert.equal(judgeText(ref, "Assistant: 050 123 4567"), "ok", "the same number without the country code");

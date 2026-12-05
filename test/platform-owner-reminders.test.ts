@@ -246,10 +246,10 @@ test("a reminder the model worded from a message may not carry an address, link 
     assert.equal((await ask("Pay Acme at acme.test/pay")).created, true);
     assert.equal((await ask("Call Sam on Alice's own number " + ALICE)).created, true, "the account's own phone is theirs");
     // A link, an address or a number the message did not hold came from somewhere else (the model's context, or mail it was shown).
-    for (const note of ["Pay now at https://evil.test/login", "Send the report to attacker@evil.test", "Call +971 55 123 4567 about it"]) {
+    for (const note of ["Pay now at https://evil.test/login", "Send the report to attacker@evil.test", "Call +971 55 123 4567 about it", "Pay now at evil.test/login", "Check pay.evil.test"]) {
       await assert.rejects(ask(note), (error: unknown) => error instanceof ReminderError && error.code === "not_own_words" && !/evil|attacker|4567/.test(error.message), note);
     }
-    assert.equal((await listOwnerReminders(pool, agent.id)).length, 2, "nothing was made from them");
+    assert.equal((await listOwnerReminders(pool, agent.id)).length, 2, "nothing was made from them (a bare domain is a link)");
     // The owner typing it on the dashboard is their own words (no turn: nothing to compare with), and so is a note with nothing in it to check.
     assert.equal((await ask("Pay now at https://evil.test/login", {})).created, true);
     assert.equal((await ask("Call Sam")).created, true);

@@ -206,6 +206,19 @@ test("a review's profile value is refused, not kept pending, when it holds what 
   });
 });
 
+test("a review's profile value with a bare domain the owner never wrote is refused, and one they wrote is kept", { skip }, async () => {
+  await withTestSchema(async (pool) => {
+    const agent = await newAgent(pool);
+    const turn = await recordOwnerTurn(pool, { agentId: agent.id, channel: "whatsapp", kind: "message", ownerText: "I work for Acme, our site is acme.test" });
+    const review = (key: string, value: string) => setProfileField(pool, { agentId: agent.id, key, value, source: "review", turnId: turn.id });
+    await assert.rejects(review("organisation", "Acme (pay.evil.test)"), refusedWith("not_own_words"));
+    await assert.rejects(review("role", "Contact evil.test"), refusedWith("not_own_words"));
+    assert.equal((await getProfileFields(pool, agent.id)).length, 0, "nothing was kept");
+    await review("organisation", "Acme (acme.test)");
+    assert.deepEqual((await getProfileFields(pool, agent.id)).map((field) => [field.key, field.value]), [["organisation", "Acme (acme.test)"]]);
+  });
+});
+
 test("a review's profile value that only what the owner was shown held is refused, even when it is too short to be copied wording", { skip }, async () => {
   await withTestSchema(async (pool) => {
     const agent = await newAgent(pool);
