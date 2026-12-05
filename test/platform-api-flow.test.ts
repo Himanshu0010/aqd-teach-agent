@@ -51,7 +51,7 @@ test("the owner APIs carry a skill from a description to a live, auditable skill
     const agent = profile.body as AgentView;
     assert.equal(profile.headers.get("cache-control"), "no-store");
     assert.deepEqual(agent.platform, { configured: true, sharedAddress: "agent@agents.example.com", outboundDisabled: false, gmailAvailable: false, narrationAvailable: false, isOperator: false });
-    assert.deepEqual(agent.counts, { browserSkills: 0, emailSkills: 0, shadowSkills: 0, liveSkills: 0, awaitingOwner: 0, unknownEffects: 0, subagents: 0, connections: 0 });
+    assert.deepEqual(agent.counts, { browserSkills: 0, emailSkills: 0, shadowSkills: 0, liveSkills: 0, awaitingOwner: 0, unknownEffects: 0, heldMail: 0, reviewMail: 0, subagents: 0, connections: 0 });
     assert.equal((await send(agentRoute.GET, alice, "GET", "/api/agent")).body.id, agent.id, "the same agent on the next visit");
     assert.equal((await pool.query("select count(*)::int as n from personal_agents where owner_id = $1", [alice.user.id])).rows[0].n, 1);
 

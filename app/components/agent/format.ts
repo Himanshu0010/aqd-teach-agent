@@ -702,6 +702,79 @@ export function describeIdentity(identity: string | null): string {
   return identity;
 }
 
+/** Why a message was kept without a decision, for the owner. Nothing was sent for it and resuming a skill does not go back for it. */
+export const HELD_TEXT: Record<"arrived_while_paused" | "message_id_reused", string> = {
+  arrived_while_paused: "Arrived while this skill was paused, so it was not decided on and nothing was sent. Resuming the skill does not process it. If it matters, handle the original yourself.",
+  message_id_reused: "A message with the same ID but different content arrived again, so it was kept for you to read and nothing was decided or sent.",
+};
+
+/** A rule id such as `vendor-invoice-forward` as a name the owner can read and find in the rule table: "Vendor invoice forward". */
+export function ruleName(id: string): string {
+  const words = id.replace(/[-_]+/g, " ").trim();
+  return words === "" ? id : words.charAt(0).toUpperCase() + words.slice(1);
+}
+
+const LIVE_CHECK_TEXT: Record<string, string> = {
+  recipient_is_source: "The destination is the same address the mail came from, so it was held to avoid a loop.",
+  recipient_is_shared_address: "The destination is the agent’s own address, so it was held to avoid a loop.",
+  recipient_not_allowed: "The destination is not on the allowed list for live mode, so it was held instead of sent.",
+  paused: "The skill was paused before this could be sent, so nothing was sent.",
+  mode_changed: "The skill’s mode changed while this was being decided, so it was held instead of sent.",
+  generation_changed: "The skill’s settings changed while this was being decided, so it was held instead of sent.",
+  version_changed: "The skill’s manual changed while this was being decided, so it was held instead of sent.",
+  no_activation: "The skill is not switched on, so it was held instead of sent.",
+};
+
+/**
+ * Why the agent decided what it did, in a sentence for the owner. The engine records stable codes (`no_rule`,
+ * `live_check:recipient_is_source`, `conflict:a,b`); this turns each into words and never shows the code itself, except for a
+ * code it does not know, which is shown as written so nothing is hidden.
+ */
+export function describeReason(reason: string): string {
+  const colon = reason.indexOf(":");
+  const code = colon === -1 ? reason : reason.slice(0, colon);
+  const detail = colon === -1 ? "" : reason.slice(colon + 1);
+  switch (code) {
+    case "matched":
+      return detail === "" ? "A rule matched." : `The rule “${ruleName(detail)}” matched.`;
+    case "no_rule":
+      return "No rule matched this message, so it was held for you.";
+    case "loop":
+      return "This looks like the agent’s own mail or an automatic reply, so it was skipped to avoid a mail loop.";
+    case "attachment_only":
+      return "The message is mostly an attachment, which the agent cannot read, so it was held for you.";
+    case "truncated":
+      return "The message was too long to read in full, so it was held for you.";
+    case "malformed":
+      return "The message’s headers could not be trusted (for example two From lines), so it was held for you.";
+    case "conflict":
+      return `Rules with the same priority disagree${detail === "" ? "" : ` (${detail.split(",").map(ruleName).join(", ")})`}, so it was held for you.`;
+    case "unknown_recipient":
+      return "A matching rule names a destination that is not approved, so it was held for you.";
+    case "classification_unavailable":
+      return `The rule “${ruleName(detail)}” needs the agent to recognise the kind of mail, and it could not tell, so it was held for you.`;
+    case "live_check":
+      return LIVE_CHECK_TEXT[detail] ?? "A last check before sending failed, so it was held instead of sent.";
+    case "decide_failed":
+      return "The agent could not decide on this message because of an internal error, so it was held for you.";
+    default:
+      return reason;
+  }
+}
+
+/**
+ * What a feed will and will not match, in words for the owner. A `sender:` feed is one person's mail: a message written by
+ * anyone else in the group (a vendor, a colleague) has a different sender and never reaches the skill.
+ */
+export function describeFeedScope(identity: string | null): string {
+  if (identity === null) return "";
+  if (identity.startsWith("list:")) return `Every message the mailing list ${identity.slice(5)} delivers to the agent reaches this skill.`;
+  if (identity.startsWith("sender:")) {
+    return `Only mail sent by ${identity.slice(7)} reaches this skill. Mail from other senders in the group, such as vendors or colleagues, does not.`;
+  }
+  return "";
+}
+
 /** The link only if it is an https URL, so a redirect from a service can never be a script or data URL. */
 export function safeHttpsUrl(value: string | null | undefined): string | null {
   if (!value) return null;
@@ -751,10 +824,10 @@ export function subagentScopeText(subagent: Pick<SubagentView, "allSkills" | "sk
 // ---------------------------------------------------------------------------------------------------------------
 // The summary above the tabs
 
-export type Attention = { key: "awaiting" | "effects"; text: string; tone: Tone; target: "skills" | "activity" };
+export type Attention = { key: "awaiting" | "effects" | "held" | "review"; text: string; tone: Tone; target: "skills" | "activity" };
 
 /** What needs the owner right now. */
-export function attentionItems(counts: { awaitingOwner: number; unknownEffects: number }): Attention[] {
+export function attentionItems(counts: { awaitingOwner: number; unknownEffects: number; heldMail?: number; reviewMail?: number }): Attention[] {
   const items: Attention[] = [];
   if (counts.awaitingOwner > 0) {
     items.push({ key: "awaiting", text: `${plural(counts.awaitingOwner, "email skill")} waiting for you`, tone: "warn", target: "skills" });
@@ -762,14 +835,23 @@ export function attentionItems(counts: { awaitingOwner: number; unknownEffects: 
   if (counts.unknownEffects > 0) {
     items.push({ key: "effects", text: `${plural(counts.unknownEffects, "send")} to check: did the mail go out?`, tone: "warn", target: "activity" });
   }
+  if ((counts.reviewMail ?? 0) > 0) {
+    items.push({ key: "review", text: `${plural(counts.reviewMail!, "live message")} flagged for you to review this week`, tone: "warn", target: "activity" });
+  }
+  if ((counts.heldMail ?? 0) > 0) {
+    items.push({ key: "held", text: `${plural(counts.heldMail!, "message")} kept without a decision this week (a skill was paused, or an ID was reused)`, tone: "warn", target: "activity" });
+  }
   return items;
 }
 
 // ---------------------------------------------------------------------------------------------------------------
 // Activity
 
-export type ActivityFilters = { skill: string; mode: string; status: string };
+/** What the owner narrowed Activity to. `action` is a decision's outcome (forward, review or skip); empty means any. */
+export type ActivityFilters = { skill: string; mode: string; status: string; action?: string };
 
+/** The Status option for mail kept without a decision. It is a kind of item, not a status of one. */
+export const HELD_STATUS_VALUE = "held";
 const EFFECT_PREFIX = "effect:";
 const RUN_PREFIX = "run:";
 
@@ -781,8 +863,9 @@ export const effectStatusValue = (status: EffectStatus): string => `${EFFECT_PRE
 export const runStatusValue = (status: ResearchStatus): string => `${RUN_PREFIX}${status}`;
 
 /** A Status value as the route's `status` and `kind`. A bare status (no prefix) means either kind. */
-export function parseStatusFilter(value: string): { status?: string; kind?: "decision" | "research" } {
+export function parseStatusFilter(value: string): { status?: string; kind?: "decision" | "research" | "held" } {
   if (value === "") return {};
+  if (value === HELD_STATUS_VALUE) return { kind: "held" };
   if (value.startsWith(EFFECT_PREFIX)) return { status: value.slice(EFFECT_PREFIX.length), kind: "decision" };
   if (value.startsWith(RUN_PREFIX)) return { status: value.slice(RUN_PREFIX.length), kind: "research" };
   return { status: value };
@@ -790,7 +873,10 @@ export function parseStatusFilter(value: string): { status?: string; kind?: "dec
 
 /** The activity filters an attention item opens the Activity tab with: the sends to check are the effects of unknown outcome. */
 export function attentionActivityFilters(key: Attention["key"]): Partial<ActivityFilters> | undefined {
-  return key === "effects" ? { status: effectStatusValue("unknown") } : undefined;
+  if (key === "effects") return { status: effectStatusValue("unknown") };
+  if (key === "review") return { mode: "live", action: "review" };
+  if (key === "held") return { status: HELD_STATUS_VALUE };
+  return undefined;
 }
 
 /** The query string for the activity route: empty filters are left out. */
@@ -798,6 +884,7 @@ export function activityQuery(filters: ActivityFilters, before?: string | null, 
   const params = new URLSearchParams();
   if (filters.skill !== "") params.set("skill", filters.skill);
   if (filters.mode !== "") params.set("mode", filters.mode);
+  if (filters.action) params.set("action", filters.action);
   const { status, kind } = parseStatusFilter(filters.status);
   if (status !== undefined) params.set("status", status);
   if (kind !== undefined) params.set("kind", kind);

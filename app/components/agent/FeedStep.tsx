@@ -4,7 +4,7 @@ import { useState } from "react";
 import { useAgentRequest } from "./api-context";
 import { skillPath } from "./client";
 import CopyButton from "./CopyButton";
-import { describeIdentity, formatDateTime, pollIntervalMs, relativeTime } from "./format";
+import { describeFeedScope, describeIdentity, formatDateTime, pollIntervalMs, relativeTime } from "./format";
 import { useAction } from "./hooks";
 import StatusChip from "./StatusChip";
 import type { BindingItem, EmailSkillDetail } from "@/lib/platform/views";
@@ -72,6 +72,7 @@ export default function FeedStep({ detail, reload }: { detail: EmailSkillDetail;
                 <div>
                   <strong>{describeIdentity(message.identity)}</strong>
                   <span className={styles.muted}>From {message.from || "an unknown sender"} · {relativeTime(message.receivedAt)}</span>
+                  {message.enrollable && <span className={styles.muted}>If you connect it: {describeFeedScope(message.identity)}</span>}
                   {message.problem && <span className={styles.fieldError}>{message.problem}</span>}
                 </div>
                 <button className="btn compact" onClick={() => void enrollFeed(message.eventId)} disabled={!message.enrollable || enroll.busy}>
@@ -80,6 +81,11 @@ export default function FeedStep({ detail, reload }: { detail: EmailSkillDetail;
               </li>
             ))}
           </ul>
+        )}
+        {!bindings.groupFeeds && (
+          <p className="notice warn" role="note">
+            This deployment connects one sender at a time, not a whole group. The skill will pick up only mail written by the person whose test message you choose; mail from everyone else in the group will not reach it. To take in a whole group, the person who runs the deployment must trust the group’s mail relay first.
+          </p>
         )}
         {enroll.error && <p className="notice bad" role="alert">{enroll.error}</p>}
       </div>
@@ -95,6 +101,7 @@ export default function FeedStep({ detail, reload }: { detail: EmailSkillDetail;
                 <div>
                   <strong>{describeIdentity(binding.sourceIdentity)}</strong>
                   <span className={styles.muted}>Connected {formatDateTime(binding.createdAt)}</span>
+                  <span className={styles.muted}>{describeFeedScope(binding.sourceIdentity)}</span>
                 </div>
                 {!binding.enabled && <StatusChip chip={{ label: "Off", tone: "muted" }} />}
                 {removing === binding.id ? (
@@ -111,6 +118,11 @@ export default function FeedStep({ detail, reload }: { detail: EmailSkillDetail;
           </ul>
         )}
         {remove.error && <p className="notice bad" role="alert">{remove.error}</p>}
+        {bindings.bindings.some((binding) => binding.enabled) && bindings.unmatchedRecent > 0 && (
+          <p className="notice warn" role="status">
+            {bindings.unmatchedRecent} {bindings.unmatchedRecent === 1 ? "message" : "messages"} reached {bindings.sharedAddress ?? "the agent’s address"} in the last 7 days without matching any connected feed, from any sender. Their text is not kept. If you expected some of them here, they came from a sender that is not connected.
+          </p>
+        )}
       </div>
     </div>
   );

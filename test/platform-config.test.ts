@@ -10,6 +10,7 @@ import {
   emailSendKeyId,
   emailSendSecret,
   emailSendUrl,
+  gmailOwnerPhones,
   mailTransportKind,
   outboundDisabledByEnv,
   platformDatabaseUrl,
@@ -162,4 +163,11 @@ test("cloudflareEmailCredentials needs both the token and the account id, and na
   assert.deepEqual(credentials(" token ", "acct"), { apiToken: "token", accountId: "acct" });
   assert.throws(() => credentials(undefined, "acct"), /CLOUDFLARE_EMAIL_API_TOKEN is not set/);
   assert.throws(() => credentials("token", undefined), /CLOUDFLARE_ACCOUNT_ID is not set/);
+});
+
+test("gmailOwnerPhones is empty unless the operator names people, canonicalizes them, and names the variable when one is malformed", () => {
+  assert.deepEqual(withEnv({ AQD_GMAIL_OWNER_PHONES: undefined }, gmailOwnerPhones), []);
+  assert.deepEqual(withEnv({ AQD_GMAIL_OWNER_PHONES: "  " }, gmailOwnerPhones), []);
+  assert.deepEqual(withEnv({ AQD_GMAIL_OWNER_PHONES: "+1 202 555 0100, +12025550101,+12025550100," }, gmailOwnerPhones), ["+12025550100", "+12025550101"]);
+  assert.throws(() => withEnv({ AQD_GMAIL_OWNER_PHONES: "+12025550100, nonsense" }, gmailOwnerPhones), (error: Error) => /AQD_GMAIL_OWNER_PHONES must be/.test(error.message) && !error.message.includes("nonsense"));
 });

@@ -41,9 +41,9 @@ import {
   type Activation,
   type TriggerBinding,
 } from "./activations";
-import { listActivity, type DecisionActivity, type ResearchActivity } from "./activity";
+import { countHeldMail, countLiveReviews, listActivity, type DecisionActivity, type HeldActivity, type HeldReason, type ResearchActivity } from "./activity";
 import type { PersonalAgent } from "./agents";
-import { agentEmailAddress, composioApiKey } from "./config";
+import { agentEmailAddress, composioApiKey, trustedListRelayDomains } from "./config";
 import type { Connection } from "./connections";
 import {
   isUuid,
@@ -105,6 +105,10 @@ export type AgentCounts = {
   awaitingOwner: number;
   /** Sends whose outcome is unknown and need the owner to say whether the mail went out. */
   unknownEffects: number;
+  /** Messages kept without a decision in the last 7 days: they arrived while a skill was paused, or reused a message ID. */
+  heldMail: number;
+  /** Live messages sent to the owner for review in the last 7 days. */
+  reviewMail: number;
   /** Enabled subagent attachments. */
   subagents: number;
   /** Active data connections. */
@@ -125,7 +129,7 @@ export type AgentView = {
 export type PlatformUnavailable = { error: string; code: "platform_not_configured"; platform: PlatformStatus };
 
 /** Reads the deployment's switches. Never throws: a broken setting reads as unavailable (and the outbound stop as on). */
-export async function platformStatus(db: Queryable | null, options: { isOperator: boolean }): Promise<PlatformStatus> {
+export async function platformStatus(db: Queryable | null, options: { isOperator: boolean; isGmailOwner?: boolean }): Promise<PlatformStatus> {
   let sharedAddress: string | null = null;
   try {
     sharedAddress = agentEmailAddress() ?? null;
@@ -134,7 +138,8 @@ export async function platformStatus(db: Queryable | null, options: { isOperator
   }
   let gmailAvailable = false;
   try {
-    gmailAvailable = composioApiKey() !== undefined;
+    // A key alone is not enough: the operator must also have approved this person (the key serves one Gmail account).
+    gmailAvailable = composioApiKey() !== undefined && options.isGmailOwner === true;
   } catch {
     gmailAvailable = false;
   }
@@ -174,7 +179,7 @@ type CountRow = {
 export async function agentView(
   db: Queryable,
   agent: PersonalAgent,
-  options: { isOperator: boolean; browserProcedureIds: readonly string[] },
+  options: { isOperator: boolean; isGmailOwner?: boolean; browserProcedureIds: readonly string[] },
 ): Promise<AgentView> {
   const { rows } = await db.query<CountRow>(
     `select
@@ -189,11 +194,12 @@ export async function agentView(
     [agent.id, [...options.browserProcedureIds]],
   );
   const counts = rows[0]!;
+  const [heldMail, reviewMail] = await Promise.all([countHeldMail(db, agent.id), countLiveReviews(db, agent.id)]);
   return {
     id: agent.id,
     displayName: agent.displayName,
     revision: agent.revision,
-    platform: await platformStatus(db, { isOperator: options.isOperator }),
+    platform: await platformStatus(db, { isOperator: options.isOperator, isGmailOwner: options.isGmailOwner === true }),
     counts: {
       browserSkills: counts.browser,
       emailSkills: counts.email,
@@ -201,6 +207,8 @@ export async function agentView(
       liveSkills: counts.live,
       awaitingOwner: counts.awaiting,
       unknownEffects: counts.unknown_effects,
+      heldMail,
+      reviewMail,
       subagents: counts.subagents,
       connections: counts.connections,
     },
@@ -674,7 +682,21 @@ export type BindingView = {
   captured: CapturedMessageView[];
   /** The feeds already enrolled for this skill. */
   bindings: BindingItem[];
+  /**
+   * Whether this deployment can take in a whole mailing group as one feed: the operator named a relay whose signature is
+   * trusted to cover the group's List-Id (AQD_TRUSTED_LIST_RELAY_DOMAINS). Without one, a feed is one sender, whatever the
+   * group delivers, and the dashboard says so before the owner connects it.
+   */
+  groupFeeds: boolean;
+  /**
+   * Messages that reached the shared address in the last 7 days and matched no feed of anyone, from any sender. Only a
+   * count: their text is not kept and no sender is named. A skill that handles less mail than expected shows up here.
+   */
+  unmatchedRecent: number;
 };
+
+/** How far back `unmatchedRecent` counts. */
+const UNMATCHED_WINDOW_DAYS = 7;
 
 const MAX_CAPTURED = 20;
 const UNAUTHENTICATED =
@@ -695,7 +717,7 @@ export async function capturedMessages(db: Queryable, agentId: string, skillId: 
     `select e.id, e.shared_address, e.source_identity, e.received_at, e.mail -> 'from' ->> 'address' as from_address
      from inbound_events e
      where e.status = 'unassigned' and e.agent_id is null and e.mail is not null
-       and position($1 in lower((e.mail ->> 'subject') || chr(10) || (e.mail ->> 'text'))) > 0
+       and position($1 in lower(e.mail ->> 'text')) > 0
        and not exists (
          select 1 from trigger_bindings b
          where b.enabled and b.shared_address = e.shared_address and b.source_identity = e.source_identity
@@ -726,7 +748,24 @@ export async function bindingView(db: Queryable, agentId: string, skillId: strin
     sharedAddress = null;
   }
   const code = enrollmentCode(agentId, skillId);
-  const [captured, bindings] = await Promise.all([capturedMessages(db, agentId, skillId), listBindings(db, agentId, skillId)]);
+  const [captured, bindings, unmatched] = await Promise.all([
+    capturedMessages(db, agentId, skillId),
+    listBindings(db, agentId, skillId),
+    sharedAddress === null
+      ? Promise.resolve({ rows: [{ n: 0 }] })
+      : db.query<{ n: number }>(
+          `select count(*)::int as n from inbound_events
+           where status = 'unassigned' and agent_id is null and review_reason = 'no_binding' and shared_address = $1
+             and received_at > now() - $2 * interval '1 day'`,
+          [sharedAddress, UNMATCHED_WINDOW_DAYS],
+        ),
+  ]);
+  let groupFeeds = false;
+  try {
+    groupFeeds = trustedListRelayDomains().length > 0;
+  } catch {
+    groupFeeds = false;
+  }
   const where = sharedAddress ?? "the shared agent address";
   return {
     sharedAddress,
@@ -737,10 +776,12 @@ export async function bindingView(db: Queryable, agentId: string, skillId: strin
         : `Add ${sharedAddress} to the mailing group (or the forwarding rule) whose mail this skill should handle.`,
       `Send one message through that group that contains this code in the body (not the subject): ${code}`,
       `When the message reaches ${where}, it appears here as a test message. Choose it to enroll that feed.`,
-      "From the next email on that feed, the skill picks mail up. In shadow mode it only logs what it would have done.",
+      "From the next email on that feed, the skill picks mail up. In shadow mode it only logs what it would have done. Check what the feed matches, shown next to it, before you rely on it.",
     ],
     captured,
     bindings: bindings.map(bindingItem),
+    groupFeeds,
+    unmatchedRecent: unmatched.rows[0]?.n ?? 0,
   };
 }
 
@@ -812,7 +853,17 @@ export type ResearchItem = ActivityBase & {
   error: string | null;
 };
 
-export type ActivityItem = DecisionItem | ResearchItem;
+export type HeldItem = ActivityBase & {
+  kind: "held";
+  reason: HeldReason;
+  mode: ActivationMode;
+  versionNumber: number;
+  /** Who the message was from and its subject. Never its text. */
+  from: { address: string; name: string };
+  subject: string;
+};
+
+export type ActivityItem = DecisionItem | ResearchItem | HeldItem;
 
 export type ActivityResponse = {
   items: ActivityItem[];
@@ -820,8 +871,11 @@ export type ActivityResponse = {
   next: string | null;
 };
 
-export function activityItem(item: DecisionActivity | ResearchActivity): ActivityItem {
+export function activityItem(item: DecisionActivity | ResearchActivity | HeldActivity): ActivityItem {
   const base = { id: item.id, at: iso(item.at), cursor: item.cursor, skillId: item.skillId, skillTitle: item.skillTitle };
+  if (item.kind === "held") {
+    return { ...base, kind: "held", reason: item.reason, mode: item.mode, versionNumber: item.versionNumber, from: item.from, subject: item.subject };
+  }
   if (item.kind === "research") return { ...base, kind: "research", status: item.status, revision: item.revision, error: item.error };
   return {
     ...base,

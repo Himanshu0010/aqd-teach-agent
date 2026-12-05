@@ -79,7 +79,10 @@ test("platformStatus reports what the deployment can do and never throws on a br
     assert.deepEqual(await platformStatus(null, { isOperator: false }), { configured: false, sharedAddress: null, outboundDisabled: false, gmailAvailable: false, narrationAvailable: false, isOperator: false });
   });
   await withEnv({ ...clean, AQD_AGENT_EMAIL_ADDRESS: " Agent@Agents.Example.com ", COMPOSIO_API_KEY: "ck_x_iiiiiiii", OPENAI_API_KEY: "sk-test" }, async () => {
-    assert.deepEqual(await platformStatus(null, { isOperator: true }), { configured: false, sharedAddress: "agent@agents.example.com", outboundDisabled: false, gmailAvailable: true, narrationAvailable: true, isOperator: true });
+    assert.deepEqual(await platformStatus(null, { isOperator: true, isGmailOwner: true }), { configured: false, sharedAddress: "agent@agents.example.com", outboundDisabled: false, gmailAvailable: true, narrationAvailable: true, isOperator: true });
+    // A key alone does not make Gmail available to someone the operator has not approved.
+    assert.equal((await platformStatus(null, { isOperator: true })).gmailAvailable, false);
+    assert.equal((await platformStatus(null, { isOperator: true, isGmailOwner: false })).gmailAvailable, false);
   });
   // Settings that do not parse read as unavailable, not as an error.
   await withEnv({ ...clean, AQD_AGENT_EMAIL_ADDRESS: "not an address", COMPOSIO_API_KEY: "ck_a_jjjjjjjj", COMPOSION_API_KEY: "ck_b_kkkkkkkk", OPENAI_API_KEY: "   " }, async () => {
@@ -232,6 +235,40 @@ test("an approved run shows its version and offers nothing more to approve", { s
     assert.equal(versionView(fresh, { versionId: randomUUID() }).isActive, false);
     assert.equal(typeof shown.approvedAt, "string");
     assert.ok(!("skillMd" in shown) && !("manual" in shown) && !("approvedBy" in shown), "no rendered file, no internal actor");
+  });
+});
+
+test("the binding view says whether a whole group can be a feed and counts recent mail that matched no feed", { skip }, async () => {
+  await withApi(async ({ pool, alice }) => {
+    const agent = await ensurePersonalAgent(pool, alice.user.id);
+    const { skill } = await seedApproved(pool, { agent });
+    const event = (status: string, reason: string | null, address: string, ageDays: number, withAgent = false) =>
+      pool.query(
+        `insert into inbound_events (delivery_key, shared_address, status, content_hash, review_reason, received_at)
+         values ($1, $2, $3, $4, $5, now() - $6 * interval '1 day')`,
+        [randomUUID(), address, status, "0".repeat(64), reason, ageDays],
+      );
+    await event("unassigned", "no_binding", "agent@agents.example.com", 1);
+    await event("unassigned", "no_binding", "agent@agents.example.com", 6);
+    await event("unassigned", "no_binding", "agent@agents.example.com", 8); // Older than a week.
+    await event("unassigned", "enrollment_test", "agent@agents.example.com", 1); // A test message is not a silent drop.
+    await event("unassigned", "no_binding", "other@agents.example.com", 1); // Another address.
+    await event("rejected", "wrong_recipient", "agent@agents.example.com", 1);
+
+    await withEnv({ AQD_AGENT_EMAIL_ADDRESS: "agent@agents.example.com", AQD_TRUSTED_LIST_RELAY_DOMAINS: undefined }, async () => {
+      const view = await bindingView(pool, agent.id, skill.id);
+      assert.equal(view.groupFeeds, false, "no relay is trusted, so a feed is one sender");
+      assert.equal(view.unmatchedRecent, 2);
+    });
+    await withEnv({ AQD_AGENT_EMAIL_ADDRESS: "agent@agents.example.com", AQD_TRUSTED_LIST_RELAY_DOMAINS: "googlegroups.com" }, async () => {
+      assert.equal((await bindingView(pool, agent.id, skill.id)).groupFeeds, true);
+    });
+    await withEnv({ AQD_AGENT_EMAIL_ADDRESS: "agent@agents.example.com", AQD_TRUSTED_LIST_RELAY_DOMAINS: "not a domain" }, async () => {
+      assert.equal((await bindingView(pool, agent.id, skill.id)).groupFeeds, false, "a broken setting reads as no group feeds");
+    });
+    await withEnv({ AQD_AGENT_EMAIL_ADDRESS: undefined }, async () => {
+      assert.equal((await bindingView(pool, agent.id, skill.id)).unmatchedRecent, 0, "with no address there is nothing to count");
+    });
   });
 });
 

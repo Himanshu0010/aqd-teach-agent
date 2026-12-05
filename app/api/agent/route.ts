@@ -8,7 +8,7 @@ export const runtime = "nodejs";
 export async function GET(req: Request) {
   return withOwner(
     req,
-    async ({ db, agent, isOperator, browserProcedures }) => json(await agentView(db, agent, { isOperator, browserProcedureIds: [...browserProcedures.keys()] })),
+    async ({ db, agent, isOperator, isGmailOwner, browserProcedures }) => json(await agentView(db, agent, { isOperator, isGmailOwner, browserProcedureIds: [...browserProcedures.keys()] })),
     { syncBrowserSkills: true },
   );
 }

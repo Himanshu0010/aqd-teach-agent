@@ -63,6 +63,11 @@ export default function ConnectionsTab({ onChanged }: { onChanged: () => void })
           <h2 id="gmail-title">Gmail</h2>
           <p>The agent only reads mail to learn from it. It never sends from your Gmail.</p>
         </div>
+        <ul className={styles.cardDesc}>
+          <li>Google’s consent screen may ask for wider access to your mailbox than the agent uses. The agent runs only four read-only actions: get your profile, search messages, and fetch a message or a thread. It never labels, moves, sends or deletes anything.</li>
+          <li>The messages it reads (sender, recipients, subject and the start of the text, never attachments) are shown to the AI model that writes your manual, and are kept for 7 days, then cleared.</li>
+          <li>Disconnect any time below. That stops new reads at once. Imported .eml files and CSV examples need none of this.</li>
+        </ul>
         {error && (
           <div className={styles.loadError} role="alert">
             <p>{error}</p>
@@ -71,7 +76,7 @@ export default function ConnectionsTab({ onChanged }: { onChanged: () => void })
         )}
         {!data && !error && <p className={styles.emptyInline} role="status">Loading connections…</p>}
         {data && !data.gmailAvailable && (
-          <p className="notice warn">Gmail is not set up on this deployment, so it cannot be connected. Import example messages instead.</p>
+          <p className="notice warn">Gmail is not available to your account on this deployment: it is off until the operator has set it up and approved you. Import example messages instead.</p>
         )}
         {data && (
           <div className={styles.stack}>

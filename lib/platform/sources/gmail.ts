@@ -48,7 +48,7 @@ export class GmailMessageNotFoundError extends Error {
   }
 }
 
-export type GmailConnectionProblem = "not_found" | "wrong_vendor" | "not_active" | "revoked" | "no_mailbox" | "single_user_key";
+export type GmailConnectionProblem = "not_found" | "wrong_vendor" | "not_active" | "revoked" | "no_mailbox" | "single_user_key" | "mailbox_claimed";
 
 /** A connection cannot be read through: it is missing, someone else's, not active, revoked, has no approved mailbox, or the key is shared. */
 export class GmailConnectionError extends Error {
@@ -361,6 +361,27 @@ export async function resolveGmailConnection(db: Queryable, agentId: string, con
  */
 export async function assertGmailBindable(db: Queryable, exceptConnectionId?: string): Promise<void> {
   await assertSingleActive(db, exceptConnectionId ?? null);
+}
+
+/**
+ * Before activating a Gmail connection for `agentId` with the mailbox Composio reports: refuses when a connection of any
+ * other agent, revoked or not, already holds that mailbox. The one Composio key keeps its grant after a connection is
+ * revoked, so without this a second person could take over the account the first one connected, simply by finishing a
+ * link while the key still points at it. The first agent to connect a mailbox keeps the claim until an operator clears
+ * it (by removing the mailbox from the old connection row). The same agent may connect it again. Call it under the same
+ * lock as assertGmailBindable. Only a count comes back, so nothing about the other agent is revealed.
+ */
+export async function assertMailboxUnclaimed(db: Queryable, agentId: string, mailbox: string): Promise<void> {
+  const { rows } = await db.query<{ n: number }>(
+    "select count(*)::int as n from connections where vendor = 'composio_connect' and mailbox = $1 and agent_id <> $2",
+    [mailbox.trim().toLowerCase(), agentId],
+  );
+  if (rows[0]!.n > 0) {
+    throw new GmailConnectionError(
+      "mailbox_claimed",
+      "This Gmail account was already connected by someone else on this deployment. Ask the operator to release it before connecting it again.",
+    );
+  }
 }
 
 async function assertSingleActive(db: Queryable, exceptConnectionId: string | null): Promise<void> {

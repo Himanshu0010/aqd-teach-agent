@@ -67,7 +67,7 @@ export default function GmailScopeForm({
 
   if (loadError) return <p className="notice bad" role="alert">{loadError}</p>;
   if (!data) return <p className={styles.muted} role="status">Loading your Gmail connections…</p>;
-  if (!data.gmailAvailable) return <p className="notice warn">Gmail is not set up on this deployment. Import example messages instead.</p>;
+  if (!data.gmailAvailable) return <p className="notice warn">Gmail is not available to your account on this deployment. Import example messages instead.</p>;
   const connections = usableGmailConnections(data.connections);
   if (connections.length === 0) {
     return (

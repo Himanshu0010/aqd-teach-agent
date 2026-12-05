@@ -14,6 +14,7 @@ import { InterpretGoal } from "../../agents/platform/interpret-goal";
 import { ResearchEvidence } from "../../agents/platform/research-evidence";
 import { SynthesizeManual } from "../../agents/platform/synthesize-manual";
 import { platformFlueDb } from "./config";
+import { markFlueStore, removeFlueStore, restrictFlueStore } from "./flue-store";
 
 export { PLATFORM_AGENT_NAMES, type PlatformAgentName };
 
@@ -21,7 +22,7 @@ export { PLATFORM_AGENT_NAMES, type PlatformAgentName };
 export const PLATFORM_AGENTS: readonly Agent[] = Object.freeze([InterpretGoal, ResearchEvidence, SynthesizeManual, ClassifyMail]);
 
 type FlueHandle = { stop(): Promise<void> };
-type FlueState = { boot?: Promise<void>; flue?: FlueHandle; agents?: Map<string, Agent> };
+type FlueState = { boot?: Promise<void>; flue?: FlueHandle; agents?: Map<string, Agent>; rotation?: Promise<string[]> };
 const g = globalThis as typeof globalThis & { __aqdPlatformFlue?: FlueState };
 const state: FlueState = (g.__aqdPlatformFlue ??= {});
 
@@ -32,6 +33,8 @@ const nameOf = (agent: Agent): string => (agent as Agent & { agentName?: string 
  * later call tries again. The database path is read when the boot starts.
  */
 export function startPlatformFlue(): Promise<void> {
+  // A rotation is deleting the journal: wait for it, so nothing boots on the file that is about to go.
+  if (state.rotation) return state.rotation.then(() => startPlatformFlue());
   state.boot ??= (async () => {
     // Keep the very functions given to start(): registration is by identity.
     const agents = new Map(PLATFORM_AGENTS.map((agent) => [nameOf(agent), agent] as const));
@@ -44,6 +47,32 @@ export function startPlatformFlue(): Promise<void> {
     throw error;
   });
   return state.boot;
+}
+
+/**
+ * Retention for the Flue journal: stops the runtime (which lets work in flight finish), deletes the SQLite file and its side
+ * files, and boots a fresh runtime on a new, empty file with owner-only permissions. Stage attempts that were still open
+ * lose their Flue instance and fail once; the job's next attempt starts a new one, so nothing is lost but one model call.
+ * Another caller of startPlatformFlue() during a rotation waits for it. Returns the files removed. An in-memory journal
+ * has nothing on disk, so there is nothing to rotate.
+ */
+export function rotatePlatformFlue(now: Date = new Date()): Promise<string[]> {
+  const dbPath = platformFlueDb();
+  if (dbPath === ":memory:") return Promise.resolve([]);
+  state.rotation ??= (async () => {
+    await stopPlatformFlue();
+    const removed = await removeFlueStore(dbPath);
+    await markFlueStore(dbPath, now, { replace: true });
+    return removed;
+  })().finally(() => {
+    state.rotation = undefined;
+  });
+  const rotation = state.rotation;
+  return rotation.then(async (removed) => {
+    await startPlatformFlue();
+    await restrictFlueStore(dbPath);
+    return removed;
+  });
 }
 
 /** The registered agent with this pinned name, as passed to start(). Call startPlatformFlue() first. */
