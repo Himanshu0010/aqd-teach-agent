@@ -47,11 +47,11 @@ test("turns older than the retention window are deleted and newer ones stay, 180
       const recent = await turn(pool, agent.id, daysAgo(1), "recent");
       const theirOld = await turn(pool, other.id, daysAgo(400), "their old turn");
       const counts = await purgeExpiredOwnerData(pool, NOW);
-      assert.deepEqual(counts, { ownerTurns: 3, ownerNotices: 0, emailChallenges: 0, ownerStageResults: 0 }, "it runs for every agent at once");
+      assert.deepEqual(counts, { ownerTurns: 3, ownerNotices: 0, emailChallenges: 0, ownerStageResults: 0, pendingMemory: 0 }, "it runs for every agent at once");
       const left = (await pool.query<{ id: string }>("select id from owner_turns order by created_at")).rows.map((row) => row.id);
       assert.deepEqual(left, [fresh, recent]);
       assert.ok(![old, edge, theirOld].some((id) => left.includes(id)));
-      assert.deepEqual(await purgeExpiredOwnerData(pool, NOW), { ownerTurns: 0, ownerNotices: 0, emailChallenges: 0, ownerStageResults: 0 }, "running it again changes nothing");
+      assert.deepEqual(await purgeExpiredOwnerData(pool, NOW), { ownerTurns: 0, ownerNotices: 0, emailChallenges: 0, ownerStageResults: 0, pendingMemory: 0 }, "running it again changes nothing");
     });
   });
 });
@@ -81,7 +81,7 @@ test("notices are kept 90 days and spent email codes go at their expiry", { skip
       await pool.query("insert into email_challenges (agent_id, address, code_hash, expires_at) values ($1, 'a@acme.test', $2, $3), ($4, 'b@acme.test', $5, $6)", [
         agent.id, sha256Hex("1"), new Date(NOW.getTime() - 1000), other.id, sha256Hex("2"), new Date(NOW.getTime() + 60_000),
       ]);
-      assert.deepEqual(await purgeExpiredOwnerData(pool, NOW), { ownerTurns: 0, ownerNotices: 2, emailChallenges: 1, ownerStageResults: 0 });
+      assert.deepEqual(await purgeExpiredOwnerData(pool, NOW), { ownerTurns: 0, ownerNotices: 2, emailChallenges: 1, ownerStageResults: 0, pendingMemory: 0 });
       assert.equal(await count(pool, "owner_notices"), 1);
       assert.deepEqual((await pool.query("select address from email_challenges")).rows, [{ address: "b@acme.test" }], "a code that can still be used is kept");
     });
@@ -193,7 +193,7 @@ test("the worker runs it in its retention sweep, logs the counts, and a failure 
       await turn(pool, agent.id, daysAgo(1));
       await worker.tickOnce();
       assert.equal(await count(pool, "owner_turns"), 1);
-      assert.deepEqual(log.named("retention.owner_purged")[0]!.fields, { ownerTurns: 1, ownerNotices: 0, emailChallenges: 0, ownerStageResults: 0 });
+      assert.deepEqual(log.named("retention.owner_purged")[0]!.fields, { ownerTurns: 1, ownerNotices: 0, emailChallenges: 0, ownerStageResults: 0, pendingMemory: 0 });
       assert.ok(!(await pool.query("select 1 from owner_turns where id = $1", [old])).rowCount);
 
       // Nothing to purge logs nothing; and a bad setting is logged by name and class, and the evidence purge still ran.
