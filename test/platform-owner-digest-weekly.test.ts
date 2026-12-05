@@ -492,8 +492,10 @@ test("the view is the day so far by default in the owner's zone, the week with t
     const seed = await running(pool, "shadow", { startedDaysAgo: 30 });
     await setProfileField(pool, { agentId: seed.agent.id, key: "timezone", value: "Asia/Dubai", source: "dashboard" });
     const now = new Date();
-    // One decision a minute ago (today in any zone), one three days ago (this week, not today).
-    await decide(pool, seed, { from: "a@newvendor.test", count: 6, ago: "1 minute" });
+    // Six decisions halfway through the owner's day so far, whatever time of day this runs (a fixed "a minute ago" would fall on
+    // yesterday just after midnight in Dubai), and two three days ago (this week, not today).
+    const halfway = `${Math.max(1, Math.floor((now.getTime() - digestPeriod("day", now, "Asia/Dubai").from.getTime()) / 2000))} seconds`;
+    await decide(pool, seed, { from: "a@newvendor.test", count: 6, ago: halfway });
     await decide(pool, seed, { from: "a@oldvendor.test", count: 2, ago: "3 days" });
 
     const day = await buildDigestView(pool, seed.agent.id, "day", now);
