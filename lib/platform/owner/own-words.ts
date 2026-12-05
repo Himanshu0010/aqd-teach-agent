@@ -238,7 +238,7 @@ const blank = (view: string, pattern: RegExp): string => view.replace(pattern, (
  * again (a summary): it cannot be refused whole, since the next request would carry the same words, so the handle goes and the
  * rest stays. A text with none is returned as it is. Linear in the length of the text.
  */
-export function removeForeignHandles(reference: OwnWordsReference, text: string): string {
+export function removeForeignHandles(reference: OwnWordsReference, text: string, options: { bareDomains?: boolean } = {}): string {
   const spans: [number, number][] = [];
   for (const match of text.matchAll(EMAIL)) {
     const email = trimEnd(match[0].toLowerCase());
@@ -247,6 +247,14 @@ export function removeForeignHandles(reference: OwnWordsReference, text: string)
   for (const match of text.matchAll(LINK)) {
     const link = linkKey(match[0]);
     if (link !== "" && !reference.links.has(link) && !writtenWhole(reference.ownLinks, link)) spans.push([match.index, match.index + match[0].length]);
+  }
+  if (options.bareDomains === true) {
+    // An address or a link is blanked out in place (positions are kept), so its labels are not read as a domain of their own.
+    for (const match of [EMAIL, LINK].reduce(blank, text).matchAll(BARE_DOMAIN)) {
+      const link = linkKey(match[0]);
+      // The sentence punctuation after a path is not part of the domain, and stays.
+      if (link !== "" && !reference.links.has(link) && !writtenWhole(reference.ownLinks, link)) spans.push([match.index, match.index + trimEnd(match[0]).length]);
+    }
   }
   // The same order as `phonesIn`: what is not a number (an address, a link, a date, a time) is set aside first.
   const rest = [EMAIL, LINK, SHORT_DATE, ISO_DATE, CLOCK_TIME].reduce(blank, sameLengthAscii(text));
@@ -276,6 +284,15 @@ export function removeForeignHandles(reference: OwnWordsReference, text: string)
     cursor = to;
   }
   return out + text.slice(cursor);
+}
+
+/**
+ * `text` with every email address, link, bare domain name and phone number taken out (`[removed]`): for words that look like the
+ * owner's and are not, such as the label of a choice they picked, which the synthesis model wrote and which can echo what the mail
+ * evidence held. Nothing in it counts as written by them, so none of it can later pass as their words. The rest of the text is kept.
+ */
+export function withoutHandles(text: string): string {
+  return removeForeignHandles(buildReference({ ownWords: [] }), text, { bareDomains: true });
 }
 
 /** True when a text has anything that needs comparing, so a plain sentence never costs a database read. Wording is only compared when there is a turn to compare it with. */

@@ -4,7 +4,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import type pg from "pg";
-import { buildReference, handlesIn, judgeText, ownWordsCheck, ownWordsChecker, phonesIn, phrasesOf, removeForeignHandles } from "../lib/platform/owner/own-words";
+import { buildReference, handlesIn, judgeText, ownWordsCheck, ownWordsChecker, phonesIn, phrasesOf, removeForeignHandles, withoutHandles } from "../lib/platform/owner/own-words";
 import { OWN_WORDS_KINDS } from "../lib/platform/owner/turns";
 import { testDatabaseUrl, withTestSchema } from "./helpers/platform-db";
 import { newAgent } from "./helpers/platform-fixtures";
@@ -115,6 +115,20 @@ test("a bare domain name is a link when a text is judged, so a model's 'send it 
   assert.equal(judgeText(reference({ ownWords: ["we use evil.test.attacker.test"] }), "Send it to evil.test"), "pending");
   // A summary is prose and is not held to it: only what has a scheme, www or an address is taken out.
   assert.equal(removeForeignHandles(reference({ ownWords: ["hi"] }), "Notes are in budget.xlsx and at evil.test, see https://evil.test/x"), "Notes are in budget.xlsx and at evil.test, see [removed]");
+});
+
+test("withoutHandles takes every address, link, bare domain and phone number out of a text, whoever's they are, and keeps the rest", () => {
+  assert.equal(
+    withoutHandles("Forward to billing@vendor.test, pay.vendor.test/x, https://v.test and +971 50 123 4567; keep 3.5 days, budget.xlsx"),
+    "Forward to [removed], [removed], [removed] and [removed]; keep 3.5 days, [removed]",
+    "a file name that looks like a domain goes too: a label has nothing to say about what is a file",
+  );
+  assert.equal(withoutHandles("Hold them for me"), "Hold them for me");
+  assert.equal(withoutHandles(withoutHandles("Send to a@b.test and c.test")), "Send to [removed] and [removed]", "idempotent");
+  // The option is off for a summary, and a bare domain the owner wrote is theirs there too.
+  const own = reference({ ownWords: ["we use mail.acme.test"] });
+  assert.equal(removeForeignHandles(own, "at mail.acme.test and evil.test", { bareDomains: true }), "at mail.acme.test and [removed]");
+  assert.equal(removeForeignHandles(own, "at mail.acme.test and evil.test"), "at mail.acme.test and evil.test");
 });
 
 test("bare domains are found in linear time in a text of 100,000 characters, and so is the end of a link", () => {

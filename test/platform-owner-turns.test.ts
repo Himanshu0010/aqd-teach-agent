@@ -372,6 +372,21 @@ test("answers are one line each, a chosen label or the free text, with the promp
   assert.deepEqual(answersTurnText({}, questions), { ownerText: "", contextText: "" });
 });
 
+test("a handle in a chosen label is taken out of the answers turn, because the synthesis model wrote the label; free text is the owner's, whole", () => {
+  const questions = [
+    { id: "who", prompt: "Who should get vendor invoices?", choices: [{ id: "finance", label: "Finance (finance@vendor.test, +971 50 123 4567)" }, { id: "portal", label: "Upload them at pay.vendor.test/invoices or https://www.vendor.test/login" }, { id: "plain", label: "Hold them for me, 3.5 days at most" }] },
+    { id: "cc", prompt: "Who else should see it?", choices: [{ id: "none", label: "Nobody else" }] },
+  ];
+  assert.deepEqual(answersTurnText({ who: "finance", cc: "Copy cfo@acme.test and acme.test/team, or call +971 55 999 1234" }, questions), {
+    ownerText: "Finance ([removed], [removed])\nCopy cfo@acme.test and acme.test/team, or call +971 55 999 1234",
+    contextText: "Who should get vendor invoices?\nWho else should see it?",
+  });
+  assert.equal(answersTurnText({ who: "portal" }, questions).ownerText, "Upload them at [removed] or [removed]");
+  assert.equal(answersTurnText({ who: "plain" }, questions).ownerText, "Hold them for me, 3.5 days at most", "a label with no handle is kept as it is");
+  // Typing the same words as the label is free text, and theirs.
+  assert.equal(answersTurnText({ who: "Finance (finance@vendor.test, +971 50 123 4567)" }, questions).ownerText, "Finance (finance@vendor.test, +971 50 123 4567)");
+});
+
 test("a goal is recorded for a skill, in the owner's words, once for an unchanged skill", { skip }, async () => {
   await withTestSchema(async (pool) => {
     const agent = await newAgent(pool);
