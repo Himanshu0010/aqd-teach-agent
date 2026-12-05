@@ -69,6 +69,7 @@ lib/platform/
   mail/signing.ts      HMAC request signing/verification shared with the Email Worker
   policy.ts            deterministic rule evaluation over NormalizedMail + Classification
   decide.ts            mail.decide job: pinned version → classify (if needed) → decision (+ outbox row)
+  forward-payload.ts   the one outgoing message (fixed template, original-author attribution) and the effect key
   outbox.ts            authorize + send + reconcile; effect ledger
   transport/{types,fake,cloudflare-worker,cloudflare-rest}.ts
   sources/import.ts    .eml batch and CSV import into evidence_refs
@@ -153,7 +154,7 @@ Reasons are a stable code, or `code:detail` with the rule id or recipient id the
 5. No match → `review` with reason `no_rule` (the default row of the manual).
 6. `forward` resolves `recipientId` against the version's approved recipients. Unknown recipient → `review` with `unknown_recipient`.
 
-`decide.ts` adds live-only checks before creating an outbox row: recipient is in `activations.allowed_recipients`, recipient is not the shared address or the source list address, mode and generation still match the pinned values. A failed check records the decision with action `review` and reason, and no outbox row.
+`decide.ts` adds live-only checks before creating an outbox row: recipient is in `activations.allowed_recipients`, recipient is not the shared address or the source list address, mode and generation still match the pinned values. A failed check records the decision with action `review`, reason `live_check:<why>` (`no_activation`, `paused`, `mode_changed`, `generation_changed`, `version_changed`, `recipient_not_allowed`, `recipient_is_shared_address`, `recipient_is_source`), and no outbox row. The activation is re-read `for update` in the transaction that writes the decision, so a pause committed before it is seen. The feed's own addresses are the address of a `sender:` identity, the `mailto:` addresses in `List-Post`, and, for a `list:` identity, the From address. Shadow decisions never write an outbox row.
 
 Classification is needed only when the version has a `category` predicate that could change the outcome. Deterministic-only versions never call the model.
 
@@ -165,7 +166,7 @@ Shared by `workers/email-ingress/src/signing.ts` and `lib/platform/mail/signing.
 - `canonical` = `${METHOD}\n${pathname}\n${timestamp}\n${keyId}\n${sha256hex(rawBody)}`.
 - Verifier: constant-time compare, key id must match, `|now − timestamp| ≤ 300`, body ≤ 1 MiB. Verify before JSON parsing.
 - `POST /api/platform/ingress/email` body (JSON): `{ v: 1, envelope: { from, to }, receivedAt, rawSize, rawSha256, raw: base64 | null, truncated: boolean, cfAuthenticationResults: string | null }`. The Worker reads at most 512 KiB of raw MIME. Over the cap it sends `raw: null, truncated: true` and the app records a review reason.
-- App responses: `200 { status: 'admitted' | 'duplicate' | 'unassigned' | 'contested' | 'rejected', eventId }` only after the transaction commits. `401` bad signature. `400` malformed body. `5xx` transient. The Worker throws on any non-2xx except 400/401 so Cloudflare returns a temporary SMTP failure and the sender retries. On 400/401 it calls `message.setReject()` with a short reason.
+- App responses: `200 { status: 'admitted' | 'duplicate' | 'duplicate_conflict' | 'unassigned' | 'contested' | 'rejected', eventId }` only after the transaction commits. `401` bad signature. `400` malformed body, including a raw message that does not match its `rawSha256`. `413` body over 1 MiB. `503` platform not configured, credentials missing, or a database error (transient). The Worker throws on any non-2xx except 400/401 so Cloudflare returns a temporary SMTP failure and the sender retries. On 400/401 it calls `message.setReject()` with a short reason.
 - Delivery key: `sha256(source_identity + '\n' + normalized Message-ID)`, or a content fingerprint (from, to, subject, date, first 4 KiB of text) when Message-ID is missing. A repeat key with the same `content_hash` → `duplicate`. Same key with different content → `duplicate_conflict` and review. Because `inbound_events.delivery_key` is unique, the conflicting copy is stored under `sha256(delivery key + '\n' + content_hash)`, so a retry of that copy dedups the same way.
 - Worker `/send` (outbound): `POST /send`, same signing scheme with the send credential, body `{ v: 1, effectKey, from, to, subject, text }`. The Worker builds a `text/plain; charset=utf-8` MIME message with header `X-AQD-Effect: <effectKey>` and sends through `env.SEND_EMAIL`. Response `200 { accepted: true, messageId }` or `4xx/5xx { accepted: false, error }`.
 
@@ -179,7 +180,7 @@ Candidate identities, in priority order:
 
 Only verdicts from a trusted `Authentication-Results` issuer count (default `mx.cloudflare.net`, the authserv-id Cloudflare Email Routing writes; confirm it in the provider spike). An untrusted or missing issuer yields no candidates, and the shared address is never a candidate.
 
-Admission resolves exactly one enabled binding at the shared address among the candidates. None → `unassigned` (kept out of owner activity and model input). More than one → `contested`. Failing authentication never produces a binding match.
+Admission resolves exactly one enabled binding at the shared address among the candidates. None → `unassigned` (kept out of owner activity and model input). More than one → `contested`. Failing authentication never produces a binding match. A matched binding whose skill has no activation yet cannot pin a version or generation, so its mail is recorded as `unassigned` with review reason `no_activation` and no text. A message addressed to anything but the shared agent address is recorded as `rejected` (metadata only, answered 200). A `duplicate_conflict` copy is pinned like an admitted event and keeps its mail so the owner can see it, with review reason `message_id_reused`; it never gets a `mail.decide` job.
 
 **Enrolling a feed.** The owner never names a feed. Each skill has an enrollment code, `aqd-enroll-` plus 24 hex characters derived from the agent and skill ids (`enrollmentCode`), which the dashboard shows. The owner sends a message carrying the code in its subject or text through the feed to enroll, and `POST /api/agent/skills/[id]/bindings` takes that message's event id. The platform enrolls the identity ingress recorded for it, at the address it was delivered to, and writes the proof itself. The message must be an unassigned event that carries this skill's code; a missing, foreign, or unmarked message all get one answer. Owning a feed therefore means being able to get a message through it: that proves a `sender:` identity to the person who can sign as that sender, and a `list:` identity (offered only for a trusted relay) to anyone who can post to the list, which is as much as the platform can establish without the list's administrator.
 

@@ -1,14 +1,26 @@
-// Fixtures for the owner-scoped repository tests. They build state through the real repository functions wherever
-// one exists, so the tests exercise the same paths production does.
-import { randomUUID } from "node:crypto";
+// Fixtures for the owner-scoped repository tests and the mail ingress and decision tests. They build state through the
+// real repository functions wherever one exists, so the tests exercise the same paths production does.
+import assert from "node:assert/strict";
+import { randomBytes, randomUUID } from "node:crypto";
 import type pg from "pg";
 import * as v from "valibot";
-import { enrollmentCode } from "../../lib/platform/activations";
+import {
+  enrollBinding,
+  enrollmentCode,
+  setActivation,
+  type Activation,
+  type TriggerBinding,
+} from "../../lib/platform/activations";
 import { ensurePersonalAgent, getAgent, type PersonalAgent } from "../../lib/platform/agents";
-import { ManualProposal, type NormalizedMail, type Recipient } from "../../lib/platform/contracts";
+import { ManualProposal, type ActivationMode, type IngressBody, type NormalizedMail, type Recipient } from "../../lib/platform/contracts";
+import type { Queryable } from "../../lib/platform/db";
+import { sha256Hex } from "../../lib/platform/digest";
+import type { Job } from "../../lib/platform/jobs";
+import { admitInbound, INGRESS_PATH, type AdmissionStatus, type AdmitOptions, type IngressRequest } from "../../lib/platform/mail/ingress";
+import { signRequest } from "../../lib/platform/mail/signing";
 import { EVALUATOR_VERSION } from "../../lib/platform/policy";
 import { approveVersion, createEmailSkill, getSkill, proposalDigest, transitionAuthoring, type Skill, type SkillVersion } from "../../lib/platform/skills";
-import { normalizedMail } from "../fixtures/mail";
+import { buildMessage, cloudflareAuthResults, GROUP_ADDRESS, normalizedMail, SHARED_ADDRESS, type AuthResultsInput } from "../fixtures/mail";
 
 // Approvals in these fixtures record the real evaluator version, as the dashboard will.
 export { EVALUATOR_VERSION };
@@ -62,10 +74,11 @@ export type ReviewedRun = { skill: Skill; runId: string; manual: ManualProposal;
 export async function seedReviewedRun(
   pool: pg.Pool,
   agent: PersonalAgent,
-  options: { skill?: Skill; recipients?: readonly Recipient[]; title?: string; revision?: number } = {},
+  options: { skill?: Skill; recipients?: readonly Recipient[]; title?: string; revision?: number; manual?: ManualProposal } = {},
 ): Promise<ReviewedRun> {
-  const recipients = [...(options.recipients ?? [FINANCE])];
-  const manual = manualFixture(recipients);
+  // A given manual brings its own recipients unless the caller names them.
+  const recipients = [...(options.recipients ?? options.manual?.recipients ?? [FINANCE])];
+  const manual = options.manual ?? manualFixture(recipients);
   const revision = options.revision ?? 1;
   // An existing skill is re-read: the object the caller holds may predate its latest transitions.
   let skill = options.skill
@@ -100,7 +113,10 @@ export async function approveRun(pool: pg.Pool, agent: PersonalAgent, run: Revie
 }
 
 /** An agent with one email skill and its first approved version. */
-export async function seedApproved(pool: pg.Pool, options: { agent?: PersonalAgent; recipients?: readonly Recipient[]; title?: string } = {}) {
+export async function seedApproved(
+  pool: pg.Pool,
+  options: { agent?: PersonalAgent; recipients?: readonly Recipient[]; title?: string; manual?: ManualProposal } = {},
+) {
   const agent = options.agent ?? (await newAgent(pool));
   const run = await seedReviewedRun(pool, agent, options);
   const version = await approveRun(pool, agent, run);
@@ -151,4 +167,255 @@ export async function captureTestMessage(
     ],
   );
   return rows[0]!.id;
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Mail ingress and decision fixtures
+//
+// Everything below goes through the real paths: a feed is enrolled by posting a signed test message that carries the
+// skill's enrollment code and then calling enrollBinding with the event that ingress recorded, and mail arrives as a
+// signed request that admitInbound verifies. Names and addresses are made up (example.com and friends).
+
+/** Credentials the tests sign with. The secret is random per process and never leaves it. */
+export const INGRESS_CREDENTIALS = { keyId: "test-ingress-key", secret: randomBytes(32).toString("hex") } as const;
+/** The shared agent address tests deliver to. */
+export const AGENT_ADDRESS = SHARED_ADDRESS;
+
+const INGRESS_ENV = ["AQD_EMAIL_INGRESS_SECRET", "AQD_EMAIL_INGRESS_KEY_ID", "AQD_AGENT_EMAIL_ADDRESS"] as const;
+
+/** Runs fn with the ingress credentials and the shared address in the environment, then restores whatever was there. */
+export async function withIngressEnv<T>(fn: () => Promise<T>, overrides: Partial<Record<(typeof INGRESS_ENV)[number], string | undefined>> = {}): Promise<T> {
+  const previous = INGRESS_ENV.map((name) => [name, process.env[name]] as const);
+  const values = {
+    AQD_EMAIL_INGRESS_SECRET: INGRESS_CREDENTIALS.secret,
+    AQD_EMAIL_INGRESS_KEY_ID: INGRESS_CREDENTIALS.keyId,
+    AQD_AGENT_EMAIL_ADDRESS: AGENT_ADDRESS,
+    ...overrides,
+  };
+  for (const name of INGRESS_ENV) {
+    const value = values[name];
+    if (value === undefined) delete process.env[name];
+    else process.env[name] = value;
+  }
+  try {
+    return await fn();
+  } finally {
+    for (const [name, value] of previous) {
+      if (value === undefined) delete process.env[name];
+      else process.env[name] = value;
+    }
+  }
+}
+
+export type InboundMailInput = {
+  /** The From address. Its domain is what DKIM and DMARC authenticate unless `auth` says otherwise. */
+  from: string;
+  fromName?: string;
+  /** The SMTP envelope sender; default `from`. Empty for a bounce. */
+  envelopeFrom?: string;
+  /** The envelope recipient; default the shared agent address. */
+  envelopeTo?: string;
+  subject?: string;
+  text?: string;
+  /** The Message-ID header; default a fresh one. `null` leaves the header out. */
+  messageId?: string | null;
+  date?: string;
+  headers?: readonly (readonly [name: string, value: string])[];
+  /** Authentication-Results as Cloudflare reports it. Default: DKIM, DMARC, and SPF all pass for the sender's domain. `null` means there were none. */
+  auth?: AuthResultsInput | null;
+};
+
+export type InboundMail = { raw: string; envelope: { from: string; to: string }; authResults: string | null };
+
+const domainOf = (address: string) => address.slice(address.lastIndexOf("@") + 1).toLowerCase();
+
+/** A message as the Email Worker would hand it over, with the Authentication-Results Cloudflare would have written. */
+export function inboundMail(input: InboundMailInput): InboundMail {
+  const envelopeFrom = input.envelopeFrom ?? input.from;
+  const auth: AuthResultsInput | null =
+    input.auth === undefined
+      ? {
+          dkim: [{ domain: domainOf(input.from) }],
+          spf: envelopeFrom === "" ? null : { domain: domainOf(envelopeFrom), mailfrom: envelopeFrom },
+          dmarc: { domain: domainOf(input.from) },
+        }
+      : input.auth;
+  const authResults = auth === null ? null : cloudflareAuthResults(auth);
+  const headers: (readonly [string, string])[] = [
+    ["Return-Path", envelopeFrom === "" ? "<>" : `<${envelopeFrom}>`],
+    ["From", input.fromName === undefined ? input.from : `"${input.fromName}" <${input.from}>`],
+    ["To", GROUP_ADDRESS],
+    ["Subject", input.subject ?? "Invoice INV-2001 for March services"],
+    ["Date", input.date ?? "Mon, 02 Mar 2026 09:15:00 +0000"],
+    ...(input.messageId === null ? [] : [["Message-ID", input.messageId ?? `<${randomUUID()}@${domainOf(input.from)}>`] as const]),
+    ["MIME-Version", "1.0"],
+    ["Content-Type", "text/plain; charset=utf-8"],
+    ...(input.headers ?? []),
+  ];
+  return {
+    raw: buildMessage({ headers, body: input.text ?? "Please find invoice INV-2001 for March services. Amount due: EUR 640.00.", authResults }),
+    envelope: { from: envelopeFrom, to: input.envelopeTo ?? AGENT_ADDRESS },
+    authResults,
+  };
+}
+
+/** The wire body the Email Worker would post for a message. Override fields to build a hostile or broken one. */
+export function ingressBody(mail: InboundMail, overrides: Partial<IngressBody> = {}): IngressBody {
+  const bytes = Buffer.from(mail.raw, "utf8");
+  return {
+    v: 1,
+    envelope: mail.envelope,
+    receivedAt: new Date().toISOString(),
+    rawSize: bytes.byteLength,
+    rawSha256: sha256Hex(bytes),
+    raw: bytes.toString("base64"),
+    truncated: false,
+    cfAuthenticationResults: mail.authResults,
+    ...overrides,
+  };
+}
+
+export type SignOptions = { timestamp?: number; secret?: string; keyId?: string; pathname?: string; method?: string };
+
+/** A signed request exactly as admitInbound takes it. A string body is signed and sent as is, so tests can send bytes that are not JSON. */
+export async function signedIngress(body: IngressBody | string, options: SignOptions = {}): Promise<IngressRequest> {
+  const rawBody = typeof body === "string" ? body : JSON.stringify(body);
+  const method = options.method ?? "POST";
+  const pathname = options.pathname ?? INGRESS_PATH;
+  const headers = await signRequest({
+    secret: options.secret ?? INGRESS_CREDENTIALS.secret,
+    keyId: options.keyId ?? INGRESS_CREDENTIALS.keyId,
+    method,
+    pathname,
+    body: rawBody,
+    timestamp: options.timestamp,
+  });
+  return { rawBody, headers, method, pathname };
+}
+
+/** The same signed request as a fetch Request, for calling a route handler. */
+export async function ingressRequest(body: IngressBody | string, options: SignOptions = {}): Promise<Request> {
+  const signed = await signedIngress(body, options);
+  return new Request(`http://localhost${signed.pathname}`, { method: signed.method, headers: signed.headers as Record<string, string>, body: signed.rawBody });
+}
+
+export type Admission = { status: AdmissionStatus; eventId: string };
+
+/** Delivers a message through the real signed path and returns what ingress recorded. Fails the test if ingress refused it. */
+export async function deliver(db: Queryable, mail: InboundMail, options: AdmitOptions & { body?: Partial<IngressBody> } = {}): Promise<Admission> {
+  const { body, ...admit } = options;
+  const outcome = await admitInbound(db, await signedIngress(ingressBody(mail, body)), admit);
+  assert.ok(outcome.ok, `ingress refused the delivery: ${JSON.stringify(outcome)}`);
+  return { status: outcome.status, eventId: outcome.eventId };
+}
+
+/** A manual whose rules need no classifier: a subject rule forwards invoices, bank changes and anything else go to review. */
+export function deterministicManualFixture(recipients: readonly Recipient[] = [FINANCE]): ManualProposal {
+  const base = manualFixture(recipients);
+  return v.parse(ManualProposal, {
+    ...base,
+    categories: [],
+    rules: [
+      base.rules.find((rule) => rule.id === "bank-change"),
+      {
+        id: "invoice-subject-to-finance", priority: 80,
+        all: [{ type: "subject_contains", terms: ["invoice"] }, { type: "from_domain", domains: ["vendor.example.com"] }],
+        action: "forward", recipientId: recipients[0]?.id ?? FINANCE.id,
+        rationale: "Mail with invoice in the subject goes to Finance.", evidenceIds: ["ev-1", "ev-2"], counterexampleIds: [], support: 30,
+      },
+      base.rules.find((rule) => rule.id === "auto-reports"),
+    ],
+  });
+}
+
+let feedCounter = 0;
+
+export type FeedOptions = {
+  /** A new agent when omitted. */
+  agent?: PersonalAgent;
+  /** The sender the feed is enrolled as. Default a fresh `billing@feedN.vendor.example.com`, which the fixture rules recognize. */
+  sender?: string;
+  /** The activation mode, or `null` for a skill nobody has activated. Default `shadow`. */
+  mode?: ActivationMode | null;
+  recipients?: readonly Recipient[];
+  /** Where a live activation may forward. Default the addresses of the recipients. */
+  allowedRecipients?: readonly string[];
+  /** Default `manualFixture` (a category rule, a bank-change review rule, and an auto-reply skip rule). */
+  manual?: ManualProposal;
+  title?: string;
+  /** How the enrollment test message is delivered (relay domains to trust, or a message that authenticates differently). */
+  enroll?: AdmitOptions & { mail?: Partial<InboundMailInput> };
+};
+
+export type Feed = {
+  agent: PersonalAgent;
+  skill: Skill;
+  version: SkillVersion;
+  binding: TriggerBinding;
+  activation: Activation | null;
+  sender: string;
+  /** A message from this feed's sender, authenticated as it. */
+  mail: (overrides?: Partial<InboundMailInput>) => InboundMail;
+};
+
+/**
+ * Enrolls the feed of `sender` for a skill the way the dashboard does: a test message with the skill's code, then
+ * enrollBinding. `mail` changes the test message (for example its authentication, to enroll a feed that only passes SPF).
+ */
+export async function enrollFeed(
+  db: Queryable,
+  seed: { agent: PersonalAgent; skill: Skill },
+  sender: string,
+  options: AdmitOptions & { mail?: Partial<InboundMailInput> } = {},
+): Promise<TriggerBinding> {
+  const { mail, ...admit } = options;
+  const code = enrollmentCode(seed.agent.id, seed.skill.id);
+  const test = await deliver(db, inboundMail({ from: sender, subject: `Test message ${code}`, ...mail }), admit);
+  assert.equal(test.status, "unassigned", "the test message must arrive from a feed nobody enrolled");
+  return enrollBinding(db, { agentId: seed.agent.id, skillId: seed.skill.id, eventId: test.eventId }, `owner:${seed.agent.ownerId}`);
+}
+
+/** An agent with an approved email skill, an enrolled feed, and an activation in the requested mode. Needs `withIngressEnv`. */
+export async function seedFeed(pool: pg.Pool, options: FeedOptions = {}): Promise<Feed> {
+  const sender = options.sender ?? `billing@feed${++feedCounter}.vendor.example.com`;
+  const seed = await seedApproved(pool, { agent: options.agent, recipients: options.recipients, manual: options.manual, title: options.title });
+  const binding = await enrollFeed(pool, seed, sender, options.enroll);
+  const mode = options.mode === undefined ? "shadow" : options.mode;
+  const recipients = options.recipients ?? seed.run.recipients;
+  const activation =
+    mode === null
+      ? null
+      : await setActivation(pool, {
+          agentId: seed.agent.id,
+          skillId: seed.skill.id,
+          versionId: seed.version.id,
+          mode,
+          allowedRecipients: options.allowedRecipients ?? (mode === "live" ? recipients.map((recipient) => recipient.address) : undefined),
+          actor: `owner:${seed.agent.ownerId}`,
+        });
+  return { agent: seed.agent, skill: seed.skill, version: seed.version, binding, activation, sender, mail: (overrides) => inboundMail({ from: sender, ...overrides }) };
+}
+
+/** The job as handleMailDecide takes it, read from the queue by the event it was enqueued for. */
+export async function decideJobFor(pool: pg.Pool, eventId: string): Promise<Pick<Job, "id" | "agentId" | "payload">> {
+  const { rows } = await pool.query<{ id: string; agent_id: string; payload: unknown }>("select id, agent_id, payload from jobs where kind = 'mail.decide' and ref_id = $1", [eventId]);
+  assert.ok(rows[0], "no mail.decide job for the event");
+  return { id: rows[0].id, agentId: rows[0].agent_id, payload: rows[0].payload };
+}
+
+/** A classify stage attempt row, as the stage runner leaves one, for a decision to point at. */
+export async function seedClassifyAttempt(pool: pg.Pool, job: Pick<Job, "id" | "agentId">): Promise<string> {
+  const id = randomUUID();
+  await pool.query(
+    `insert into stage_attempts (id, job_id, agent_id, attachment_revision, stage, flue_agent, instance_id, idempotency_key, input_digest)
+     values ($1, $2, $3, 0, 'classify', 'platform-classify-mail', $4, $5, $6)`,
+    [id, job.id, job.agentId, `classify-${id}`, randomUUID(), sha256Hex(id)],
+  );
+  return id;
+}
+
+/** `select count(*) ...` as a number. */
+export async function countRows(pool: pg.Pool, sql: string, params: unknown[] = []): Promise<number> {
+  const { rows } = await pool.query<{ n: number }>(`select count(*)::int as n from (${sql}) as counted`, params);
+  return rows[0]!.n;
 }

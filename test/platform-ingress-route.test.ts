@@ -1,0 +1,233 @@
+import assert from "node:assert/strict";
+import { format } from "node:util";
+import { test } from "node:test";
+import type pg from "pg";
+import { closePlatformPool } from "../lib/platform/db";
+import { sha256Hex } from "../lib/platform/digest";
+import { MAX_INGRESS_BODY_BYTES } from "../lib/platform/mail/ingress";
+import { testDatabaseUrl, withTestSchema } from "./helpers/platform-db";
+import {
+  countRows,
+  inboundMail,
+  ingressBody,
+  ingressRequest,
+  INGRESS_CREDENTIALS,
+  seedFeed,
+  withIngressEnv,
+} from "./helpers/platform-fixtures";
+
+const route = await import("../app/api/platform/ingress/email/route");
+const { POST } = route;
+
+const skip = !testDatabaseUrl();
+const UNREACHABLE_DATABASE = "postgresql://postgres:unused@127.0.0.1:1/none";
+
+async function withEnv<T>(values: Record<string, string | undefined>, fn: () => Promise<T>): Promise<T> {
+  const previous = Object.keys(values).map((name) => [name, process.env[name]] as const);
+  for (const [name, value] of Object.entries(values)) {
+    if (value === undefined) delete process.env[name];
+    else process.env[name] = value;
+  }
+  try {
+    return await fn();
+  } finally {
+    await closePlatformPool();
+    for (const [name, value] of previous) {
+      if (value === undefined) delete process.env[name];
+      else process.env[name] = value;
+    }
+  }
+}
+
+/** Runs fn with the route's database pointed at the test schema, the ingress credentials set, and the logs collected. */
+async function withRoute(fn: (pool: pg.Pool) => Promise<void>, logs: string[] = []): Promise<void> {
+  await withIngressEnv(() =>
+    withTestSchema(async (pool) => {
+      const schema = (await pool.query<{ schema: string }>("select current_schema() as schema")).rows[0]!.schema;
+      const url = new URL(testDatabaseUrl()!);
+      url.searchParams.set("options", `-c search_path=${schema}`);
+      await withEnv({ AQD_PLATFORM_DATABASE_URL: url.toString() }, () => collecting(logs, () => fn(pool)));
+    }),
+  );
+}
+
+/** Runs fn while console output (warn, error, log, info) is collected into `logs`. */
+async function collecting<T>(logs: string[], fn: () => Promise<T>): Promise<T> {
+  const original = { warn: console.warn, error: console.error, log: console.log, info: console.info };
+  for (const name of Object.keys(original) as (keyof typeof original)[]) console[name] = (...args: unknown[]) => void logs.push(format(...args));
+  try {
+    return await fn();
+  } finally {
+    Object.assign(console, original);
+  }
+}
+
+const json = async (response: Response) => (await response.json()) as Record<string, unknown>;
+
+// ---------------------------------------------------------------------------------------------------------------
+// With a database
+
+test("a signed delivery is committed and answered 200 with its status and event id", { skip }, async () => {
+  const logs: string[] = [];
+  await withRoute(async (pool) => {
+    const feed = await seedFeed(pool, { mode: "live" });
+    const mail = feed.mail({ messageId: "<route-1@vendor.example.com>", text: "Text that must never reach a log." });
+
+    const response = await POST(await ingressRequest(ingressBody(mail)));
+    assert.equal(response.status, 200);
+    assert.equal(response.headers.get("cache-control"), "no-store");
+    const body = await json(response);
+    assert.equal(body.status, "admitted");
+    assert.match(String(body.eventId), /^[0-9a-f-]{36}$/);
+
+    const event = (await pool.query<{ agent_id: string; mode: string }>("select agent_id, mode from inbound_events where id = $1", [body.eventId])).rows[0];
+    assert.equal(event?.agent_id, feed.agent.id);
+    assert.equal(event?.mode, "live");
+    assert.equal(await countRows(pool, "select 1 from jobs where kind = 'mail.decide' and ref_id = $1", [body.eventId]), 1);
+
+    // The Worker retrying the same delivery is answered 200 with the same event.
+    const again = await json(await POST(await ingressRequest(ingressBody(mail))));
+    assert.deepEqual(again, { status: "duplicate", eventId: body.eventId });
+  }, logs);
+  assert.deepEqual(logs, [], "an accepted delivery logs nothing");
+});
+
+test("mail from a stranger and mail to another address are answered 200 so the Worker does not retry them", { skip }, async () => {
+  await withRoute(async (pool) => {
+    await seedFeed(pool, { mode: "live" });
+    const stranger = await json(await POST(await ingressRequest(ingressBody(inboundMail({ from: "someone@elsewhere.example.net" })))));
+    assert.equal(stranger.status, "unassigned");
+    const misaddressed = await json(await POST(await ingressRequest(ingressBody(inboundMail({ from: "someone@elsewhere.example.net", envelopeTo: "other@agents.example.org" })))));
+    assert.equal(misaddressed.status, "rejected");
+    assert.equal(await countRows(pool, "select 1 from jobs where kind = 'mail.decide'"), 0);
+  });
+});
+
+test("a bad signature, a stale timestamp, or a tampered body is answered 401 and stores nothing", { skip }, async () => {
+  const logs: string[] = [];
+  await withRoute(async (pool) => {
+    const feed = await seedFeed(pool, { mode: "live" });
+    const body = ingressBody(feed.mail({ text: "Secret text of a refused request." }));
+    const events = await countRows(pool, "select 1 from inbound_events");
+    const now = Math.floor(Date.now() / 1000);
+
+    const wrongSecret = await POST(await ingressRequest(body, { secret: "y".repeat(48) }));
+    assert.equal(wrongSecret.status, 401);
+    assert.deepEqual(await json(wrongSecret), { error: "unauthorized" }, "the response does not say which check failed");
+    assert.equal((await POST(await ingressRequest(body, { timestamp: now - 600 }))).status, 401);
+    assert.equal((await POST(await ingressRequest(body, { keyId: "other-key" }))).status, 401);
+    assert.equal((await POST(new Request("http://localhost/api/platform/ingress/email", { method: "POST", body: JSON.stringify(body) }))).status, 401, "no signature headers at all");
+
+    const signed = await ingressRequest(body);
+    const tampered = new Request(signed.url, { method: "POST", headers: signed.headers, body: JSON.stringify({ ...body, envelope: { ...body.envelope, from: "attacker@evil.example.net" } }) });
+    assert.equal((await POST(tampered)).status, 401);
+
+    assert.equal(await countRows(pool, "select 1 from inbound_events"), events);
+    assert.equal(await countRows(pool, "select 1 from jobs where kind = 'mail.decide'"), 0);
+  }, logs);
+  assert.ok(logs.some((line) => /refused a request: bad_signature/.test(line)), "the operator can see why, as a code");
+  assert.ok(logs.some((line) => /refused a request: stale/.test(line)));
+  const everything = logs.join("\n");
+  assert.doesNotMatch(everything, /Secret text/);
+  assert.ok(!everything.includes(INGRESS_CREDENTIALS.secret));
+});
+
+test("a signed body that is not an ingress body, or whose raw message does not match its digest, is answered 400", { skip }, async () => {
+  await withRoute(async (pool) => {
+    const feed = await seedFeed(pool, { mode: "live" });
+    const mail = feed.mail({ text: "Body that does not match." });
+    const events = await countRows(pool, "select 1 from inbound_events");
+
+    const notJson = await POST(await ingressRequest("this is not json"));
+    assert.equal(notJson.status, 400);
+    assert.deepEqual(await json(notJson), { error: "malformed", reason: "invalid_json" });
+
+    const unknownField = await POST(await ingressRequest(JSON.stringify({ ...ingressBody(mail), smuggled: true })));
+    assert.equal(unknownField.status, 400);
+    assert.deepEqual(await json(unknownField), { error: "malformed", reason: "invalid_body" });
+
+    const wrongDigest = await POST(await ingressRequest(ingressBody(mail, { rawSha256: sha256Hex("another message") })));
+    assert.equal(wrongDigest.status, 400);
+    assert.deepEqual(await json(wrongDigest), { error: "malformed", reason: "raw_digest_mismatch" });
+
+    assert.equal(await countRows(pool, "select 1 from inbound_events"), events);
+  });
+});
+
+// ---------------------------------------------------------------------------------------------------------------
+// Without one
+
+test("a body over 1 MiB is answered 413, whether or not it says how long it is", async () => {
+  await withIngressEnv(() =>
+    withEnv({ AQD_PLATFORM_DATABASE_URL: UNREACHABLE_DATABASE }, async () => {
+      const oversize = "x".repeat(MAX_INGRESS_BODY_BYTES + 1);
+      const unannounced = await POST(new Request("http://localhost/api/platform/ingress/email", { method: "POST", body: oversize }));
+      assert.equal(unannounced.status, 413);
+      assert.deepEqual(await json(unannounced), { error: "too_large" });
+
+      const announced = await POST(
+        new Request("http://localhost/api/platform/ingress/email", { method: "POST", headers: { "content-length": String(MAX_INGRESS_BODY_BYTES + 1) }, body: "{}" }),
+      );
+      assert.equal(announced.status, 413);
+
+      // The cap is exact: the largest body is read (and then refused for its signature, not its size).
+      const atCap = await POST(new Request("http://localhost/api/platform/ingress/email", { method: "POST", body: "x".repeat(MAX_INGRESS_BODY_BYTES) }));
+      assert.equal(atCap.status, 401);
+    }),
+  );
+});
+
+test("when the platform is not configured the answer is 503, so the Worker temp-fails and the sender retries", async () => {
+  await withIngressEnv(() =>
+    withEnv({ AQD_PLATFORM_DATABASE_URL: undefined }, async () => {
+      const response = await POST(await ingressRequest(ingressBody(inboundMail({ from: "someone@elsewhere.example.net" }))));
+      assert.equal(response.status, 503);
+      assert.deepEqual(await json(response), { error: "not_configured" });
+    }),
+  );
+});
+
+test("missing ingress credentials are a 503 that names the variable in the log and never a value", async () => {
+  const logs: string[] = [];
+  const request = await ingressRequest(ingressBody(inboundMail({ from: "someone@elsewhere.example.net", text: "Never logged." })));
+  await withIngressEnv(
+    () =>
+      withEnv({ AQD_PLATFORM_DATABASE_URL: UNREACHABLE_DATABASE }, () =>
+        collecting(logs, async () => {
+          const response = await POST(request);
+          assert.equal(response.status, 503);
+          assert.deepEqual(await json(response), { error: "unavailable" });
+        }),
+      ),
+    { AQD_EMAIL_INGRESS_SECRET: "too short" },
+  );
+  assert.equal(logs.length, 1);
+  assert.match(logs[0]!, /Platform email ingress failed: AQD_EMAIL_INGRESS_SECRET must be at least 32 bytes/);
+  assert.doesNotMatch(logs[0]!, /too short|Never logged/);
+});
+
+test("a database error is a 503 and the log has the error class and code, never mail", async () => {
+  const logs: string[] = [];
+  await withIngressEnv(() =>
+    withEnv({ AQD_PLATFORM_DATABASE_URL: UNREACHABLE_DATABASE }, () =>
+      collecting(logs, async () => {
+        const request = await ingressRequest(ingressBody(inboundMail({ from: "someone@elsewhere.example.net", subject: "Confidential subject", text: "Confidential body." })));
+        const response = await POST(request);
+        assert.equal(response.status, 503);
+        assert.deepEqual(await json(response), { error: "unavailable" });
+      }),
+    ),
+  );
+  assert.equal(logs.length, 1);
+  assert.match(logs[0]!, /^Platform email ingress failed: \w+( ECONNREFUSED)?\.$/);
+  const everything = logs.join("\n");
+  assert.doesNotMatch(everything, /Confidential/);
+  assert.ok(!everything.includes(INGRESS_CREDENTIALS.secret));
+});
+
+test("the route accepts POST only and runs on Node", () => {
+  const exported = route as Record<string, unknown>;
+  assert.equal(typeof exported.POST, "function");
+  for (const method of ["GET", "PUT", "PATCH", "DELETE", "HEAD"]) assert.equal(exported[method], undefined, `${method} is not handled`);
+  assert.equal(exported.runtime, "nodejs");
+});
