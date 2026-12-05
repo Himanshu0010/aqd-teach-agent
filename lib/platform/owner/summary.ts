@@ -10,11 +10,13 @@
 // - `handleSummaryRoll`, the job: reads the previous summary and the owner's turns after it, asks the `owner_summary` stage for
 //   the new text, makes it safe and stores it. A failure or a refusal changes nothing: the previous summary stays.
 //
-// What this module guarantees (hard boundaries 3 and 5):
+// What this module guarantees (hard boundaries 2, 3 and 5):
 // - The input is this agent's own turns that came after its last forget, and nothing else. A forget that lands while the model
 //   is writing discards what it wrote: the commit re-reads `forgot_at` under the lock a forget has to wait for.
 // - What the model wrote is scrubbed (a secret becomes `[removed]`), freed of lone surrogates and cut to the column before it is
-//   stored, whatever the prompt asked of it.
+//   stored, whatever the prompt asked of it. An email address, link or phone number in it that the owner never wrote is taken out
+//   too (the questions the agent showed them are made from mail, and the model may copy from them): the summary is shown to a
+//   model again as what the owner told the agent (hard boundary 2).
 // - The summary is data for the agent's own replies. It is never an input of the classify stage or of `evaluate()`.
 //
 // Nothing here logs a turn or a summary: ids, counts and a reason code only.
@@ -22,8 +24,11 @@ import { parseJobPayload, type OwnerChannel, type OwnerTurnKind } from "../contr
 import { enqueueJob, type Job } from "../jobs";
 import { platformModels } from "../config";
 import { inTransaction, type Queryable } from "../db";
+import { CLEARED_OWNER_STAGE_RESULTS } from "../retention";
 import type { OwnerSummaryInput, OwnerSummaryOutput, PlatformStages, StageResult } from "../stage-io";
+import { buildReference, removeForeignHandles } from "./own-words";
 import { cutText, scrub } from "./refusals";
+import { OWN_WORDS_KINDS } from "./turns";
 
 /** How long the owner must have been quiet before the conversation is summarised. */
 export const SUMMARY_IDLE_MS = 30 * 60_000;
@@ -232,11 +237,26 @@ async function rollOnce(db: Queryable, job: Pick<Job, "id" | "agentId">, uptoTur
   }
   if (!result.ok) return { status: "kept", reason: result.reason, retry: RETRYABLE_REASONS.has(result.reason) };
 
-  const text = cleanSummary(result.value.text);
+  // A handle stays only when the owner wrote it in a turn this request carries, or the summary it folds in held it (that one passed
+  // the same rule). Their words are `owner_text` of the kinds that are theirs: an approval or an activation was written by the
+  // platform, and what the agent showed or said (`context_text`, `reply_text`) is never theirs.
+  const own = buildReference({
+    ownWords: [
+      ...rows.slice(0, turns.length).filter((row) => OWN_WORDS_KINDS.includes(row.kind)).map((row) => row.owner_text),
+      ...(previous === undefined ? [] : [previous.text]),
+    ],
+  });
+  // Handles go before the cut: a marker is longer than a short address, and the text must still fit its column.
+  const text = cleanSummary(removeForeignHandles(own, result.value.text));
   if (text === "") return { status: "kept", reason: "empty", retry: false };
 
   const stored = await store(db, { agentId, uptoTurnId: last.id, text, forgotToken });
-  if (stored === "forgotten") return { status: "kept", reason: "forgotten", retry: false };
+  if (stored === "forgotten") {
+    // The attempt settled before the forget could clear it (a forget clears the attempts that are settled when it runs), so it
+    // would keep the model's rewording of the words the owner just asked to be forgotten until the retention sweep.
+    await clearAttemptResult(db, job.id, agentId);
+    return { status: "kept", reason: "forgotten", retry: false };
+  }
   if (stored === "stale") return { status: "nothing" };
   return { status: "stored", turns: turns.length, reached: last.id === uptoTurnId };
 }
@@ -305,6 +325,23 @@ async function store(db: Queryable, input: { agentId: string; uptoTurnId: string
     );
     return "stored";
   });
+}
+
+/**
+ * Replaces the result of this job's settled `owner_summary` attempts with the empty one the schema accepts (the way a forget and
+ * the retention sweep clear them). Best effort: when it fails, the retention sweep clears the attempt once its job is over.
+ */
+async function clearAttemptResult(db: Queryable, jobId: string, agentId: string): Promise<void> {
+  const cleared = JSON.stringify(CLEARED_OWNER_STAGE_RESULTS.owner_summary);
+  try {
+    await db.query(
+      `update stage_attempts set result = $3::jsonb
+       where job_id = $1 and agent_id = $2 and stage = 'owner_summary' and status = 'settled' and result is distinct from $3::jsonb`,
+      [jobId, agentId, cleared],
+    );
+  } catch {
+    // Nothing more to do here, and nothing of it may fail the job: the sweep's `clearOwnerStageResults` clears it later.
+  }
 }
 
 /** The class of an error and nothing else: a message can quote what was being summarised. */

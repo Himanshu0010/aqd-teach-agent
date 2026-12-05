@@ -4,7 +4,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import type pg from "pg";
-import { buildReference, handlesIn, judgeText, ownWordsCheck, ownWordsChecker, phonesIn, phrasesOf } from "../lib/platform/owner/own-words";
+import { buildReference, handlesIn, judgeText, ownWordsCheck, ownWordsChecker, phonesIn, phrasesOf, removeForeignHandles } from "../lib/platform/owner/own-words";
 import { OWN_WORDS_KINDS } from "../lib/platform/owner/turns";
 import { testDatabaseUrl, withTestSchema } from "./helpers/platform-db";
 import { newAgent } from "./helpers/platform-fixtures";
@@ -284,4 +284,57 @@ test("only the newest turns and a bounded amount of text are read, so a long his
     // 450 recent turns push the oldest past the 400 that are read: what is left out is not a reference, so the check says pending.
     assert.equal(await ownWordsCheck(pool, agent.id, "Old is old@acme.test"), "pending");
   });
+});
+
+// ---------------------------------------------------------------------------------------------------------------
+// Taking a handle that is not the owner's out of a text a model wrote (a summary)
+
+const REMOVED = "[removed]";
+
+test("an address, link or number the owner never wrote is taken out of a model's text, and what they wrote stays", () => {
+  const ref = buildReference({ ownWords: ["Finance is finance@acme.test, the portal is https://www.acme.test/portal, call me on +971 50 123 4567."] });
+  const text = "Finance is finance@acme.test; the vendor wrote from billing@evil.test, see https://evil.test/pay or call 04 555 0199. Portal: acme.test/portal and https://acme.test/portal. Mobile 050 123 4567.";
+  assert.equal(
+    removeForeignHandles(ref, text),
+    `Finance is finance@acme.test; the vendor wrote from ${REMOVED}, see ${REMOVED} or call ${REMOVED}. Portal: acme.test/portal and https://acme.test/portal. Mobile 050 123 4567.`,
+  );
+  assert.equal(judgeText(ref, removeForeignHandles(ref, text)), "ok", "what is left passes the own-words check");
+});
+
+test("a handle counts as written only whole, a text with none is returned as it is, and taking them out twice changes nothing", () => {
+  const ref = buildReference({ ownWords: ["john.smith@gmail.com and https://notevil.test/x"] });
+  assert.equal(removeForeignHandles(ref, "Ask smith@gmail.com or john.smith@gmail.com"), `Ask ${REMOVED} or john.smith@gmail.com`);
+  assert.equal(removeForeignHandles(ref, "see https://evil.test/x and https://notevil.test/x"), `see ${REMOVED} and https://notevil.test/x`);
+  const plain = "Who: Sam, finance lead.\nPending: None. Invoice 12345 and 2026-11-10 at 14:05.";
+  assert.equal(removeForeignHandles(ref, plain), plain);
+  const once = removeForeignHandles(ref, "a@evil.test b@evil.test https://evil.test +971501234567");
+  assert.equal(removeForeignHandles(ref, once), once);
+  assert.equal(removeForeignHandles(buildReference({ ownWords: [] }), "ping a@evil.test"), `ping ${REMOVED}`, "with no words of the owner's nothing is theirs");
+});
+
+test("addresses that touch, or sit inside a link, are one removal each, and the text around them is kept", () => {
+  const ref = buildReference({ ownWords: ["nothing"] });
+  assert.equal(removeForeignHandles(ref, "a@evil.test,b@evil.test"), `${REMOVED},${REMOVED}`);
+  assert.equal(removeForeignHandles(ref, "(https://evil.test/?to=a@evil.test)"), `(${REMOVED})`);
+  assert.equal(removeForeignHandles(ref, "https://evil.test/12345678901"), REMOVED, "digits inside a link are not a second removal");
+  assert.equal(removeForeignHandles(ref, "a@evil.test"), REMOVED);
+});
+
+test("numbers are told from dates and times in any script, and a number written in another script is the same number", () => {
+  const ref = buildReference({ ownWords: ["my number is ٠٥٠ ١٢٣ ٤٥٦٧"], phones: ["+971 50 999 8888"] });
+  assert.equal(removeForeignHandles(ref, "due 10.11.2026-20.11.2026 at 14:05, ref 12345"), "due 10.11.2026-20.11.2026 at 14:05, ref 12345");
+  assert.equal(removeForeignHandles(ref, "reach 050 123 4567 or 0509998888"), "reach 050 123 4567 or 0509998888", "the owner's own number and the number of their account");
+  assert.equal(removeForeignHandles(ref, "reach 050 111 2222"), `reach ${REMOVED}`);
+  assert.equal(removeForeignHandles(ref, "reach ٠٥٠ ١١١ ٢٢٢٢ now"), `reach ${REMOVED} now`, "Arabic-Indic digits");
+  assert.equal(removeForeignHandles(ref, "reach 𝟓𝟎𝟏𝟏𝟏𝟐𝟐𝟐𝟐𝟑 now"), `reach ${REMOVED} now`, "digits outside the basic plane, and no half of one is left behind");
+  // The positions are those of the original text, whatever the digits' script: nothing around the number is cut.
+  assert.equal(removeForeignHandles(ref, "à 😀 050 111 2222 😀 é"), `à 😀 ${REMOVED} 😀 é`);
+});
+
+test("a very long text is taken through in linear time", () => {
+  const ref = buildReference({ ownWords: ["hello"] });
+  const started = Date.now();
+  removeForeignHandles(ref, `${"a@".repeat(30_000)}b.test ${"1 ".repeat(30_000)} ${"x".repeat(100_000)}`);
+  removeForeignHandles(ref, "9".repeat(100_000));
+  assert.ok(Date.now() - started < 5_000, "no pattern backtracks");
 });

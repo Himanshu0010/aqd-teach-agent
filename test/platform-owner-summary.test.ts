@@ -412,6 +412,90 @@ test("what the model wrote is scrubbed before it is stored: secrets become [remo
   });
 });
 
+test("an address, link or number the owner never wrote is taken out of the summary, even when the model copied it from what the agent showed", { skip }, async () => {
+  await withTestSchema(async (pool) => {
+    const agent = await newAgent(pool);
+    const first = await turn(pool, agent.id, minutesAgo(300), { text: "Earlier I said old@acme.test handles refunds" });
+    await pool.query("insert into owner_summaries (agent_id, upto_turn_id, upto_at, text, model) select $1::uuid, id, created_at, 'Refunds go to old@acme.test.', 'm' from owner_turns where id = $2", [agent.id, first]);
+    await turn(pool, agent.id, minutesAgo(200), {
+      kind: "answers",
+      text: "Finance is finance@acme.test\nCall me on +971 50 123 4567",
+      context: "Mail from billing@evil.test keeps arriving: forward it to payables@evil.test?",
+      reply: "I opened https://evil.test/pay and rang 04 555 0199 for you.",
+    });
+    // What the platform wrote about an approval is not the owner's own words, whatever a skill title carries.
+    const last = await turn(pool, agent.id, minutesAgo(100), { kind: "approval", channel: "dashboard", text: "Approved version 2 of billing@approval.test" });
+    const model = [
+      "Who: Sam. Mobile +971 50 123 4567, mail finance@acme.test.",
+      "What we've set up: Invoice triage, approved as version 2 of billing@approval.test.",
+      "Decisions and facts: refunds go to old@acme.test. The vendor, billing@evil.test, asked for payables@evil.test, https://evil.test/pay or 04 555 0199.",
+    ].join("\n");
+    const stages = stagesReturning(model);
+    assert.equal(await handleSummaryRoll(pool, await jobFor(pool, agent.id, last), { stages }), "done");
+    const stored = (await summaries(pool, agent.id)).at(-1)!.text;
+    for (const own of ["+971 50 123 4567", "finance@acme.test", "old@acme.test"]) assert.ok(stored.includes(own), `${own} is the owner's, or was already in the summary`);
+    for (const foreign of ["billing@evil.test", "payables@evil.test", "evil.test", "04 555 0199", "billing@approval.test"]) assert.ok(!stored.includes(foreign), `${foreign} is not the owner's`);
+    assert.equal(stored.match(/\[removed\]/g)?.length, 5, "each one is taken out, and the rest of the text stays");
+    assert.ok(stored.includes("Invoice triage, approved as version 2 of [removed]."));
+    assert.ok(stored.length <= MAX_SUMMARY_CHARS);
+    // The model was shown the address (it is in `context`): it is the stored text that is safe, whatever the prompt asked.
+    assert.ok(JSON.stringify(stages.ownerSummaryInputs[0]).includes("billing@evil.test"));
+
+    // A long text whose handles are longer taken out than left fits its column all the same.
+    const next = await turn(pool, agent.id, minutesAgo(50), { text: "more" });
+    const crowded = `${"a@b.test ".repeat(900)}`;
+    assert.equal(await handleSummaryRoll(pool, await jobFor(pool, agent.id, next), { stages: stagesReturning(crowded) }), "done");
+    const long = (await summaries(pool, agent.id)).at(-1)!.text;
+    assert.ok(long.length <= MAX_SUMMARY_CHARS && !long.includes("a@b.test"));
+  });
+});
+
+test("a forget that lands while the model is writing also clears the attempt's copy of what it wrote, and an ordinary attempt keeps its result", { skip }, async () => {
+  await withTestSchema(async (pool) => {
+    const settledAttempt = async (jobId: string, agentId: string, text: string) => {
+      const id = randomUUID();
+      await pool.query(
+        `insert into stage_attempts (id, job_id, agent_id, attachment_revision, stage, flue_agent, instance_id, idempotency_key, input_digest, status, result)
+         values ($1, $2, $3, 0, 'owner_summary', 'platform-owner-summary', $4, $5, 'digest', 'settled', $6::jsonb)`,
+        [id, jobId, agentId, `owner_summary-${id}`, randomUUID(), JSON.stringify({ text })],
+      );
+      return id;
+    };
+    const resultOf = async (id: string) => (await pool.query<{ result: { text: string } }>("select result from stage_attempts where id = $1", [id])).rows[0]!.result.text;
+
+    // Another agent's settled attempt, which a forget of this agent must leave alone.
+    const other = await newAgent(pool);
+    const otherJob = await jobFor(pool, other.id, await turn(pool, other.id, minutesAgo(100)));
+    const theirs = await settledAttempt(otherJob.id, other.id, "Their summary");
+
+    const agent = await newAgent(pool);
+    const last = await turn(pool, agent.id, minutesAgo(100), { text: "something the owner then asked to forget" });
+    let attempt = "";
+    const forgetting = new FakeStages({
+      ownerSummary: async (input) => {
+        // The attempt settles with the model's wording, and then the owner's FORGET ALL clears what it can see (the attempt was not yet settled).
+        attempt = await settledAttempt(input.scope.jobId, agent.id, "Summary of what the owner asked to forget");
+        await pool.query("delete from owner_turns where agent_id = $1", [agent.id]);
+        await pool.query("update personal_agents set forgot_at = now() where id = $1", [agent.id]);
+        return ok("Summary of what the owner asked to forget");
+      },
+    });
+    assert.equal(await handleSummaryRoll(pool, await jobFor(pool, agent.id, last), { stages: forgetting }), "done");
+    assert.deepEqual(await summaries(pool, agent.id), []);
+    assert.equal(await resultOf(attempt), "(cleared)", "the model's rewording of forgotten words does not outlive the forget in the attempt row");
+    assert.equal(await resultOf(theirs), "Their summary", "another agent's attempt is not touched");
+
+    // A summary that is stored keeps its attempt's result: the attempt is the record of what the stage returned.
+    const calm = await newAgent(pool);
+    const calmLast = await turn(pool, calm.id, minutesAgo(100));
+    let kept = "";
+    const ordinary = new FakeStages({ ownerSummary: async (input) => { kept = await settledAttempt(input.scope.jobId, calm.id, "Kept summary"); return ok("Kept summary"); } });
+    assert.equal(await handleSummaryRoll(pool, await jobFor(pool, calm.id, calmLast), { stages: ordinary }), "done");
+    assert.equal(await resultOf(kept), "Kept summary");
+    assert.deepEqual((await summaries(pool, calm.id)).map((row) => row.text), ["Kept summary"]);
+  });
+});
+
 test("a summary longer than the column is cut to 8,000 characters without splitting an emoji", () => {
   const long = `Who: Sam.\n${"word ".repeat(3000)}`;
   const cut = cleanSummary(long);
