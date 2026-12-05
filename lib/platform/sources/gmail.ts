@@ -48,9 +48,9 @@ export class GmailMessageNotFoundError extends Error {
   }
 }
 
-export type GmailConnectionProblem = "not_found" | "wrong_vendor" | "not_active" | "revoked" | "single_user_key";
+export type GmailConnectionProblem = "not_found" | "wrong_vendor" | "not_active" | "revoked" | "no_mailbox" | "single_user_key";
 
-/** A connection cannot be read through: it is missing, someone else's, not active, revoked, or the key is shared. */
+/** A connection cannot be read through: it is missing, someone else's, not active, revoked, has no approved mailbox, or the key is shared. */
 export class GmailConnectionError extends Error {
   override name = "GmailConnectionError";
   constructor(
@@ -335,9 +335,12 @@ export class FakeGmailSource implements GmailEvidenceSource {
 
 /**
  * The connection to read Gmail through, checked as the single-user rule requires. Returns it only when it is the
- * agent's own, a `composio_connect` connection, `active`, and the only active one of its kind across all agents (the
- * Composio key serves one Gmail user, so a second active connection would let two agents read one mailbox). The check
- * of other agents' connections returns a count only. Throws GmailConnectionError with a message fit to show the owner.
+ * agent's own, a `composio_connect` connection, `active`, with an approved mailbox on record, and the only active one of
+ * its kind across all agents (the Composio key serves one Gmail user, so a second active connection would let two
+ * agents read one mailbox). A connection with no recorded mailbox is refused: the key can still hold another agent's
+ * grant after that agent's connection is revoked, and without a mailbox to compare against there is nothing that
+ * pins this connection to its own account. The check of other agents' connections returns a count only. Throws
+ * GmailConnectionError with a message fit to show the owner.
  */
 export async function resolveGmailConnection(db: Queryable, agentId: string, connectionId: string): Promise<Connection> {
   const connection = await getConnection(db, agentId, connectionId);
@@ -345,6 +348,9 @@ export async function resolveGmailConnection(db: Queryable, agentId: string, con
   if (connection.vendor !== "composio_connect") throw new GmailConnectionError("wrong_vendor", "That connection is not a Gmail connection.");
   if (connection.status === "revoked") throw new GmailConnectionError("revoked", "This Gmail connection was revoked. Connect the account again to read mail.");
   if (connection.status !== "active") throw new GmailConnectionError("not_active", "This Gmail connection is not active yet. Finish connecting the account first.");
+  if (connection.mailbox === null) {
+    throw new GmailConnectionError("no_mailbox", "This Gmail connection has no approved mailbox on record. Finish connecting the account so the platform knows which mailbox it may read.");
+  }
   await assertSingleActive(db, connection.id);
   return connection;
 }
@@ -412,8 +418,8 @@ type SourceRow = { kind: string; connection_id: string | null; status: string };
  * Reads a bounded set of messages from Gmail into the run's evidence source.
  *
  * It checks first that the run is `acquiring` this source, that the source is a Gmail source of this agent, and that its
- * connection may be read (see resolveGmailConnection); then that the mailbox Gmail reports is the one the connection was
- * approved for. Listing pages through ids only, up to `maxMessages` ids and a page cap, and every message is fetched by id
+ * connection may be read (see resolveGmailConnection, which also requires an approved mailbox on record); then that the
+ * mailbox Gmail reports is the one the connection was approved for. Listing pages through ids only, up to `maxMessages` ids and a page cap, and every message is fetched by id
  * (a few at a time). Messages the mailbox owner wrote are not evidence; a `Fwd:` or `FW:` among them marks the earlier
  * messages of its thread as forwarded to its first To address, with basis `sent_copy`, and everything else has an
  * unknown outcome. The connection and the run are re-checked between pages and fetch rounds, so revoking the connection
@@ -437,7 +443,8 @@ export async function acquireFromGmail(db: Queryable, input: AcquireFromGmailInp
   try {
     const connection = await resolveGmailConnection(db, agentId, connectionId);
     const profile = await gmail.profile();
-    if (connection.mailbox !== null && connection.mailbox.toLowerCase() !== profile.emailAddress.toLowerCase()) {
+    // resolveGmailConnection refuses a connection with no mailbox; the check stays closed here too.
+    if (connection.mailbox === null || connection.mailbox.toLowerCase() !== profile.emailAddress.toLowerCase()) {
       throw new GmailAccessError("The Gmail account that is connected is not the mailbox that was approved for this connection.");
     }
 

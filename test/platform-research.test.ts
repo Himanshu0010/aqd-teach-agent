@@ -20,7 +20,7 @@ import {
   type ResearchRun,
   type StoredReplayMetrics,
 } from "../lib/platform/research";
-import { ResearchRunNotFoundError, approveVersion, proposalDigest, SkillNotFoundError } from "../lib/platform/skills";
+import { AuthoringTransitionError, ResearchRunNotFoundError, approveVersion, getSkill, proposalDigest, SkillNotFoundError } from "../lib/platform/skills";
 import { ComposioError } from "../lib/platform/sources/composio-connect";
 import { FakeGmailSource, type GmailEvidenceSource } from "../lib/platform/sources/gmail";
 import { importCsv } from "../lib/platform/sources/import";
@@ -194,6 +194,115 @@ test("a run with a category rule classifies held-out messages during replay and 
     assert.deepEqual(replay.classification, { needed: 4, used: 4, missing: 0 });
     const research = JSON.stringify([stages.interpretInputs, stages.researchInputs, stages.synthesisInputs]);
     for (const id of holdoutIds) assert.ok(!research.includes(id), "the learning stages still never see the holdout");
+  });
+});
+
+/** The approval the owner would make for the run as it stands, with the digest of its stored proposal. */
+async function tryApprove(pool: pg.Pool, owner: { agent: { id: string; revision: number }; skill: { id: string } }, runId: string) {
+  const run = (await getResearchRun(pool, owner.agent.id, owner.skill.id, runId))!;
+  return approveVersion(pool, {
+    agentId: owner.agent.id,
+    skillId: owner.skill.id,
+    runId,
+    revision: run.revision,
+    expectedDigest: proposalDigest({ manual: run.proposal, recipients: run.recipients, evaluatorVersion: EVALUATOR_VERSION, capabilityRevision: owner.agent.revision }),
+    approvedBy: ACTOR,
+    evaluatorVersion: EVALUATOR_VERSION,
+  });
+}
+
+test("a run is published for review only together with its held-out replay, so it cannot be approved before the numbers exist", { skip }, async () => {
+  await withTestSchema(async (pool) => {
+    type Seen = { status: string; skill: string; metrics: Record<string, unknown>; hasProposal: boolean; approval: unknown };
+    const seen: Seen[] = [];
+    let owner: Awaited<ReturnType<typeof awaitingScope>> | undefined;
+    let looked = false;
+    // The classifier runs during the replay (several messages at once): look at the run, and try to approve it, once.
+    const stages = new FakeStages({
+      proposal: { category: true, questions: false },
+      classify: async (input) => {
+        if (owner && !looked) {
+          looked = true;
+          const run = await runOf(pool, owner.agent.id, owner.skill.id, owner.runId);
+          const approval = await tryApprove(pool, owner, owner.runId).then(() => "approved", (error: unknown) => error);
+          seen.push({ status: run.status, skill: await skillState(pool, owner.skill.id), metrics: run.metrics, hasProposal: run.proposal !== null, approval });
+        }
+        return ok({ categories: input.categories.slice(0, 1).map((category) => category.id), observations: [], abstain: false, reason: "Looks like an invoice." });
+      },
+    });
+    owner = await awaitingScope(pool, stages);
+    await confirmScope(pool, { agentId: owner.agent.id, skillId: owner.skill.id, runId: owner.runId, scope, actor: ACTOR });
+    await drainJobs(pool, owner.handlers);
+
+    assert.equal(seen.length, 1, "the replay ran");
+    assert.deepEqual([seen[0]!.status, seen[0]!.skill, seen[0]!.metrics, seen[0]!.hasProposal], ["synthesizing", "researching", { proposed: 1 }, true], "mid-replay the run is not yet reviewable");
+    assert.ok(seen[0]!.approval instanceof AuthoringTransitionError, "and the approval was refused");
+    assert.equal((await pool.query("select count(*)::int as n from skill_versions")).rows[0].n, 0);
+
+    const run = await runOf(pool, owner.agent.id, owner.skill.id, owner.runId);
+    assert.equal(run.status, "ready_for_review");
+    assert.equal(await skillState(pool, owner.skill.id), "ready_for_review");
+    const replay = run.metrics.replay as StoredReplayMetrics;
+    assert.deepEqual([Object.keys(run.metrics), replay.revision, replay.items], [["replay"], run.revision, 8], "published with the replay of its own revision");
+    // Once published it can be approved (the owner's destination is what the forward rule needs).
+    await pool.query("update research_runs set recipients = $2::jsonb where id = $1", [owner.runId, JSON.stringify([{ id: "finance", address: "finance@example.com", label: "Finance", source: "owner" }])]);
+    assert.equal((await tryApprove(pool, owner, owner.runId)).version, 1);
+  });
+});
+
+test("a replay that fails is retried without writing the manual again, and one that never completes fails the run instead of publishing it", { skip }, async () => {
+  await withTestSchema(async (pool) => {
+    // Transient: the first classification is interrupted, the retry replays the stored proposal and publishes it.
+    let interrupt = 1;
+    const flaky = new FakeStages({ proposal: { category: true }, classify: (input) => (interrupt-- > 0 ? failed("cancelled", "interrupted") : ok({ categories: input.categories.slice(0, 1).map((category) => category.id), observations: [], abstain: false, reason: "Invoice." })) });
+    const transient = await awaitingScope(pool, flaky);
+    await confirmScope(pool, { agentId: transient.agent.id, skillId: transient.skill.id, runId: transient.runId, scope, actor: ACTOR });
+    const ran = await drainJobs(pool, transient.handlers);
+    assert.deepEqual(ran.filter((entry) => entry.kind === "research.synthesize").map((entry) => entry.result), ["retry", "done"]);
+    assert.equal(flaky.synthesisInputs.length, 1, "the manual was written once");
+    const published = await runOf(pool, transient.agent.id, transient.skill.id, transient.runId);
+    assert.equal(published.status, "needs_answers");
+    assert.equal((published.metrics.replay as StoredReplayMetrics).revision, 1);
+
+    // Permanent: every attempt is interrupted. The run fails with a readable reason and is never offered for review.
+    const broken = new FakeStages({ proposal: { category: true, questions: false }, classify: () => failed("cancelled", "interrupted") });
+    const stuck = await awaitingScope(pool, broken);
+    await confirmScope(pool, { agentId: stuck.agent.id, skillId: stuck.skill.id, runId: stuck.runId, scope, actor: ACTOR });
+    const attempts = await drainJobs(pool, stuck.handlers);
+    assert.deepEqual(attempts.filter((entry) => entry.kind === "research.synthesize").map((entry) => entry.result), ["retry", "retry", "retry", "retry", "done"]);
+    assert.equal(broken.synthesisInputs.length, 1, "retries replay the stored manual; they do not write it again");
+    const failedRun = await runOf(pool, stuck.agent.id, stuck.skill.id, stuck.runId);
+    assert.equal(failedRun.status, "failed");
+    assert.match(failedRun.error!, /could not be checked against the held-out messages, so it was not published/);
+    assert.deepEqual(failedRun.metrics, { proposed: 1 }, "no replay numbers were invented");
+    assert.equal(await skillState(pool, stuck.skill.id), "researching", "the skill never claimed a reviewable manual");
+    await assert.rejects(tryApprove(pool, stuck, stuck.runId), AuthoringTransitionError);
+    assert.equal((await getSkill(pool, stuck.agent.id, stuck.skill.id))!.authoringState, "researching");
+    assert.equal((await pool.query("select count(*)::int as n from jobs where status in ('queued', 'leased')")).rows[0].n, 0);
+  });
+});
+
+test("a run cancelled during its replay stays cancelled and publishes nothing", { skip }, async () => {
+  await withTestSchema(async (pool) => {
+    let target: { agentId: string; skillId: string; runId: string } | undefined;
+    const stages = new FakeStages({
+      proposal: { category: true },
+      classify: async (input) => {
+        const run = target;
+        target = undefined;
+        if (run) await cancelResearch(pool, { ...run, actor: ACTOR });
+        return failed("cancelled", "the run was cancelled");
+      },
+    });
+    const owner = await awaitingScope(pool, stages);
+    await confirmScope(pool, { agentId: owner.agent.id, skillId: owner.skill.id, runId: owner.runId, scope, actor: ACTOR });
+    target = { agentId: owner.agent.id, skillId: owner.skill.id, runId: owner.runId };
+    const ran = await drainJobs(pool, owner.handlers);
+    assert.deepEqual(ran.filter((entry) => entry.kind === "research.synthesize").map((entry) => entry.result), ["done"], "no retries for a run that is gone");
+    const run = await runOf(pool, owner.agent.id, owner.skill.id, owner.runId);
+    assert.equal(run.status, "cancelled");
+    assert.equal(run.metrics.replay, undefined);
+    assert.equal(await skillState(pool, owner.skill.id), "researching");
   });
 });
 
@@ -455,6 +564,24 @@ test("a stage result that breaks the contract is treated as a failure", { skip }
   });
 });
 
+test("the manual's coverage is what the platform counted, whatever the stage reported", { skip }, async () => {
+  await withTestSchema(async (pool) => {
+    const stages = new FakeStages({
+      synthesize: async (input) => {
+        const proposal = (await new FakeStages().synthesize(input)) as { ok: true; value: ManualProposal };
+        return ok({ ...proposal.value, coverage: { acquired: 9999, eligible: 9999, labelled: 9999, unmatched: 0, excluded: 5 } });
+      },
+    });
+    const { agent, skill, handlers, runId } = await awaitingScope(pool, stages, 20);
+    await confirmScope(pool, { agentId: agent.id, skillId: skill.id, runId, scope, actor: ACTOR });
+    await drainJobs(pool, handlers);
+    const run = await runOf(pool, agent.id, skill.id, runId);
+    assert.equal(run.status, "needs_answers");
+    assert.deepEqual(stages.synthesisInputs[0]!.coverage, { acquired: 20, eligible: 16, labelled: 16, unmatched: 0, excluded: 0 });
+    assert.deepEqual(run.proposal!.coverage, stages.synthesisInputs[0]!.coverage, "the stored (and so the approved) figures are the computed ones");
+  });
+});
+
 // ---------------------------------------------------------------------------------------------------------------
 // Gmail
 
@@ -519,6 +646,34 @@ test("a Gmail scope needs a connection the agent owns that may be read", { skip 
     const pending = (await pool.query<{ id: string }>("insert into connections (agent_id, vendor, account_label) values ($1, 'composio_connect', 'x') returning id", [agent.id])).rows[0]!.id;
     await assert.rejects(confirm(pending), (error: unknown) => error instanceof ResearchScopeError && /not active yet/.test(error.message));
     assert.equal(await sources(), 0);
+  });
+});
+
+test("a Gmail connection with no approved mailbox cannot be read, at the scope or behind the queue's back", { skip }, async () => {
+  await withTestSchema(async (pool) => {
+    // The Composio key still holds another agent's grant; this connection was activated without a mailbox to pin it.
+    const { agent, skill, connection, messages } = await gmailOwner(pool);
+    await pool.query("update connections set mailbox = null where id = $1", [connection!.id]);
+    const fake = new FakeGmailSource({ messages });
+    const handlers = createResearchHandlers({ stages: new FakeStages(), gmailFor: () => fake });
+    const run = await startResearch(pool, { agentId: agent.id, skillId: skill.id, actor: ACTOR });
+    await drainJobs(pool, handlers);
+    await assert.rejects(
+      confirmScope(pool, { agentId: agent.id, skillId: skill.id, runId: run.id, scope: gmailScope(connection!.id), actor: ACTOR }),
+      (error: unknown) => error instanceof ResearchScopeError && /no approved mailbox/.test(error.message),
+    );
+    assert.equal((await pool.query("select count(*)::int as n from evidence_sources")).rows[0].n, 0, "a refused scope creates nothing");
+
+    // With the mailbox on record the scope is accepted; then it is lost before the acquire job runs.
+    await pool.query("update connections set mailbox = 'owner@example.com' where id = $1", [connection!.id]);
+    await confirmScope(pool, { agentId: agent.id, skillId: skill.id, runId: run.id, scope: gmailScope(connection!.id), actor: ACTOR });
+    await pool.query("update connections set mailbox = null where id = $1", [connection!.id]);
+    const ran = await drainJobs(pool, handlers);
+    assert.deepEqual(ran.map((entry) => entry.result), ["done"], "no retry: nothing about this is transient");
+    const failedRun = await runOf(pool, agent.id, skill.id, run.id);
+    assert.equal(failedRun.status, "failed");
+    assert.match(failedRun.error!, /^Reading mail failed: This Gmail connection has no approved mailbox/);
+    assert.deepEqual([fake.profileCalls, fake.listCalls.length, fake.fetchCalls.length], [0, 0, 0], "nothing was read");
   });
 });
 
@@ -711,6 +866,62 @@ test("a second run reuses the examples that were already imported", { skip }, as
     await drainJobs(pool, first.handlers);
     assert.equal((await runOf(pool, first.agent.id, first.skill.id, again.id)).status, "needs_answers");
     assert.equal((await pool.query("select count(*)::int as n from evidence_sources")).rows[0].n, 1);
+  });
+});
+
+test("a second run learns from the earlier examples as well as the ones added since", { skip }, async () => {
+  await withTestSchema(async (pool) => {
+    const stages = new FakeStages();
+    const first = await awaitingScope(pool, stages, 40);
+    const ids = { agentId: first.agent.id, skillId: first.skill.id, actor: ACTOR };
+    const scoped = await confirmScope(pool, { ...ids, runId: first.runId, scope });
+    await drainJobs(pool, first.handlers);
+    assert.equal(stages.synthesisInputs[0]!.coverage.acquired, 40);
+
+    // The owner adds six more examples (and re-sends two of the old ones) to improve the manual, and researches again.
+    await importCsv(pool, { ...ids, csv: invoiceCsv(8, 38) });
+    const again = await startResearch(pool, ids);
+    await drainJobs(pool, first.handlers);
+    const second = await confirmScope(pool, { ...ids, runId: again.id, scope });
+    assert.notEqual(second.sourceId, scoped.sourceId, "the new examples are a source of their own");
+    const sources = (await pool.query<{ id: string; status: string; counters: Record<string, unknown> }>("select id, status, counters from evidence_sources where skill_id = $1 order by created_at", [first.skill.id])).rows;
+    assert.deepEqual(sources.map((source) => source.status), ["acquired", "acquired"], "both are closed to further uploads");
+    assert.equal(sources[1]!.counters.carried, 38, "the 38 earlier examples the new upload did not repeat came along");
+    assert.equal((await pool.query("select count(*)::int as n from evidence_refs where source_id = $1", [second.sourceId])).rows[0].n, 46);
+    assert.equal((await pool.query("select count(*)::int as n from evidence_refs where source_id = $1", [scoped.sourceId])).rows[0].n, 40, "the first source is untouched");
+    const audited = (await pool.query("select detail from audit_events where operation = 'research.scope' and target = $1", [again.id])).rows[0];
+    assert.equal(audited.detail.carried, 38);
+
+    await drainJobs(pool, first.handlers);
+    const rerun = await runOf(pool, first.agent.id, first.skill.id, again.id);
+    assert.equal(rerun.status, "needs_answers");
+    const input = stages.synthesisInputs[1]!;
+    assert.equal(input.coverage.acquired, 46, "all of the examples reached the research");
+    assert.equal(input.coverage.eligible, 37, "the whole set was split again: 46 threads, nine held out");
+    assert.equal(rerun.proposal!.coverage.acquired, 46);
+    const cohorts = await evidenceByCohort(pool, second.sourceId!);
+    assert.deepEqual([cohorts.train.length, cohorts.holdout.length], [37, 9]);
+    for (const ref of cohorts.holdout) assert.ok(!stages.researchTranscript().includes(ref.id), "held-out examples still never reach a stage");
+
+    // A third run with nothing new reuses the combined source as it is.
+    const third = await startResearch(pool, ids);
+    await drainJobs(pool, first.handlers);
+    assert.equal((await confirmScope(pool, { ...ids, runId: third.id, scope })).sourceId, second.sourceId);
+  });
+});
+
+test("examples added after a cancelled run are carried over with the ones that run had taken", { skip }, async () => {
+  await withTestSchema(async (pool) => {
+    const first = await awaitingScope(pool, new FakeStages(), 30);
+    const ids = { agentId: first.agent.id, skillId: first.skill.id, actor: ACTOR };
+    await confirmScope(pool, { ...ids, runId: first.runId, scope });
+    await cancelResearch(pool, { ...ids, runId: first.runId });
+
+    await importCsv(pool, { ...ids, csv: invoiceCsv(5, 30) });
+    const again = await startResearch(pool, ids);
+    await drainJobs(pool, first.handlers);
+    const second = await confirmScope(pool, { ...ids, runId: again.id, scope });
+    assert.equal((await pool.query("select count(*)::int as n from evidence_refs where source_id = $1", [second.sourceId])).rows[0].n, 35);
   });
 });
 

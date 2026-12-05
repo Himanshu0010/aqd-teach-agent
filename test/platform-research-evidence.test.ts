@@ -304,6 +304,22 @@ test("insertEvidence is idempotent per external id, bounded, and refuses another
   });
 });
 
+test("insertEvidence strips control characters from the ids and never lets one abort the caller", { skip }, async () => {
+  await withTestSchema(async (pool) => {
+    const owner = await seedOwner(pool);
+    const sourceId = await newSource(pool, owner.agent.id, owner.skill.id);
+    assert.equal(await insertEvidence(pool, item(owner.agent.id, sourceId, "a\u0000b\u200bc", "t\u0000\u0007-1", 0)), true);
+    // An id that is nothing but control characters falls back to the content hash, and its thread to the message.
+    assert.equal(await insertEvidence(pool, item(owner.agent.id, sourceId, "\u0000\u0000", "\u0000", 1, { contentHash: "b".repeat(64) })), true);
+    const stored = (await pool.query<{ external_id: string; thread_key: string }>("select external_id, thread_key from evidence_refs where source_id = $1 order by received_at", [sourceId])).rows;
+    assert.deepEqual(stored, [
+      { external_id: "abc", thread_key: "t-1" },
+      { external_id: `hash:${"b".repeat(64)}`, thread_key: `message:hash:${"b".repeat(64)}` },
+    ]);
+    assert.equal(await insertEvidence(pool, item(owner.agent.id, sourceId, "ab\u0000c", "t-1", 2)), false, "the cleaned id is the one that must be unique");
+  });
+});
+
 test("retainEvidence extends the retention of a source and never shortens it", { skip }, async () => {
   await withTestSchema(async (pool) => {
     const owner = await seedOwner(pool);

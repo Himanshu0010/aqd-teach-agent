@@ -186,7 +186,7 @@ export const UNKNOWN_OUTCOME: ObservedOutcome = { action: null, destination: nul
 export type NewEvidence = {
   agentId: string;
   sourceId: string;
-  /** Unique within the source: the Message-ID, the Gmail id, or a derived hash. */
+  /** Unique within the source: the Message-ID, the Gmail id, or a derived hash. Sanitized to one line here. */
   externalId: string;
   threadKey: string;
   receivedAt: Date;
@@ -208,6 +208,10 @@ export type NewEvidence = {
  */
 export async function insertEvidence(db: Queryable, item: NewEvidence): Promise<boolean> {
   const observed = v.parse(ObservedOutcome, item.observed ?? UNKNOWN_OUTCOME);
+  // The ids come from a file or a vendor API. A control character in one (a NUL, which the database refuses) must not
+  // abort the caller's transaction, and an id that is nothing but such characters falls back to the content hash.
+  const externalId = clipText(sanitizeLine(item.externalId), 998) || `hash:${item.contentHash}`;
+  const threadKey = clipText(sanitizeLine(item.threadKey), 998) || clipText(`message:${externalId}`, 998);
   const { rowCount } = await db.query(
     `insert into evidence_refs
        (agent_id, source_id, external_id, thread_key, received_at, from_addr, to_addrs, subject, excerpt, has_attachments,
@@ -217,8 +221,8 @@ export async function insertEvidence(db: Queryable, item: NewEvidence): Promise<
     [
       item.agentId,
       item.sourceId,
-      clipText(item.externalId, 998),
-      clipText(item.threadKey, 998),
+      externalId,
+      threadKey,
       item.receivedAt,
       clipText(sanitizeLine(item.from), 320),
       item.to.map((address) => clipText(sanitizeLine(address), 320)),

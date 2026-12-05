@@ -314,15 +314,46 @@ test("the mailbox Gmail reports must be the one the connection was approved for"
     assert.equal(wrong.listCalls.length, 0);
     assert.equal((await sourceRow(pool, first.sourceId)).status, "failed");
 
-    // A match ignores case, and a connection with no recorded mailbox accepts the account Gmail reports.
+    // A match ignores case.
     await revokeConnection(pool, first.agent.id, first.connection.id, ACTOR);
     const second = await setup(pool, { mailbox: "Owner@Example.com" });
     const matched = await acquireFromGmail(pool, { agentId: second.agent.id, runId: second.runId, sourceId: second.sourceId, gmail: new FakeGmailSource({ messages: many(2), emailAddress: "OWNER@example.com" }), bounds: BOUNDS });
     assert.equal(matched.counters.accepted, 2);
-    await revokeConnection(pool, second.agent.id, second.connection.id, ACTOR);
-    const third = await setup(pool, { mailbox: null });
-    const unrecorded = await acquireFromGmail(pool, { agentId: third.agent.id, runId: third.runId, sourceId: third.sourceId, gmail: new FakeGmailSource({ messages: many(1), emailAddress: "anyone@example.com" }), bounds: BOUNDS });
-    assert.equal(unrecorded.counters.accepted, 1);
+  });
+});
+
+test("a connection with no recorded mailbox is refused, so the shared Composio key is not read on a guess", { skip }, async () => {
+  await withTestSchema(async (pool) => {
+    // Agent A's grant is still held by Composio after A's connection is revoked here. Agent B's connection is then
+    // activated without a mailbox, as happens when Composio reports the account as already connected. B must not read it.
+    const first = await setup(pool, { mailbox: "agent.a@example.com" });
+    await revokeConnection(pool, first.agent.id, first.connection.id, ACTOR);
+    const second = await setup(pool, { mailbox: null });
+    assert.equal(second.connection.mailbox, null);
+
+    await assert.rejects(
+      resolveGmailConnection(pool, second.agent.id, second.connection.id),
+      (error: unknown) => error instanceof GmailConnectionError && error.code === "no_mailbox" && /no approved mailbox/.test(error.message),
+    );
+    const leaky = new FakeGmailSource({ messages: many(3), emailAddress: "agent.a@example.com" });
+    await assert.rejects(
+      acquireFromGmail(pool, { agentId: second.agent.id, runId: second.runId, sourceId: second.sourceId, gmail: leaky, bounds: BOUNDS }),
+      (error: unknown) => error instanceof GmailConnectionError && error.code === "no_mailbox",
+    );
+    assert.deepEqual([leaky.profileCalls, leaky.listCalls.length, leaky.fetchCalls.length], [0, 0, 0], "nothing was read");
+    assert.equal((await stored(pool, second.sourceId)).length, 0);
+    assert.equal((await sourceRow(pool, second.sourceId)).status, "failed", "a refusal no retry can cure leaves the source unusable");
+
+    // Recording the mailbox is what makes the connection readable, and then only for that account.
+    await pool.query("update connections set mailbox = 'agent.b@example.com' where id = $1", [second.connection.id]);
+    await pool.query("update evidence_sources set status = 'pending' where id = $1", [second.sourceId]);
+    await assert.rejects(
+      acquireFromGmail(pool, { agentId: second.agent.id, runId: second.runId, sourceId: second.sourceId, gmail: leaky, bounds: BOUNDS }),
+      (error: unknown) => error instanceof GmailAccessError && /not the mailbox/.test(error.message),
+    );
+    await pool.query("update evidence_sources set status = 'pending' where id = $1", [second.sourceId]);
+    const own = await acquireFromGmail(pool, { agentId: second.agent.id, runId: second.runId, sourceId: second.sourceId, gmail: new FakeGmailSource({ messages: many(2), emailAddress: "Agent.B@example.com" }), bounds: BOUNDS });
+    assert.equal(own.counters.accepted, 2);
   });
 });
 

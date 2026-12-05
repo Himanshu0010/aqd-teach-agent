@@ -9,6 +9,7 @@ import { inTransaction, type Queryable } from "../db";
 import { digestOf } from "../digest";
 import {
   derivedExternalId,
+  EVIDENCE_RETENTION_DAYS,
   excerptOf,
   insertEvidence,
   MAX_EVIDENCE_PER_SOURCE,
@@ -193,6 +194,57 @@ async function store(
   });
 }
 
+/**
+ * Brings the skill's earlier imported examples along with the open import source a run is about to take. Each source is
+ * closed once a run takes it, so examples the owner adds later go to a new source; without this a rerun would learn from
+ * the new examples alone and orphan the rest. Evidence is copied (new ids, a fresh retention, no cohort, so the whole
+ * set is split again), the source's own examples win over a copy with the same external id, and the source never grows
+ * past IMPORT_MAX_ITEMS: the most recently stored sources, then the most recently received messages, are copied first.
+ * Examples past their retention are not brought back. The source must be the skill's own open import source.
+ * Returns how many examples were copied; the count is also kept in the source's `counters.carried`.
+ */
+export async function carryOverImports(db: Queryable, agentId: string, skillId: string, sourceId: string): Promise<number> {
+  if (!isUuid(skillId) || !isUuid(sourceId)) return 0;
+  return inTransaction(db, async (tx) => {
+    // The lock keeps a concurrent upload from landing between the count and the copy.
+    const source = await tx.query<{ counters: Record<string, unknown> }>(
+      "select counters from evidence_sources where id = $1 and agent_id = $2 and skill_id = $3 and kind = 'import' and status = 'pending' for update",
+      [sourceId, agentId, skillId],
+    );
+    if (!source.rows[0]) return 0;
+    const held = await tx.query<{ n: number }>("select count(*)::int as n from evidence_refs where source_id = $1 and agent_id = $2", [sourceId, agentId]);
+    const room = IMPORT_MAX_ITEMS - held.rows[0]!.n;
+    if (room <= 0) return 0;
+
+    const copied = await tx.query(
+      `insert into evidence_refs
+         (agent_id, source_id, external_id, thread_key, received_at, from_addr, to_addrs, subject, excerpt, has_attachments,
+          headers, observed, content_hash, expires_at)
+       select carried.agent_id, $3::uuid, carried.external_id, carried.thread_key, carried.received_at, carried.from_addr, carried.to_addrs,
+              carried.subject, carried.excerpt, carried.has_attachments, carried.headers, carried.observed, carried.content_hash,
+              now() + $5::int * interval '1 day'
+       from (
+         select distinct on (e.external_id) e.*, s.created_at as source_created_at
+         from evidence_refs e
+         join evidence_sources s on s.id = e.source_id and s.agent_id = e.agent_id
+         where e.agent_id = $1 and s.skill_id = $2 and s.kind = 'import' and s.status = 'acquired' and e.expires_at > now()
+           and not exists (select 1 from evidence_refs own where own.source_id = $3 and own.agent_id = $1 and own.external_id = e.external_id)
+         order by e.external_id, s.created_at desc
+       ) carried
+       order by carried.source_created_at desc, carried.received_at desc, carried.external_id
+       limit $4::int
+       on conflict (source_id, external_id) do nothing`,
+      [agentId, skillId, sourceId, room, EVIDENCE_RETENTION_DAYS],
+    );
+    const carried = copied.rowCount ?? 0;
+    if (carried > 0) {
+      const counters = { ...source.rows[0].counters, carried: numberOf(source.rows[0].counters.carried) + carried };
+      await tx.query("update evidence_sources set counters = $3::jsonb, updated_at = now() where id = $1 and agent_id = $2", [sourceId, agentId, JSON.stringify(counters)]);
+    }
+    return carried;
+  });
+}
+
 const numberOf = (value: unknown): number => (typeof value === "number" && Number.isFinite(value) ? value : 0);
 const isRecord = (value: unknown): value is Record<string, unknown> => typeof value === "object" && value !== null && !Array.isArray(value);
 
@@ -292,11 +344,16 @@ function candidateFromCsvRow(row: CsvMailRow): Parsed {
 
   const to = parseAddresses(row.to);
   const dateIso = receivedAt.toISOString();
+  // The ids are text the owner typed, so they get the same hygiene as every other column: a control character (a NUL
+  // above all, which the database refuses) must not abort the whole import. An id that is nothing but such characters
+  // counts as absent.
+  const messageId = sanitizeLine(row.messageId);
+  const threadId = sanitizeLine(row.threadId);
   return {
     candidate: {
       name,
-      externalId: row.messageId !== "" ? row.messageId : derivedExternalId({ from: sender, date: dateIso, subject, text: body }),
-      threadKey: row.threadId !== "" ? row.threadId : `subject:${normalizeSubject(subject)}`,
+      externalId: messageId !== "" ? messageId : derivedExternalId({ from: sender, date: dateIso, subject, text: body }),
+      threadKey: threadId !== "" ? threadId : `subject:${normalizeSubject(subject)}`,
       receivedAt,
       from: sender,
       to,

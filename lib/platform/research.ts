@@ -9,6 +9,9 @@
 //   writes, so a cancelled or superseded run ignores late stage results.
 // - Stages see training evidence only. Held-out evidence reaches the classifier during replay and nothing else.
 // - A stage failure returns 'retry' until the job's attempts are used up; then the run fails with a readable error.
+// - A proposal is published (`needs_answers` or `ready_for_review`, and the skill's authoring state with it) only in the
+//   same write that stores its held-out replay, so no run the owner can review or approve lacks its numbers. Until then
+//   the run stays `synthesizing`, with the proposal stored and `metrics.proposed` naming its revision.
 import * as v from "valibot";
 import { audit } from "./audit";
 import type { Connection } from "./connections";
@@ -49,6 +52,7 @@ import {
   resolveGmailConnection,
   type GmailEvidenceSource,
 } from "./sources/gmail";
+import { carryOverImports } from "./sources/import";
 import type { EvidenceBatchInput, PlatformStages, StageResult, SynthesisInput } from "./stage-io";
 import { attachmentSnapshot } from "./subagents";
 
@@ -94,7 +98,7 @@ type RunRow = {
   proposal: ManualProposal | null;
   answers: Record<string, string>;
   recipients: Recipient[];
-  metrics: { replay?: { revision?: number } & Record<string, unknown> };
+  metrics: { proposed?: number; replay?: { revision?: number } & Record<string, unknown> };
   attachment_revision: number;
   source_id: string | null;
   error: string | null;
@@ -116,7 +120,11 @@ export type ResearchRun = {
   proposal: ManualProposal | null;
   answers: Record<string, string>;
   recipients: Recipient[];
-  /** `{ replay: { revision, repeatable, ...ReplayMetrics } }` once the proposal has been replayed on the held-out evidence. */
+  /**
+   * `{ replay: { revision, repeatable, ...ReplayMetrics } }` for every run the owner can review: a proposal is published
+   * only together with its replay on the held-out evidence. While a revision is being written and replayed (`synthesizing`),
+   * it is `{ proposed: revision }` once the proposal is stored, and empty before.
+   */
   metrics: Record<string, unknown>;
   /** Evidence batches researched so far, or null before the batches are planned. */
   progress: { batches: number; done: number } | null;
@@ -213,8 +221,9 @@ export type ConfirmScopeInput = { agentId: string; skillId: string; runId: strin
 
 /**
  * The owner chooses where the examples come from, once the brief is ready (`awaiting_scope`). An `import` scope needs the
- * skill to hold at least one accepted example; the skill's examples are closed to further imports. A `gmail` scope needs a
- * connection the agent owns that may be read (active, not revoked, the only active Gmail connection) and creates the
+ * skill to hold at least one accepted example; the skill's examples are closed to further imports, and when earlier runs
+ * already took examples the new run takes those too (see carryOverImports). A `gmail` scope needs a
+ * connection the agent owns that may be read (active, not revoked, with an approved mailbox, the only active Gmail connection) and creates the
  * source with the owner's bounds. The run moves to `acquiring` and a `research.acquire` job is queued.
  * Throws ResearchStateError (wrong status or not the newest run) or ResearchScopeError (the scope cannot be used).
  */
@@ -230,8 +239,8 @@ export async function confirmScope(db: Queryable, input: ConfirmScopeInput): Pro
     const detail: Record<string, unknown> = { kind: scope.source.kind };
     if (scope.source.kind === "import") {
       // Prefer the open import source; otherwise reuse the newest one that holds examples.
-      const found = await tx.query<{ id: string }>(
-        `select s.id from evidence_sources s
+      const found = await tx.query<{ id: string; status: string }>(
+        `select s.id, s.status from evidence_sources s
          where s.agent_id = $1 and s.skill_id = $2 and s.kind = 'import'
            and exists (select 1 from evidence_refs e where e.source_id = s.id and e.agent_id = s.agent_id)
          order by (s.status = 'pending') desc, s.created_at desc limit 1`,
@@ -239,8 +248,12 @@ export async function confirmScope(db: Queryable, input: ConfirmScopeInput): Pro
       );
       if (!found.rows[0]) throw new ResearchScopeError("Import at least one example message before starting research.");
       sourceId = found.rows[0].id;
-      // Closing the source keeps later uploads out of a split that is about to be made.
-      await tx.query("update evidence_sources set status = 'acquired', updated_at = now() where id = $1 and agent_id = $2 and status = 'pending'", [sourceId, agentId]);
+      if (found.rows[0].status === "pending") {
+        // Examples added since an earlier run sit in a new source; bring the earlier ones along so the rerun learns from all of them.
+        detail.carried = await carryOverImports(tx, agentId, skillId, sourceId);
+        // Closing the source keeps later uploads out of a split that is about to be made.
+        await tx.query("update evidence_sources set status = 'acquired', updated_at = now() where id = $1 and agent_id = $2 and status = 'pending'", [sourceId, agentId]);
+      }
     } else {
       const { connectionId, query, after, before, maxMessages } = scope.source;
       try {
@@ -620,12 +633,14 @@ async function synthesize(db: Queryable, job: Job, deps: ResearchDeps): Promise<
   const { rows } = await db.query<RunRow>(`${SELECT_RUN} where r.id = $1 and r.agent_id = $2`, [runId, agentId]);
   const run = rows[0];
   if (!run || !run.newest || run.revision !== revision || run.source_id === null) return "done";
+  // A run leaves `synthesizing` only when its replay is stored (or it fails or is cancelled), so any other status means
+  // this delivery is stale or the revision is already finished.
+  if (run.status !== "synthesizing") return "done";
 
-  if (run.status === "synthesizing") {
+  // A retry after the proposal was stored only has to replay it; the stage is not asked to write the manual again.
+  if (run.metrics.proposed !== revision) {
     const stored = await runSynthesis(db, job, deps, run);
     if (stored !== "stored") return stored;
-  } else if (!((run.status === "needs_answers" || run.status === "ready_for_review") && run.metrics.replay?.revision !== revision)) {
-    return "done"; // Nothing to do: stale, or this revision was already replayed.
   }
   return replayProposal(db, job, deps, runId, revision);
 }
@@ -667,31 +682,19 @@ async function runSynthesis(db: Queryable, job: Job, deps: ResearchDeps, run: Ru
   if (!proposal.success || !citesTraining(proposal.output, new Set(index.map((entry) => entry.id)))) {
     return stageFailed(db, job, run.id, ["synthesizing"], "Writing the manual", { ok: false, reason: "invalid_result", detail: "The manual was not valid or cited evidence it was not given." });
   }
+  // The evidence base the owner sees beside the rules is what the platform counted, never what the stage reported.
+  const manual: ManualProposal = { ...proposal.output, coverage: input.coverage };
 
-  const target = proposal.output.questions.length > 0 ? "needs_answers" : "ready_for_review";
-  const stored = await inTransaction(db, async (tx) => {
-    const { rowCount } = await tx.query(
-      `update research_runs r set proposal = $3::jsonb, status = $4, metrics = '{}'::jsonb, attachment_revision = $6, error = null, updated_at = now()
-       where r.id = $1 and r.agent_id = $2 and r.status = 'synthesizing' and r.revision = $5 and ${NEWEST_SQL}`,
-      [run.id, agentId, JSON.stringify(proposal.output), target, run.revision, snapshot.agentRevision],
-    );
-    if (rowCount !== 1) return false;
-    try {
-      await transitionAuthoring(tx, agentId, run.skill_id, target);
-    } catch (error) {
-      if (error instanceof AuthoringTransitionError) throw new StaleResult();
-      throw error;
-    }
-    await audit(tx, { agentId, actor: "worker", operation: "research.proposal", target: run.id, detail: { revision: run.revision, status: target, rules: proposal.output.rules.length, questions: proposal.output.questions.length } });
-    return true;
-  }).catch((error: unknown) => {
-    if (error instanceof StaleResult) return false;
-    throw error;
-  });
-  return stored ? "stored" : "done";
+  // The proposal is stored for the replay to read, but not published: the run stays `synthesizing` until the replay is stored.
+  const { rowCount } = await db.query(
+    `update research_runs r set proposal = $3::jsonb, metrics = jsonb_build_object('proposed', r.revision), attachment_revision = $5, error = null, updated_at = now()
+     where r.id = $1 and r.agent_id = $2 and r.status = 'synthesizing' and r.revision = $4 and ${NEWEST_SQL}`,
+    [run.id, agentId, JSON.stringify(manual), run.revision, snapshot.agentRevision],
+  );
+  return rowCount === 1 ? "stored" : "done";
 }
 
-/** Thrown inside the proposal transaction to roll it back when the skill no longer accepts the result. */
+/** Thrown inside the publishing transaction to roll it back when the skill no longer accepts the result. */
 class StaleResult extends Error {}
 
 /** Every evidence id a proposal cites must be training evidence the stage was given. */
@@ -703,7 +706,11 @@ function citesTraining(proposal: ManualProposal, allowed: ReadonlySet<string>): 
   return cited.every((id) => allowed.has(id));
 }
 
-/** Replays the proposal on the held-out evidence and stores the metrics on the run. */
+/**
+ * Replays the stored proposal on the held-out evidence, then publishes it: in one write the run takes the replay metrics
+ * and moves to `needs_answers` (the proposal has questions) or `ready_for_review`, and the skill follows. If the replay
+ * cannot be completed by the job's last attempt, the manual is not published and the run fails with a readable reason.
+ */
 async function replayProposal(db: Queryable, job: Job, deps: ResearchDeps, runId: string, revision: number): Promise<"done" | "retry"> {
   const agentId = job.agentId;
   let replay: Record<string, unknown>;
@@ -713,14 +720,34 @@ async function replayProposal(db: Queryable, job: Job, deps: ResearchDeps, runId
     replay = { revision, repeatable: result.repeatable, unstable: result.unstable, ...result.metrics };
   } catch (error) {
     if (!isReplayFailure(error) && !(error instanceof ReplayInterruptedError)) throw error;
+    if (!(await isWorking(db, agentId, runId, ["synthesizing"]))) return "done"; // Cancelled meanwhile: nothing to retry.
     if (!isFinalAttempt(job)) return "retry";
-    replay = { revision, error: "The held-out replay could not be completed." };
+    await failRun(db, agentId, runId, "The manual could not be checked against the held-out messages, so it was not published. Start the research again.", { keepJob: job.id });
+    return "done";
   }
-  await db.query(
-    `update research_runs r set metrics = jsonb_build_object('replay', $3::jsonb), updated_at = now()
-     where r.id = $1 and r.agent_id = $2 and r.revision = $4 and r.status in ('needs_answers', 'ready_for_review') and ${NEWEST_SQL}`,
-    [runId, agentId, JSON.stringify(replay), revision],
-  );
+
+  await inTransaction(db, async (tx) => {
+    const { rows } = await tx.query<{ skill_id: string; status: ResearchStatus; rules: number; questions: number }>(
+      `update research_runs r
+         set metrics = jsonb_build_object('replay', $3::jsonb),
+             status = case when jsonb_array_length(r.proposal -> 'questions') > 0 then 'needs_answers' else 'ready_for_review' end,
+             updated_at = now()
+       where r.id = $1 and r.agent_id = $2 and r.status = 'synthesizing' and r.revision = $4 and r.metrics ->> 'proposed' = $4::text and ${NEWEST_SQL}
+       returning r.skill_id, r.status, jsonb_array_length(r.proposal -> 'rules')::int as rules, jsonb_array_length(r.proposal -> 'questions')::int as questions`,
+      [runId, agentId, JSON.stringify(replay), revision],
+    );
+    const published = rows[0];
+    if (!published) return; // Cancelled or superseded meanwhile: the late replay is dropped.
+    try {
+      await transitionAuthoring(tx, agentId, published.skill_id, published.status === "needs_answers" ? "needs_answers" : "ready_for_review");
+    } catch (error) {
+      if (error instanceof AuthoringTransitionError) throw new StaleResult();
+      throw error;
+    }
+    await audit(tx, { agentId, actor: "worker", operation: "research.proposal", target: runId, detail: { revision, status: published.status, rules: published.rules, questions: published.questions } });
+  }).catch((error: unknown) => {
+    if (!(error instanceof StaleResult)) throw error;
+  });
   return "done";
 }
 

@@ -19,13 +19,14 @@ export async function newSkill(pool: pg.Pool, agent: PersonalAgent, title = "Inv
 }
 
 /**
- * An example CSV of `count` single-message threads, one a day from 2026-01-01. Thread i is one of four kinds:
- * i % 4 = 0 and 1 vendor invoices (labelled forward to finance@example.com), 2 a bank-details change from the same
- * vendor domain (labelled review), 3 a newsletter (labelled skip).
+ * An example CSV of `count` single-message threads, one a day from 2026-01-01 (from day `start` on, so a second file can
+ * add messages the first did not have). Thread i is one of four kinds: i % 4 = 0 and 1 vendor invoices (labelled forward
+ * to finance@example.com), 2 a bank-details change from the same vendor domain (labelled review), 3 a newsletter
+ * (labelled skip).
  */
-export function invoiceCsv(count: number): string {
+export function invoiceCsv(count: number, start = 0): string {
   const lines = ["message_id,thread_id,date,from,to,subject,body,outcome_action,outcome_destination"];
-  for (let i = 0; i < count; i++) {
+  for (let i = start; i < start + count; i++) {
     const date = new Date(Date.UTC(2026, 0, 1 + i, 9)).toISOString();
     const kind = i % 4;
     const [from, subject, body, action, destination] =

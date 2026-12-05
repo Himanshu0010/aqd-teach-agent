@@ -3,6 +3,7 @@ import { test } from "node:test";
 import type pg from "pg";
 import { CsvFormatError } from "../lib/platform/sources/csv";
 import {
+  carryOverImports,
   EML_MAX_BYTES,
   IMPORT_MAX_ITEMS,
   IMPORT_MAX_TOTAL_BYTES,
@@ -12,7 +13,7 @@ import {
 } from "../lib/platform/sources/import";
 import { SkillNotFoundError } from "../lib/platform/skills";
 import { buildMessage, fixtures, tagSmuggle } from "./fixtures/mail";
-import { ACTOR, invoiceCsv, seedOwner } from "./fixtures/research-data";
+import { ACTOR, invoiceCsv, newGmailConnection, newSkill, seedOwner } from "./fixtures/research-data";
 import { testDatabaseUrl, withTestSchema } from "./helpers/platform-db";
 import { newAgent } from "./helpers/platform-fixtures";
 
@@ -312,6 +313,31 @@ test("importCsv labels outcomes, groups threads, and reports what it left out by
   });
 });
 
+test("a control character in a CSV message_id or thread_id cleans the id instead of aborting the import", { skip }, async () => {
+  await withTestSchema(async (pool) => {
+    const { agent, skill } = await seedOwner(pool);
+    const csv = [
+      "message_id,thread_id,date,from,to,subject,body,outcome_action,outcome_destination",
+      "a\u0000b,T1,2026-01-05,billing@vendor.example.com,fin@example.org,NUL in the message id,Body one,forward,finance@example.com",
+      "<ok@x>,t\u00001,2026-01-06,billing@vendor.example.com,fin@example.org,NUL in the thread id,Body two,,",
+      "\u0000\u0007,\u0000,2026-01-07,billing@vendor.example.com,fin@example.org,Only control characters,Body three,,",
+      "<fine@x>,T4,2026-01-08,billing@vendor.example.com,fin@example.org,An ordinary row,Body four,skip,",
+    ].join("\r\n");
+    const result = await importCsv(pool, { agentId: agent.id, skillId: skill.id, csv, actor: ACTOR });
+    assert.equal(result.accepted, 4, "the other rows were not lost");
+    assert.deepEqual(result.excluded, []);
+    const stored = await refs(pool, result.sourceId);
+    assert.deepEqual(stored.map((ref) => [ref.subject, ref.thread_key]), [
+      ["NUL in the message id", "T1"],
+      ["NUL in the thread id", "t1"],
+      ["Only control characters", "subject:only control characters"],
+      ["An ordinary row", "T4"],
+    ]);
+    assert.deepEqual([stored[0]!.external_id, stored[1]!.external_id, stored[3]!.external_id], ["ab", "<ok@x>", "<fine@x>"]);
+    assert.match(stored[2]!.external_id, /^hash:/, "an id with nothing left counts as absent");
+  });
+});
+
 test("importCsv rejects a file it cannot read as a whole and leaves the source untouched", { skip }, async () => {
   await withTestSchema(async (pool) => {
     const { agent, skill } = await seedOwner(pool);
@@ -340,5 +366,124 @@ test("importCsv sanitizes bodies, converts HTML, and bounds oversize rows", { sk
     assert.equal(stored[0]!.excerpt, "Payment due now");
     assert.equal(stored[1]!.excerpt, "Invoice due & payable");
     assert.equal(stored[2]!.excerpt, "New reply text.");
+  });
+});
+
+// ---------------------------------------------------------------------------------------------------------------
+// carryOverImports
+
+/** A CSV of `count` labelled messages with ids `<prefix-i@x>`, one a day from `firstDay` days after 2026-01-01. */
+const csvOf = (prefix: string, count: number, firstDay = 0, subject = "Invoice") =>
+  [
+    "message_id,thread_id,date,from,to,subject,body,outcome_action,outcome_destination",
+    ...Array.from({ length: count }, (_, index) => {
+      const date = new Date(Date.UTC(2026, 0, 1 + firstDay + index, 9)).toISOString();
+      return `<${prefix}-${index}@x>,${prefix}-t${index},${date},billing@vendor.example.com,fin@example.org,${subject} ${prefix} ${index},Body ${prefix} ${index},forward,finance@example.com`;
+    }),
+  ].join("\r\n");
+
+const closeSource = (pool: pg.Pool, sourceId: string) => pool.query("update evidence_sources set status = 'acquired' where id = $1", [sourceId]);
+
+test("carryOverImports copies earlier examples into the open source, which keeps its own and gets a fresh split and retention", { skip }, async () => {
+  await withTestSchema(async (pool) => {
+    const { agent, skill } = await seedOwner(pool);
+    const ids = { agentId: agent.id, skillId: skill.id, actor: ACTOR };
+    const oldest = await importCsv(pool, { ...ids, csv: csvOf("a", 6, 0, "Oldest") });
+    await closeSource(pool, oldest.sourceId);
+    const middle = await importCsv(pool, { ...ids, csv: [csvOf("a", 2, 0, "Middle"), csvOf("m", 3, 20).split("\r\n").slice(1).join("\r\n")].join("\r\n") });
+    await closeSource(pool, middle.sourceId);
+    const open = await importCsv(pool, { ...ids, csv: csvOf("m", 1, 20, "Open") });
+    assert.deepEqual([oldest.sourceId === middle.sourceId, middle.sourceId === open.sourceId], [false, false]);
+    await pool.query("update evidence_refs set cohort = 'holdout', expires_at = now() + interval '1 hour' where source_id = any($1::uuid[])", [[oldest.sourceId, middle.sourceId]]);
+
+    // Earlier: a-0..a-5 (oldest), and a-0, a-1, m-0..m-2 (middle). The open source already holds m-0.
+    const carried = await carryOverImports(pool, agent.id, skill.id, open.sourceId);
+    const stored = await refs(pool, open.sourceId);
+    assert.equal(carried, 8, "a-0..a-5 and m-1, m-2, each once, and not m-0, which the open source holds");
+    assert.equal(stored.length, 1 + carried);
+    const byId = Object.fromEntries(stored.map((ref) => [ref.external_id, ref]));
+    assert.match(byId["<m-0@x>"]!.subject, /^Open /, "the source's own copy wins over an earlier one");
+    assert.match(byId["<a-0@x>"]!.subject, /^Middle /, "of two earlier copies the newer source's is taken");
+    assert.match(byId["<a-5@x>"]!.subject, /^Oldest /);
+    assert.deepEqual(Object.keys(byId).sort(), ["<a-0@x>", "<a-1@x>", "<a-2@x>", "<a-3@x>", "<a-4@x>", "<a-5@x>", "<m-0@x>", "<m-1@x>", "<m-2@x>"]);
+    for (const ref of stored) {
+      assert.equal(ref.cohort, null, "the whole set is split again");
+      assert.ok(ref.expires_at.getTime() - Date.now() > 6.9 * 86_400_000, "with a fresh retention");
+    }
+    assert.deepEqual(byId["<a-3@x>"]!.observed, { action: "forward", destination: "finance@example.com", basis: "labelled" });
+    assert.equal(byId["<a-3@x>"]!.thread_key, "a-t3");
+    assert.equal((await pool.query("select counters from evidence_sources where id = $1", [open.sourceId])).rows[0].counters.carried, carried);
+    assert.equal((await refs(pool, oldest.sourceId)).length, 6, "the earlier source is left as it was");
+    assert.equal((await pool.query("select count(*)::int as n from evidence_refs where source_id = $1 and cohort = 'holdout'", [oldest.sourceId])).rows[0].n, 6);
+
+    assert.equal(await carryOverImports(pool, agent.id, skill.id, open.sourceId), 0, "carrying twice copies nothing more");
+    assert.equal((await refs(pool, open.sourceId)).length, 1 + carried);
+  });
+});
+
+test("carryOverImports stops at the examples a source may hold, newest sources and messages first", { skip }, async () => {
+  await withTestSchema(async (pool) => {
+    const { agent, skill } = await seedOwner(pool);
+    const ids = { agentId: agent.id, skillId: skill.id, actor: ACTOR };
+    const earlier = await importCsv(pool, { ...ids, csv: csvOf("a", 450) });
+    await closeSource(pool, earlier.sourceId);
+    const open = await importCsv(pool, { ...ids, csv: csvOf("b", 100) });
+    assert.equal(await carryOverImports(pool, agent.id, skill.id, open.sourceId), IMPORT_MAX_ITEMS - 100);
+    const held = new Set((await refs(pool, open.sourceId)).map((ref) => ref.external_id));
+    assert.equal(held.size, IMPORT_MAX_ITEMS);
+    assert.ok(held.has("<a-449@x>") && held.has("<a-50@x>"), "the latest messages came along");
+    assert.ok(!held.has("<a-49@x>") && !held.has("<a-0@x>"), "the oldest were left behind");
+
+    // A source that is already full takes nothing.
+    assert.equal(await carryOverImports(pool, agent.id, skill.id, open.sourceId), 0);
+  });
+});
+
+test("carryOverImports leaves out evidence past its retention and never reaches into another skill or agent", { skip }, async () => {
+  await withTestSchema(async (pool) => {
+    const { agent, skill } = await seedOwner(pool);
+    const otherSkill = await newSkill(pool, agent, "Other skill");
+    const stranger = await seedOwner(pool);
+    const ids = { agentId: agent.id, skillId: skill.id, actor: ACTOR };
+
+    const earlier = await importCsv(pool, { ...ids, csv: csvOf("a", 5) });
+    await closeSource(pool, earlier.sourceId);
+    await pool.query("update evidence_refs set expires_at = now() - interval '1 minute' where source_id = $1 and external_id in ('<a-0@x>', '<a-1@x>')", [earlier.sourceId]);
+    const sibling = await importCsv(pool, { agentId: agent.id, skillId: otherSkill.id, csv: csvOf("s", 4), actor: ACTOR });
+    await closeSource(pool, sibling.sourceId);
+    const foreign = await importCsv(pool, { agentId: stranger.agent.id, skillId: stranger.skill.id, csv: csvOf("f", 4), actor: ACTOR });
+    await closeSource(pool, foreign.sourceId);
+    const connection = await newGmailConnection(pool, agent);
+    const gmailSource = (await pool.query<{ id: string }>("insert into evidence_sources (agent_id, skill_id, kind, connection_id, status) values ($1, $2, 'gmail', $3, 'acquired') returning id", [agent.id, skill.id, connection.id])).rows[0]!.id;
+    await pool.query("insert into evidence_refs (agent_id, source_id, external_id, thread_key, received_at, from_addr, content_hash) values ($1, $2, 'g1', 't', now(), 'a@x.io', 'h')", [agent.id, gmailSource]);
+
+    const open = await importCsv(pool, { ...ids, csv: csvOf("n", 2) });
+    assert.equal(await carryOverImports(pool, agent.id, skill.id, open.sourceId), 3, "only the three unexpired examples of the skill's own import sources");
+    assert.deepEqual((await refs(pool, open.sourceId)).map((ref) => ref.external_id).sort(), ["<a-2@x>", "<a-3@x>", "<a-4@x>", "<n-0@x>", "<n-1@x>"]);
+
+    // The other agent's open source gets nothing from this agent's examples either.
+    const theirs = await importCsv(pool, { agentId: stranger.agent.id, skillId: stranger.skill.id, csv: csvOf("t", 1), actor: ACTOR });
+    assert.equal(await carryOverImports(pool, stranger.agent.id, stranger.skill.id, theirs.sourceId), 4, "its own earlier source only");
+    assert.deepEqual((await refs(pool, theirs.sourceId)).map((ref) => ref.external_id).sort(), ["<f-0@x>", "<f-1@x>", "<f-2@x>", "<f-3@x>", "<t-0@x>"]);
+  });
+});
+
+test("carryOverImports only works on the skill's own open import source", { skip }, async () => {
+  await withTestSchema(async (pool) => {
+    const { agent, skill } = await seedOwner(pool);
+    const intruder = await seedOwner(pool);
+    const ids = { agentId: agent.id, skillId: skill.id, actor: ACTOR };
+    const earlier = await importCsv(pool, { ...ids, csv: csvOf("a", 3) });
+    await closeSource(pool, earlier.sourceId);
+    const open = await importCsv(pool, { ...ids, csv: csvOf("b", 1) });
+
+    assert.equal(await carryOverImports(pool, intruder.agent.id, skill.id, open.sourceId), 0, "another agent cannot name it");
+    assert.equal(await carryOverImports(pool, intruder.agent.id, intruder.skill.id, open.sourceId), 0);
+    assert.equal(await carryOverImports(pool, agent.id, intruder.skill.id, open.sourceId), 0, "nor another skill");
+    assert.equal(await carryOverImports(pool, agent.id, skill.id, earlier.sourceId), 0, "a closed source takes nothing more");
+    assert.equal(await carryOverImports(pool, agent.id, skill.id, "not-a-uuid"), 0);
+    assert.equal(await carryOverImports(pool, agent.id, "not-a-uuid", open.sourceId), 0);
+    assert.equal((await refs(pool, open.sourceId)).length, 1);
+    assert.equal((await refs(pool, earlier.sourceId)).length, 3);
   });
 });
