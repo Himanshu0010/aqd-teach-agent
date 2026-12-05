@@ -277,18 +277,14 @@ test("a browser skill cannot be activated", { skip }, async () => {
 // ---------------------------------------------------------------------------------------------------------------
 // Bindings
 
-test("enrollmentCode is stable, opaque, and specific to one agent and skill", async () => {
-  await withTestSchema(async (pool) => {
-    const first = await seedApproved(pool);
-    const second = await seedApproved(pool, { agent: first.agent, title: "Another skill" });
-    const other = await seedApproved(pool);
-    const code = enrollmentCode(first.agent.id, first.skill.id);
-    assert.match(code, /^aqd-enroll-[0-9a-f]{24}$/);
-    assert.equal(enrollmentCode(first.agent.id, first.skill.id), code);
-    assert.notEqual(enrollmentCode(second.agent.id, second.skill.id), code, "another skill of the same agent");
-    assert.notEqual(enrollmentCode(other.agent.id, other.skill.id), code, "another agent");
-    assert.doesNotMatch(code, new RegExp(first.skill.id.slice(0, 8)), "the ids themselves are not in it");
-  });
+test("enrollmentCode is stable, opaque, and specific to one agent and skill", () => {
+  const [agentId, otherAgentId, skillId, otherSkillId] = [randomUUID(), randomUUID(), randomUUID(), randomUUID()];
+  const code = enrollmentCode(agentId, skillId);
+  assert.match(code, /^aqd-enroll-[0-9a-f]{24}$/);
+  assert.equal(enrollmentCode(agentId, skillId), code);
+  assert.notEqual(enrollmentCode(agentId, otherSkillId), code, "another skill of the same agent");
+  assert.notEqual(enrollmentCode(otherAgentId, skillId), code, "another agent");
+  assert.doesNotMatch(code, new RegExp(skillId.slice(0, 8)), "the ids themselves are not in it");
 });
 
 test("enrollBinding enrolls the identity the captured message authenticated as and writes the proof itself", { skip }, async () => {
