@@ -64,6 +64,14 @@ export async function withTransaction<T>(pool: pg.Pool, fn: (client: pg.PoolClie
 }
 
 /**
+ * Runs fn atomically. Given a pool it opens a transaction (see withTransaction); given a client it joins the caller's
+ * transaction, which stays the caller's to commit or roll back (after a throw the caller must roll back).
+ */
+export function inTransaction<T>(db: Queryable, fn: (tx: Queryable) => Promise<T>): Promise<T> {
+  return db instanceof pg.Pool ? withTransaction(db, fn) : fn(db);
+}
+
+/**
  * Applies pending migrations in order, each in its own transaction, and records their names in platform_migrations.
  * An advisory lock serializes concurrent migrators, so every migration runs exactly once.
  * Returns the names this call applied.

@@ -38,6 +38,8 @@ const uniqueList = <TItem extends v.GenericSchema>(item: TItem, max: number, min
   );
 
 export const Uuid = v.pipe(v.string(), v.uuid());
+/** True for a well-formed uuid, so an id from a client that is not one can be treated as not found instead of reaching a uuid column. */
+export const isUuid = (value: unknown): value is string => v.is(Uuid, value);
 export const Sha256Hex = v.pipe(v.string(), v.regex(/^[0-9a-f]{64}$/));
 /** Stable ids for rules, categories, questions, choices, recipients, and findings. */
 export const KebabId = v.pipe(v.string(), v.maxLength(64), v.regex(KEBAB_ID));
