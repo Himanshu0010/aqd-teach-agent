@@ -25,7 +25,7 @@ import { isUuid, MemoryReviewResult, parseJobPayload, type MemoryTarget, type Pr
 import type { Queryable } from "../db";
 import type { Job } from "../jobs";
 import type { MemoryReviewInput, PlatformStages } from "../stage-io";
-import { applyMemory, listMemory, MEMORY_LIMITS, MEMORY_TARGETS, MemoryError, type MemoryOperation } from "./memory";
+import { applyMemory, listMemory, MEMORY_LIMITS, MEMORY_TARGETS, MemoryError, type ApplyMemoryInput, type ApplyMemoryResult, type MemoryErrorCode, type MemoryOperation } from "./memory";
 import { getProfileFields, ProfileError, setProfileField } from "./profile";
 import { cutText } from "./refusals";
 import { REVIEWED_KINDS } from "./turns";
@@ -101,9 +101,60 @@ function operationsOf(result: MemoryReviewResult, target: MemoryTarget): MemoryO
 
 type Counts = { proposed: number; saved: number; pending: number; refused: number; profileSaved: number; profileRefused: number };
 
+/** Whether the turn is still this owner's and began after their last forget: what the store checks first, read again to tell a bad operation from a bad turn. */
+async function turnCanWrite(db: Queryable, agentId: string, turnId: string | undefined): Promise<boolean> {
+  const turn = turnId === undefined || !isUuid(turnId) ? null : await loadTurn(db, agentId, turnId);
+  return turn !== null && !turn.forgotten;
+}
+
 /**
- * Writes what a review proposed. Each target is its own batch (a batch that a rule refuses does not drop the other), and each
- * profile value its own write. Returns counts only. A database error is thrown for the queue's retry.
+ * The refusals that are about what one operation says (a quote that matches no entry, a secret, an address the owner never wrote).
+ * A batch that one of these refuses is tried again an operation at a time, so one bad operation of a model that proposed three does
+ * not cost the owner the two that were fine. The others (a forget, a limit, the review's own `remove`) hold for every operation, so
+ * trying each alone would only repeat them.
+ */
+const OF_ONE_OPERATION: ReadonlySet<MemoryErrorCode> = new Set<MemoryErrorCode>(["invalid", "too_long", "refused", "not_own_words", "no_match", "ambiguous", "duplicate"]);
+
+/**
+ * Writes one target's operations as one batch (all or nothing, in order) and, when the batch is refused for something one of its
+ * operations said, again one operation at a time in the same order (each still all or nothing, and each sees what the one before it
+ * saved). Counts what was saved, left waiting and refused; a database error is thrown for the queue's retry.
+ */
+async function writeTarget(db: Queryable, agentId: string, base: Omit<ApplyMemoryInput, "operations">, operations: readonly MemoryOperation[], counts: Counts, log?: (code: string) => void): Promise<void> {
+  const tally = (applied: ApplyMemoryResult) => {
+    for (const change of applied.changes) {
+      if (change.outcome === "added" || change.outcome === "patched" || change.outcome === "confirmed") counts.saved++;
+      else if (change.outcome === "pending") counts.pending++;
+    }
+  };
+  try {
+    tally(await applyMemory(db, agentId, { ...base, operations }));
+    return;
+  } catch (error) {
+    if (!(error instanceof MemoryError)) throw error;
+    // `not_own_words` is also what the store says when the turn itself is gone (a forget, retention): that holds for every operation.
+    const ofOne = OF_ONE_OPERATION.has(error.code) && (error.code !== "not_own_words" || (await turnCanWrite(db, agentId, base.turnId)));
+    if (operations.length === 1 || !ofOne) {
+      counts.refused += operations.length;
+      log?.(error.code);
+      return;
+    }
+  }
+  for (const operation of operations) {
+    try {
+      tally(await applyMemory(db, agentId, { ...base, operations: [operation] }));
+    } catch (error) {
+      if (!(error instanceof MemoryError)) throw error;
+      counts.refused++;
+      log?.(error.code);
+    }
+  }
+}
+
+/**
+ * Writes what a review proposed. Each target is its own batch (a batch that a rule refuses does not drop the other, and an operation
+ * that one refuses does not drop its neighbours: see `writeTarget`), and each profile value its own write. Returns counts only. A
+ * database error is thrown for the queue's retry.
  */
 export async function applyReview(db: Queryable, agentId: string, turn: { id: string; skillId: string | null }, result: MemoryReviewResult, log?: (code: string) => void): Promise<Counts> {
   const counts: Counts = { proposed: 0, saved: 0, pending: 0, refused: 0, profileSaved: 0, profileRefused: 0 };
@@ -111,17 +162,7 @@ export async function applyReview(db: Queryable, agentId: string, turn: { id: st
     const operations = operationsOf(result, target);
     if (operations.length === 0) continue;
     counts.proposed += operations.length;
-    try {
-      const applied = await applyMemory(db, agentId, { target, operations, source: "review", turnId: turn.id, ...(turn.skillId === null ? {} : { skillId: turn.skillId }) });
-      for (const change of applied.changes) {
-        if (change.outcome === "added" || change.outcome === "patched" || change.outcome === "confirmed") counts.saved++;
-        else if (change.outcome === "pending") counts.pending++;
-      }
-    } catch (error) {
-      if (!(error instanceof MemoryError)) throw error;
-      counts.refused += operations.length;
-      log?.(error.code);
-    }
+    await writeTarget(db, agentId, { target, source: "review", turnId: turn.id, ...(turn.skillId === null ? {} : { skillId: turn.skillId }) }, operations, counts, log);
   }
   // One value per key: when the model names a key twice, the later one is what the owner meant.
   const values = new Map<ProfileKey, string>();

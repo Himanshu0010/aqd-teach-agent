@@ -13,7 +13,7 @@
 // mode the skill is in now.
 import * as v from "valibot";
 import { isUuid, ManualProposal, Question, SkillRecall, type DecisionAction, type Predicate, type Recipient, type Rule } from "../contracts";
-import type { Queryable } from "../db";
+import { inTransaction, type Queryable } from "../db";
 import { cleanText, cutText, refusalFor, scrub } from "./refusals";
 import { describeError } from "./turns";
 
@@ -71,13 +71,13 @@ type Source = {
   goal: string;
   version_id: string;
   version: number;
-  approved_at: Date;
   manual: unknown;
   recipients: unknown;
   run_answers: unknown;
   run_questions: unknown;
   mode: string | null;
-  forgot_at: Date | null;
+  /** The owner has said something about this run's answers since their last forget (always true when they never forgot). */
+  answered_since_forget: boolean;
 };
 
 /**
@@ -87,8 +87,12 @@ type Source = {
 export async function buildSkillRecall(db: Queryable, agentId: string, skillId: string): Promise<{ versionId: string; recall: SkillRecall } | null> {
   if (!isUuid(skillId)) return null;
   const { rows } = await db.query<Source>(
-    `select s.title, s.goal, ver.id as version_id, ver.version, ver.approved_at, ver.manual, ver.recipients,
-            r.answers as run_answers, r.question_log as run_questions, act.mode, a.forgot_at
+    `select s.title, s.goal, ver.id as version_id, ver.version, ver.manual, ver.recipients,
+            r.answers as run_answers, r.question_log as run_questions, act.mode,
+            (a.forgot_at is null or exists (
+               select 1 from owner_turns t
+               where t.agent_id = s.agent_id and t.run_id = r.id and t.kind = 'answers' and t.created_at > a.forgot_at
+            )) as answered_since_forget
      from skills s
      join personal_agents a on a.id = s.agent_id
      join lateral (select * from skill_versions v where v.skill_id = s.id and v.agent_id = s.agent_id order by v.version desc limit 1) ver on true
@@ -105,8 +109,10 @@ export async function buildSkillRecall(db: Queryable, agentId: string, skillId: 
   const approved = recipients.success ? recipients.output : [];
 
   // What the owner answered, with the label of the choice they picked. Answers they gave before their last forget are not brought
-  // back by a rebuild: the forget removed their words, and the version's approval does not renew them.
-  const forgotten = row.forgot_at !== null && row.approved_at <= row.forgot_at;
+  // back by a rebuild: the forget removed their words, and neither a later approval nor a later activation renews them. Whether
+  // the answers are theirs to keep is judged by when they said them (the `answers` turn of this run, which a forget deletes), not
+  // by when the version was approved: the owner can answer, forget, and approve what the answers produced after.
+  const forgotten = !row.answered_since_forget;
   const answers = v.safeParse(v.record(v.string(), v.string()), row.run_answers);
   const asked = v.safeParse(v.array(Question), row.run_questions);
   const answered: SkillRecall["answered"] = [];
@@ -145,18 +151,24 @@ export async function buildSkillRecall(db: Queryable, agentId: string, skillId: 
  * Called after a version is approved and after every activation change. Returns the stored recall, or null.
  */
 export async function refreshSkillRecall(db: Queryable, agentId: string, skillId: string): Promise<SkillRecall | null> {
-  const built = await buildSkillRecall(db, agentId, skillId);
-  if (built === null) {
-    if (isUuid(skillId)) await db.query("delete from skill_recalls where skill_id = $1 and agent_id = $2", [skillId, agentId]);
-    return null;
-  }
-  await db.query(
-    `insert into skill_recalls (skill_id, agent_id, version_id, recall) values ($1, $2, $3, $4::jsonb)
-     on conflict (skill_id) do update set version_id = excluded.version_id, recall = excluded.recall, updated_at = now()
-     where skill_recalls.agent_id = excluded.agent_id`,
-    [skillId, agentId, built.versionId, JSON.stringify(built.recall)],
-  );
-  return built.recall;
+  return inTransaction(db, async (tx) => {
+    // The lock every writer of this agent's memory takes, and the one a forget holds until it commits. The recall holds the owner's
+    // answers, so it is read and written in one step with a forget on one side of it: without the lock a rebuild that read the
+    // answers just before the forget could write them back just after it.
+    await tx.query("select 1 from personal_agents where id = $1 for no key update", [agentId]);
+    const built = await buildSkillRecall(tx, agentId, skillId);
+    if (built === null) {
+      if (isUuid(skillId)) await tx.query("delete from skill_recalls where skill_id = $1 and agent_id = $2", [skillId, agentId]);
+      return null;
+    }
+    await tx.query(
+      `insert into skill_recalls (skill_id, agent_id, version_id, recall) values ($1, $2, $3, $4::jsonb)
+       on conflict (skill_id) do update set version_id = excluded.version_id, recall = excluded.recall, updated_at = now()
+       where skill_recalls.agent_id = excluded.agent_id`,
+      [skillId, agentId, built.versionId, JSON.stringify(built.recall)],
+    );
+    return built.recall;
+  });
 }
 
 /**

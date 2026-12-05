@@ -444,7 +444,9 @@ export async function confirmMemory(db: Queryable, agentId: string, id: string):
       `update agent_memories set state = 'active', updated_at = clock_timestamp() where id = $1 and agent_id = $2 returning ${COLUMNS}`,
       [entry.id, agentId],
     );
-    return toEntry(rows[0]!);
+    // The owner deleting (dismissing) an entry takes no lock, so it can land between the read above and this update.
+    if (!rows[0]) throw new MemoryNotFoundError();
+    return toEntry(rows[0]);
   });
 }
 
@@ -482,7 +484,9 @@ export async function editMemory(db: Queryable, agentId: string, id: string, raw
        where id = $1 and agent_id = $2 returning ${COLUMNS}`,
       [id, agentId, text, turnId],
     );
-    return toEntry(rows[0]!);
+    // Deleting takes no lock, so it can land between the read above and this update (see confirmMemory).
+    if (!rows[0]) throw new MemoryNotFoundError();
+    return toEntry(rows[0]);
   });
 }
 
