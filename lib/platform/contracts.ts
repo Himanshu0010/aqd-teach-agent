@@ -1,0 +1,551 @@
+// Valibot schemas and inferred types for every model-facing, wire-facing, and API-facing shape of the platform
+// (docs/platform/ARCHITECTURE.md, "Contracts"). Every string and list is bounded.
+//
+// Conventions: wire bodies and API inputs are strict (unknown keys are rejected, so typos and smuggled fields fail
+// loudly). Model results and stored shapes ignore unknown keys. Where a schema normalizes input (trim, lowercase),
+// the inferred type is the normalized output.
+import * as v from "valibot";
+
+// ---------------------------------------------------------------------------------------------------------------
+// Building blocks
+
+const KEBAB_ID = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
+const DOMAIN_NAME = /^(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
+const EVIDENCE_ID = /^[A-Za-z0-9_-]{1,64}$/;
+
+/** Maximum raw MIME bytes the Email Worker sends; anything larger arrives as `raw: null, truncated: true`. */
+export const INGRESS_MAX_RAW_BYTES = 512 * 1024;
+const MAX_RAW_SIZE = 64 * 1024 * 1024;
+const MAX_BASE64_LENGTH = Math.ceil(INGRESS_MAX_RAW_BYTES / 3) * 4;
+
+/** A trimmed string with length bounds. */
+const text = (min: number, max: number) => v.pipe(v.string(), v.trim(), v.minLength(min), v.maxLength(max));
+const count = (max: number) => v.pipe(v.number(), v.integer(), v.minValue(0), v.maxValue(max));
+const positiveInt = (max: number) => v.pipe(v.number(), v.integer(), v.minValue(1), v.maxValue(max));
+const isoTimestamp = v.pipe(v.string(), v.isoTimestamp());
+
+const hasUniqueValues = (items: readonly unknown[]) => new Set(items).size === items.length;
+const uniqueBy = <T>(key: (item: T) => string, message: string) =>
+  v.check((items: T[]) => hasUniqueValues(items.map(key)), message);
+
+/** A bounded list of distinct primitive values. */
+const uniqueList = <TItem extends v.GenericSchema>(item: TItem, max: number, min = 0) =>
+  v.pipe(
+    v.array(item),
+    v.minLength(min),
+    v.maxLength(max),
+    v.check((items: v.InferOutput<TItem>[]) => hasUniqueValues(items), "Values must be unique."),
+  );
+
+export const Uuid = v.pipe(v.string(), v.uuid());
+export const Sha256Hex = v.pipe(v.string(), v.regex(/^[0-9a-f]{64}$/));
+/** Stable ids for rules, categories, questions, choices, recipients, and findings. */
+export const KebabId = v.pipe(v.string(), v.maxLength(64), v.regex(KEBAB_ID));
+/** Ids of evidence items as presented to a model: a uuid or a short alias from the frozen packet. */
+export const EvidenceId = v.pipe(v.string(), v.regex(EVIDENCE_ID));
+/** A lowercased email address. */
+export const EmailAddress = v.pipe(v.string(), v.trim(), v.toLowerCase(), v.maxLength(254), v.email());
+
+const DomainName = v.pipe(v.string(), v.trim(), v.toLowerCase(), v.regex(DOMAIN_NAME));
+const evidenceIds = (max: number) => uniqueList(EvidenceId, max);
+
+// ---------------------------------------------------------------------------------------------------------------
+// Enums (each mirrors a check constraint in lib/platform/migrations/001_platform.ts)
+
+export const SkillKind = v.picklist(["email_triage", "browser_legacy"]);
+export type SkillKind = v.InferOutput<typeof SkillKind>;
+
+export const AuthoringState = v.picklist(["draft", "researching", "needs_answers", "ready_for_review", "approved"]);
+export type AuthoringState = v.InferOutput<typeof AuthoringState>;
+
+export const ActivationMode = v.picklist(["paused", "shadow", "live"]);
+export type ActivationMode = v.InferOutput<typeof ActivationMode>;
+
+export const ResearchStatus = v.picklist([
+  "queued", "interpreting", "awaiting_scope", "acquiring", "researching", "synthesizing",
+  "needs_answers", "ready_for_review", "failed", "cancelled",
+]);
+export type ResearchStatus = v.InferOutput<typeof ResearchStatus>;
+
+export const JobKind = v.picklist([
+  "research.interpret", "research.acquire", "research.evidence", "research.synthesize",
+  "mail.decide", "outbox.send", "replay.fresh",
+]);
+export type JobKind = v.InferOutput<typeof JobKind>;
+
+export const JobStatus = v.picklist(["queued", "leased", "done", "failed", "cancelled"]);
+export type JobStatus = v.InferOutput<typeof JobStatus>;
+
+export const EffectStatus = v.picklist(["pending", "authorized", "sent", "unknown", "failed", "suppressed", "cancelled"]);
+export type EffectStatus = v.InferOutput<typeof EffectStatus>;
+
+export const EffectAttemptStatus = v.picklist(["started", "accepted", "rejected", "unknown"]);
+export type EffectAttemptStatus = v.InferOutput<typeof EffectAttemptStatus>;
+
+export const DecisionAction = v.picklist(["forward", "review", "skip"]);
+export type DecisionAction = v.InferOutput<typeof DecisionAction>;
+
+export const InboundStatus = v.picklist(["admitted", "unassigned", "contested", "duplicate_conflict", "rejected"]);
+export type InboundStatus = v.InferOutput<typeof InboundStatus>;
+
+export const ConnectionVendor = v.picklist(["composio_connect", "import"]);
+export type ConnectionVendor = v.InferOutput<typeof ConnectionVendor>;
+
+export const ConnectionStatus = v.picklist(["pending", "active", "revoked"]);
+export type ConnectionStatus = v.InferOutput<typeof ConnectionStatus>;
+
+export const EvidenceSourceKind = v.picklist(["import", "gmail"]);
+export type EvidenceSourceKind = v.InferOutput<typeof EvidenceSourceKind>;
+
+export const EvidenceCohort = v.picklist(["train", "holdout"]);
+export type EvidenceCohort = v.InferOutput<typeof EvidenceCohort>;
+
+/** How an observed historical outcome was established. */
+export const ObservedBasis = v.picklist(["labelled", "sent_copy", "owner_verified", "inferred", "unknown"]);
+export type ObservedBasis = v.InferOutput<typeof ObservedBasis>;
+
+export const ReplayKind = v.picklist(["policy", "fresh"]);
+export type ReplayKind = v.InferOutput<typeof ReplayKind>;
+
+export const SourceKind = v.picklist(["list", "sender"]);
+export type SourceKind = v.InferOutput<typeof SourceKind>;
+
+/** The Flue stages of the platform; also the stages a subagent attachment may be mounted in. */
+export const StageName = v.picklist(["interpret", "research", "synthesis", "classify"]);
+export type StageName = v.InferOutput<typeof StageName>;
+
+export const StageAttemptStatus = v.picklist(["frozen", "dispatched", "settled", "failed", "superseded"]);
+export type StageAttemptStatus = v.InferOutput<typeof StageAttemptStatus>;
+
+/** `evidence_refs.observed`: what a person historically did with a message. */
+export const ObservedOutcome = v.object({
+  action: v.nullable(DecisionAction),
+  destination: v.nullable(v.pipe(v.string(), v.maxLength(320))),
+  basis: ObservedBasis,
+});
+export type ObservedOutcome = v.InferOutput<typeof ObservedOutcome>;
+
+// ---------------------------------------------------------------------------------------------------------------
+// NormalizedMail
+
+/** Headers kept on a normalized message; everything else is dropped. Names are lowercase. */
+export const MailHeaderName = v.picklist([
+  "list-id", "list-post", "x-google-group-id", "auto-submitted", "x-auto-response-suppress", "precedence",
+  "x-aqd-effect", "in-reply-to", "references", "return-path", "delivered-to", "x-original-from",
+]);
+export type MailHeaderName = v.InferOutput<typeof MailHeaderName>;
+
+const AuthVerdict = v.pipe(v.string(), v.regex(/^[a-z]{1,16}$/));
+const AuthMethod = v.object({ result: AuthVerdict, domain: v.nullable(DomainName) });
+
+/** Parsed from the first Cloudflare-prepended Authentication-Results header. Verdicts are lowercase. */
+export const AuthResults = v.object({
+  dkim: v.pipe(v.array(AuthMethod), v.maxLength(8)),
+  spf: v.nullable(AuthMethod),
+  dmarc: v.nullable(AuthMethod),
+  issuer: v.nullable(text(1, 255)),
+});
+export type AuthResults = v.InferOutput<typeof AuthResults>;
+
+const Mailbox = v.object({
+  address: v.pipe(v.string(), v.maxLength(320)),
+  name: v.pipe(v.string(), v.maxLength(200)),
+});
+const MailAttachment = v.object({
+  filename: v.nullable(v.pipe(v.string(), v.maxLength(255))),
+  mimeType: v.pipe(v.string(), v.maxLength(255)),
+  size: count(MAX_RAW_SIZE),
+});
+const AddressList = v.pipe(v.array(v.pipe(v.string(), v.maxLength(320))), v.maxLength(100));
+
+/**
+ * A bounded, sanitized message. `from.address` is an empty string when the message has none, and `date` and
+ * `messageId` are null when absent or unparseable, so policy can review malformed mail instead of failing to parse it.
+ */
+export const NormalizedMail = v.object({
+  messageId: v.nullable(v.pipe(v.string(), v.maxLength(998))),
+  from: Mailbox,
+  to: AddressList,
+  cc: AddressList,
+  replyTo: v.nullable(v.pipe(v.string(), v.maxLength(320))),
+  subject: v.pipe(v.string(), v.maxLength(500)),
+  date: v.nullable(isoTimestamp),
+  text: v.pipe(v.string(), v.maxLength(20_000)),
+  attachments: v.pipe(v.array(MailAttachment), v.maxLength(50)),
+  headers: v.record(MailHeaderName, v.pipe(v.string(), v.maxLength(2000))),
+  authResults: v.nullable(AuthResults),
+  rawSha256: Sha256Hex,
+  rawSize: count(MAX_RAW_SIZE),
+  truncated: v.boolean(),
+});
+export type NormalizedMail = v.InferOutput<typeof NormalizedMail>;
+
+// ---------------------------------------------------------------------------------------------------------------
+// Research: brief, findings, categories, rules, questions, manual
+
+export const GoalBrief = v.object({
+  objective: text(1, 1000),
+  permittedActions: uniqueList(DecisionAction, 3, 1),
+  forbiddenActions: uniqueList(text(1, 64), 10),
+  sources: v.pipe(v.array(text(1, 300)), v.maxLength(10)),
+  sensitiveTopics: v.pipe(v.array(text(1, 200)), v.maxLength(20)),
+  recipientCandidates: v.pipe(v.array(text(1, 200)), v.maxLength(20)),
+  unknowns: v.pipe(v.array(text(1, 300)), v.maxLength(20)),
+  assumptions: v.pipe(v.array(text(1, 300)), v.maxLength(20)),
+});
+export type GoalBrief = v.InferOutput<typeof GoalBrief>;
+
+/** A pattern, exception, or gap found in one evidence batch, with the items that show it and those that contradict it. */
+export const EvidenceFinding = v.object({
+  id: KebabId,
+  description: text(1, 600),
+  evidenceIds: evidenceIds(50),
+  counterexampleIds: evidenceIds(50),
+  support: count(100_000),
+});
+export type EvidenceFinding = v.InferOutput<typeof EvidenceFinding>;
+
+const findings = (max: number) =>
+  v.pipe(v.array(EvidenceFinding), v.maxLength(max), uniqueBy((finding: EvidenceFinding) => finding.id, "Finding ids must be unique."));
+
+export const EvidenceFindings = v.object({
+  patterns: findings(30),
+  exceptions: findings(30),
+  gaps: findings(20),
+  outcomeNotes: v.pipe(v.array(text(1, 300)), v.maxLength(20)),
+});
+export type EvidenceFindings = v.InferOutput<typeof EvidenceFindings>;
+
+export const Category = v.object({
+  id: KebabId,
+  description: text(1, 300),
+  examples: evidenceIds(10),
+});
+export type Category = v.InferOutput<typeof Category>;
+
+const Terms = uniqueList(text(1, 100), 20, 1);
+
+/** A deterministic condition over a message; `category` is semantic and needs a classification. */
+export const Predicate = v.variant("type", [
+  v.object({ type: v.literal("from_domain"), domains: uniqueList(DomainName, 20, 1) }),
+  v.object({ type: v.literal("from_address"), addresses: uniqueList(EmailAddress, 20, 1) }),
+  v.object({ type: v.literal("subject_contains"), terms: Terms }),
+  v.object({ type: v.literal("body_contains"), terms: Terms }),
+  v.object({ type: v.literal("has_attachment"), value: v.boolean() }),
+  v.object({ type: v.literal("header_present"), name: MailHeaderName }),
+  v.object({ type: v.literal("auto_generated") }),
+  v.object({ type: v.literal("category"), id: KebabId }),
+]);
+export type Predicate = v.InferOutput<typeof Predicate>;
+
+/** One row of the decision table. Higher priority wins. A rule matches when every predicate in `all` holds. */
+export const Rule = v.pipe(
+  v.object({
+    id: KebabId,
+    priority: positiveInt(1000),
+    all: v.pipe(v.array(Predicate), v.minLength(1), v.maxLength(10)),
+    action: DecisionAction,
+    recipientId: v.optional(KebabId),
+    rationale: text(1, 600),
+    evidenceIds: evidenceIds(50),
+    counterexampleIds: evidenceIds(50),
+    support: count(100_000),
+    uncertainty: v.optional(text(1, 400)),
+  }),
+  v.check(
+    (rule) => (rule.action === "forward") === (rule.recipientId !== undefined),
+    "A forward rule needs a recipientId and no other action may have one.",
+  ),
+);
+export type Rule = v.InferOutput<typeof Rule>;
+
+const Choice = v.object({ id: KebabId, label: text(1, 120) });
+
+export const Question = v.object({
+  id: KebabId,
+  prompt: text(1, 500),
+  tradeoff: text(1, 500),
+  defaultOutcome: v.optional(DecisionAction, "review"),
+  choices: v.pipe(v.array(Choice), v.maxLength(6), uniqueBy((choice: v.InferOutput<typeof Choice>) => choice.id, "Choice ids must be unique.")),
+  affectsRules: uniqueList(KebabId, 40),
+});
+export type Question = v.InferOutput<typeof Question>;
+
+export const RecipientSource = v.picklist(["historical", "owner"]);
+export type RecipientSource = v.InferOutput<typeof RecipientSource>;
+
+/** A destination the owner supplies with their answers; the platform marks its source as `owner`. */
+const RecipientInput = v.strictObject({ id: KebabId, address: EmailAddress, label: text(1, 120) });
+
+/** An approved or proposed forwarding destination. */
+export const Recipient = v.object({ ...RecipientInput.entries, source: RecipientSource });
+export type Recipient = v.InferOutput<typeof Recipient>;
+
+const distinctRecipients = <T extends { id: string; address: string }>() =>
+  v.check(
+    (recipients: T[]) => hasUniqueValues(recipients.map((recipient) => recipient.id)) && hasUniqueValues(recipients.map((recipient) => recipient.address)),
+    "Recipient ids and addresses must each be unique.",
+  );
+
+const Coverage = v.object({
+  acquired: count(100_000),
+  eligible: count(100_000),
+  labelled: count(100_000),
+  unmatched: count(100_000),
+  excluded: count(100_000),
+});
+
+/** The operating manual proposed for approval. Cross-references (recipients, categories, rules) are checked here. */
+export const ManualProposal = v.pipe(
+  v.object({
+    brief: GoalBrief,
+    coverage: Coverage,
+    categories: v.pipe(v.array(Category), v.maxLength(20), uniqueBy((category: Category) => category.id, "Category ids must be unique.")),
+    rules: v.pipe(v.array(Rule), v.maxLength(40), uniqueBy((rule: Rule) => rule.id, "Rule ids must be unique.")),
+    recipients: v.pipe(v.array(Recipient), v.maxLength(20), distinctRecipients<Recipient>()),
+    gaps: v.pipe(v.array(text(1, 300)), v.maxLength(20)),
+    // Three to seven on the first pass; empty once everything is answered.
+    questions: v.pipe(
+      v.array(Question),
+      v.maxLength(7),
+      v.check((questions) => questions.length === 0 || questions.length >= 3, "Ask 3 to 7 questions, or none when every question is answered."),
+      uniqueBy((question: Question) => question.id, "Question ids must be unique."),
+    ),
+    manualMarkdown: text(1, 6000),
+    reviewerNotes: v.optional(text(1, 4000)),
+  }),
+  v.rawCheck(({ dataset, addIssue }) => {
+    if (!dataset.typed) return;
+    const proposal = dataset.value;
+    const recipientIds = new Set(proposal.recipients.map((recipient) => recipient.id));
+    const categoryIds = new Set(proposal.categories.map((category) => category.id));
+    const ruleIds = new Set(proposal.rules.map((rule) => rule.id));
+    for (const rule of proposal.rules) {
+      if (rule.recipientId !== undefined && !recipientIds.has(rule.recipientId)) {
+        addIssue({ message: `Rule "${rule.id}" forwards to unknown recipient "${rule.recipientId}".` });
+      }
+      for (const predicate of rule.all) {
+        if (predicate.type === "category" && !categoryIds.has(predicate.id)) {
+          addIssue({ message: `Rule "${rule.id}" uses unknown category "${predicate.id}".` });
+        }
+      }
+    }
+    for (const question of proposal.questions) {
+      for (const ruleId of question.affectsRules) {
+        if (!ruleIds.has(ruleId)) addIssue({ message: `Question "${question.id}" affects unknown rule "${ruleId}".` });
+      }
+    }
+  }),
+);
+export type ManualProposal = v.InferOutput<typeof ManualProposal>;
+
+// ---------------------------------------------------------------------------------------------------------------
+// Runtime results: classification and decision
+
+/** The classifier's structured result. Category ids must come from the pinned version only (checked by the stage). */
+export const Classification = v.pipe(
+  v.object({
+    categories: uniqueList(KebabId, 10),
+    observations: v.pipe(v.array(text(1, 200)), v.maxLength(10)),
+    abstain: v.boolean(),
+    reason: text(1, 300),
+  }),
+  v.check((classification) => !classification.abstain || classification.categories.length === 0, "An abstaining classification lists no categories."),
+);
+export type Classification = v.InferOutput<typeof Classification>;
+
+export const Decision = v.pipe(
+  v.object({
+    action: DecisionAction,
+    ruleId: v.nullable(KebabId),
+    recipient: v.nullable(EmailAddress),
+    reason: text(1, 300),
+    matchedRuleIds: uniqueList(KebabId, 40),
+  }),
+  v.check(
+    (decision) => decision.action !== "forward" || (decision.ruleId !== null && decision.recipient !== null),
+    "A forward decision names the rule and the recipient.",
+  ),
+);
+export type Decision = v.InferOutput<typeof Decision>;
+
+// ---------------------------------------------------------------------------------------------------------------
+// Email ingress and send wire bodies
+
+const base64DecodedLength = (encoded: string) =>
+  (encoded.length / 4) * 3 - (encoded.endsWith("==") ? 2 : encoded.endsWith("=") ? 1 : 0);
+
+/** `POST /api/platform/ingress/email`, signed by the Email Worker. */
+export const IngressBody = v.pipe(
+  v.strictObject({
+    v: v.literal(1),
+    envelope: v.strictObject({
+      from: v.pipe(v.string(), v.maxLength(320)), // Empty for a bounce (null sender).
+      to: v.pipe(v.string(), v.minLength(1), v.maxLength(320)),
+    }),
+    receivedAt: isoTimestamp,
+    rawSize: count(MAX_RAW_SIZE),
+    rawSha256: Sha256Hex,
+    raw: v.nullable(v.pipe(v.string(), v.maxLength(MAX_BASE64_LENGTH), v.base64())),
+    truncated: v.boolean(),
+    cfAuthenticationResults: v.nullable(v.pipe(v.string(), v.maxLength(8192))),
+  }),
+  v.check((body) => (body.raw === null) === body.truncated, "raw is null exactly when the message is truncated."),
+  v.check((body) => body.raw === null || base64DecodedLength(body.raw) === body.rawSize, "rawSize does not match the length of raw."),
+);
+export type IngressBody = v.InferOutput<typeof IngressBody>;
+
+/** `POST /send` on the Email Worker, signed with the send credential. */
+export const SendBody = v.strictObject({
+  v: v.literal(1),
+  effectKey: Sha256Hex,
+  from: EmailAddress,
+  to: EmailAddress,
+  subject: v.pipe(v.string(), v.maxLength(600)),
+  text: v.pipe(v.string(), v.minLength(1), v.maxLength(30_000)),
+});
+export type SendBody = v.InferOutput<typeof SendBody>;
+
+// ---------------------------------------------------------------------------------------------------------------
+// Job payloads: ids and bounds only, never mail content or secrets
+
+export const ResearchInterpretPayload = v.strictObject({ runId: Uuid });
+export const ResearchAcquirePayload = v.strictObject({ runId: Uuid });
+/** One frozen batch: the exact evidence ids it covers (at most 25). */
+export const ResearchEvidencePayload = v.strictObject({
+  runId: Uuid,
+  batchIndex: count(10_000),
+  evidenceIds: uniqueList(Uuid, 25, 1),
+});
+export const ResearchSynthesizePayload = v.strictObject({ runId: Uuid, revision: positiveInt(10_000) });
+export const MailDecidePayload = v.strictObject({ eventId: Uuid });
+export const OutboxSendPayload = v.strictObject({ effectId: Uuid });
+export const ReplayFreshPayload = v.strictObject({ versionId: Uuid });
+
+export const JobPayloadSchemas = {
+  "research.interpret": ResearchInterpretPayload,
+  "research.acquire": ResearchAcquirePayload,
+  "research.evidence": ResearchEvidencePayload,
+  "research.synthesize": ResearchSynthesizePayload,
+  "mail.decide": MailDecidePayload,
+  "outbox.send": OutboxSendPayload,
+  "replay.fresh": ReplayFreshPayload,
+} as const satisfies Record<JobKind, v.GenericSchema>;
+
+export type JobPayloads = { [K in JobKind]: v.InferOutput<(typeof JobPayloadSchemas)[K]> };
+
+/** Validates a job's stored payload for its kind. Throws an Error naming the kind and what is wrong. */
+export function parseJobPayload<K extends JobKind>(kind: K, payload: unknown): JobPayloads[K] {
+  const result = v.safeParse(JobPayloadSchemas[kind] as v.GenericSchema, payload);
+  if (!result.success) throw new Error(`Invalid ${kind} job payload: ${v.summarize(result.issues)}`);
+  return result.output as JobPayloads[K];
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Owner API inputs
+
+const Title = text(1, 120);
+const Goal = text(1, 4000);
+
+export const CreateSkillInput = v.strictObject({
+  title: Title,
+  goal: Goal,
+  narration: v.optional(text(1, 20_000)),
+});
+export type CreateSkillInput = v.InferOutput<typeof CreateSkillInput>;
+
+export const UpdateSkillInput = v.pipe(
+  v.strictObject({ title: v.optional(Title), goal: v.optional(Goal) }),
+  v.check((input) => input.title !== undefined || input.goal !== undefined, "Provide a title or a goal."),
+);
+export type UpdateSkillInput = v.InferOutput<typeof UpdateSkillInput>;
+
+const ImportSource = v.strictObject({ kind: v.literal("import") });
+const GmailSource = v.strictObject({
+  kind: v.literal("gmail"),
+  connectionId: Uuid,
+  query: text(1, 500),
+  after: v.pipe(v.string(), v.isoDate()),
+  before: v.pipe(v.string(), v.isoDate()),
+  maxMessages: v.optional(positiveInt(500), 200),
+});
+
+/** Where the examples come from: the files imported earlier, or a bounded read-only Gmail search. */
+export const ResearchSource = v.pipe(
+  v.variant("kind", [ImportSource, GmailSource]),
+  v.check((source) => source.kind !== "gmail" || source.after < source.before, "The Gmail window must start before it ends."),
+);
+export type ResearchSource = v.InferOutput<typeof ResearchSource>;
+
+export const ResearchScopeInput = v.strictObject({ source: ResearchSource });
+export type ResearchScopeInput = v.InferOutput<typeof ResearchScopeInput>;
+
+export const AnswersInput = v.strictObject({
+  /** Question id to a choice id or free text. */
+  answers: v.pipe(
+    v.record(KebabId, text(1, 1000)),
+    v.check((answers) => Object.keys(answers).length <= 20, "At most 20 answers."),
+  ),
+  recipients: v.optional(v.pipe(v.array(RecipientInput), v.maxLength(20), distinctRecipients<v.InferOutput<typeof RecipientInput>>()), []),
+});
+export type AnswersInput = v.InferOutput<typeof AnswersInput>;
+
+export const ApproveInput = v.strictObject({ runId: Uuid, revision: positiveInt(10_000), digest: Sha256Hex });
+export type ApproveInput = v.InferOutput<typeof ApproveInput>;
+
+export const ActivationInput = v.pipe(
+  v.strictObject({
+    mode: ActivationMode,
+    versionId: Uuid,
+    allowedRecipients: v.optional(uniqueList(EmailAddress, 20)),
+    dailyCap: v.optional(positiveInt(100)),
+  }),
+  v.check(
+    (input) => input.mode !== "live" || (input.allowedRecipients !== undefined && input.allowedRecipients.length > 0),
+    "Going live requires the allowed recipients to be confirmed.",
+  ),
+);
+export type ActivationInput = v.InferOutput<typeof ActivationInput>;
+
+/** `list:<list-id>` or `sender:<address>`, lowercase, as stored in trigger_bindings.source_identity. */
+export const SourceIdentity = v.pipe(
+  v.string(),
+  v.trim(),
+  v.toLowerCase(),
+  v.maxLength(320),
+  v.regex(/^(?:list:[a-z0-9._+@-]{1,250}|sender:[^\s@<>:]+@[^\s@<>:]+\.[^\s@<>:]+)$/),
+);
+
+/** Enroll a feed by identity, or from a captured test message. */
+export const BindingInput = v.union([
+  v.strictObject({ sourceIdentity: SourceIdentity }),
+  v.strictObject({ eventId: Uuid }),
+]);
+export type BindingInput = v.InferOutput<typeof BindingInput>;
+
+const SubagentStages = uniqueList(StageName, 4, 1);
+const SkillScope = v.nullable(uniqueList(Uuid, 50)); // null means every skill.
+const DisplayName = text(1, 80);
+
+export const AttachSubagentInput = v.strictObject({
+  templateId: KebabId,
+  displayName: DisplayName,
+  allowedStages: SubagentStages,
+  skillIds: v.optional(SkillScope, null),
+});
+export type AttachSubagentInput = v.InferOutput<typeof AttachSubagentInput>;
+
+export const UpdateAttachmentInput = v.pipe(
+  v.strictObject({
+    displayName: v.optional(DisplayName),
+    allowedStages: v.optional(SubagentStages),
+    skillIds: v.optional(SkillScope),
+    enabled: v.optional(v.boolean()),
+  }),
+  v.check((input) => Object.values(input).some((value) => value !== undefined), "Provide at least one field to change."),
+);
+export type UpdateAttachmentInput = v.InferOutput<typeof UpdateAttachmentInput>;
+
+/** An operator's resolution of an effect whose send outcome is unknown. */
+export const ResolveEffectInput = v.strictObject({ resolution: v.picklist(["sent", "not_sent"]) });
+export type ResolveEffectInput = v.InferOutput<typeof ResolveEffectInput>;
