@@ -7,7 +7,7 @@ import { useAction } from "./hooks";
 import SkillScopeSelect, { type SkillScope } from "./SkillScopeSelect";
 import StageSelect from "./StageSelect";
 import StatusChip from "./StatusChip";
-import type { StageName } from "@/lib/platform/contracts";
+import type { SubagentStageName } from "@/lib/platform/contracts";
 import type { SubagentTemplateView, SubagentView } from "@/lib/platform/views";
 import styles from "./agent.module.css";
 
@@ -29,7 +29,7 @@ export default function SubagentCard({
   const [editing, setEditing] = useState(false);
   const [removing, setRemoving] = useState(false);
   const [name, setName] = useState(subagent.displayName);
-  const [stages, setStages] = useState<StageName[]>(subagent.stages);
+  const [stages, setStages] = useState<SubagentStageName[]>(subagent.stages);
   const [scope, setScope] = useState<SkillScope>({ all: subagent.allSkills, selected: subagent.skills.map((skill) => skill.id) });
   const [problem, setProblem] = useState<string>();
   const path = `/api/agent/subagents/${encodeURIComponent(subagent.id)}`;

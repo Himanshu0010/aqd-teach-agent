@@ -4,7 +4,8 @@
 import * as v from "valibot";
 import { AnswersInput, Uuid } from "@/lib/platform/contracts";
 import { json, readJsonBody, requireEmailSkill, withOwner } from "@/lib/platform/api";
-import { latestResearchRun, submitAnswers } from "@/lib/platform/research";
+import { recordAnswersTurn } from "@/lib/platform/owner/record";
+import { askedQuestionsOf, latestResearchRun, submitAnswers } from "@/lib/platform/research";
 import { ResearchRunNotFoundError } from "@/lib/platform/skills";
 import { researchView } from "@/lib/platform/views";
 
@@ -20,6 +21,8 @@ export async function POST(req: Request, ctx: RouteContext<"/api/agent/skills/[i
     const runId = body.runId ?? (await latestResearchRun(db, agent.id, id))?.id;
     if (runId === undefined) throw new ResearchRunNotFoundError();
     const run = await submitAnswers(db, { agentId: agent.id, skillId: id, runId, answers: body.answers, recipients: body.recipients, actor });
+    // The owner's answers, read next to the questions they answered, in their conversation log. Never fails the submit.
+    await recordAnswersTurn(db, { agentId: agent.id, skillId: id, runId: run.id, answers: body.answers, questions: askedQuestionsOf(run) });
     return json(await researchView(db, agent, run));
   });
 }

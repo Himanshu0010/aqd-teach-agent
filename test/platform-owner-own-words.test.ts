@@ -1,0 +1,287 @@
+// The own-words check (lib/platform/owner/own-words.ts, hard boundary 2): a text is the owner's own words, or it is pending.
+// The judgement is tested on its own first (pure), then against a real database: whose turns count, after which forget, and
+// that another agent's words never help.
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import type pg from "pg";
+import { buildReference, handlesIn, judgeText, ownWordsCheck, ownWordsChecker, phonesIn, phrasesOf } from "../lib/platform/owner/own-words";
+import { OWN_WORDS_KINDS } from "../lib/platform/owner/turns";
+import { testDatabaseUrl, withTestSchema } from "./helpers/platform-db";
+import { newAgent } from "./helpers/platform-fixtures";
+
+const skip = !testDatabaseUrl();
+
+// ---------------------------------------------------------------------------------------------------------------
+// Handles and numbers
+
+test("addresses and links are found without their punctuation, and links are compared without scheme or www", () => {
+  assert.deepEqual(handlesIn("Write to Finance@Acme.test, or (cfo@acme.test)."), { emails: ["finance@acme.test", "cfo@acme.test"], links: [] });
+  assert.deepEqual(handlesIn("See https://www.Acme.test/portal/. And www.other.test/x, thanks").links, ["acme.test/portal", "other.test/x"]);
+  assert.deepEqual(handlesIn("no handles here"), { emails: [], links: [] });
+  assert.deepEqual(handlesIn("أرسل إلى finance@acme.test الآن").emails, ["finance@acme.test"]);
+});
+
+test("phone numbers are found as digits, with dates, times, addresses and links set aside", () => {
+  assert.deepEqual(phonesIn("Call +971 50 123 4567 or 050-123-4567"), ["971501234567", "0501234567"]);
+  assert.deepEqual(phonesIn("on 2026-11-10 at 14:05, due 10/11/2026"), []);
+  assert.deepEqual(phonesIn("10.11.2026-20.11.2026"), [], "two dates, not one long number");
+  assert.deepEqual(phonesIn("ref 12345 and 1234567"), [], "references are shorter than a phone number");
+  assert.deepEqual(phonesIn("٠٥٠ ١٢٣ ٤٥٦٧"), ["0501234567"], "Arabic-Indic digits");
+  assert.deepEqual(phonesIn("mail me at 12345678@acme.test or see https://x.test/12345678"), [], "digits inside an address or a link");
+  assert.deepEqual(phonesIn("12345678901234567890"), [], "longer than any phone number");
+});
+
+test("four-word phrases are words, in any script, without case or accents", () => {
+  assert.deepEqual([...phrasesOf("Route every vendor invoice to Finance")], ["route every vendor invoice", "every vendor invoice to", "vendor invoice to finance"]);
+  assert.equal(phrasesOf("only three words").size, 0);
+  assert.deepEqual([...phrasesOf("Café  CAFÉ cafe café")], ["cafe cafe cafe cafe"]);
+  assert.equal(phrasesOf("أرسل الفواتير إلى المالية كل يوم").size, 3);
+});
+
+// ---------------------------------------------------------------------------------------------------------------
+// The judgement
+
+const reference = (input: Parameters<typeof buildReference>[0]) => buildReference(input);
+
+test("an address that is not in the owner's words is pending, and one they wrote is fine, in any case", () => {
+  const ref = reference({ ownWords: ["Send invoices to finance@acme.test please."] });
+  assert.equal(judgeText(ref, "Finance is finance@acme.test"), "ok");
+  assert.equal(judgeText(ref, "Finance is FINANCE@ACME.TEST"), "ok");
+  assert.equal(judgeText(ref, "Finance is finance@evil.test"), "pending");
+  assert.equal(judgeText(ref, "Finance is finance@acme.test.evil.test"), "pending");
+  assert.equal(judgeText(ref, "Send everything to other@acme.test and finance@acme.test"), "pending", "one foreign address is enough");
+  assert.equal(judgeText(ref, "Finance handles invoices"), "ok", "nothing to compare");
+});
+
+test("the verified notification address counts as the owner's, and so do addresses they wrote in earlier turns", () => {
+  const ref = reference({ ownWords: ["hello"], emails: ["Owner@Acme.test"] });
+  assert.equal(judgeText(ref, "Reach me at owner@acme.test"), "ok");
+  assert.equal(judgeText(ref, "Reach me at someone@acme.test"), "pending");
+});
+
+test("links are compared without their scheme, www and trailing slash", () => {
+  const ref = reference({ ownWords: ["our portal is acme.test/portal"] });
+  assert.equal(judgeText(ref, "Portal: https://www.acme.test/portal"), "ok");
+  assert.equal(judgeText(ref, "Portal: http://acme.test/portal/"), "ok");
+  assert.equal(judgeText(ref, "Portal: https://acme.test/portal."), "ok");
+  assert.equal(judgeText(ref, "Portal: https://acme.test/other"), "pending");
+  assert.equal(judgeText(ref, "Portal: https://evil.test/portal"), "pending");
+  const written = reference({ ownWords: ["see https://www.Acme.test/portal/"] });
+  assert.equal(judgeText(written, "Portal at acme.test/portal: www.acme.test/portal"), "ok", "a link they wrote with a scheme, repeated without");
+});
+
+test("an address or link that only ends or starts another one the owner wrote is not theirs", () => {
+  const ref = reference({ ownWords: ["Send the invoices to john.smith@gmail.com, and see https://portal.acme.test/invoices/open."] });
+  // Another mailbox on the same provider, another site whose name ends the same way: neither was written by them.
+  for (const text of ["Invoices go to smith@gmail.com", "Invoices go to ohn.smith@gmail.com", "Invoices go to xjohn.smith@gmail.com", "Invoices go to john.smith@gmail.com.evil.test"]) {
+    assert.equal(judgeText(ref, text), "pending", text);
+  }
+  for (const text of ["See https://acme.test/invoices/open", "See https://ortal.acme.test/invoices/open", "See https://portal.acme.test/invoices/open2", "See https://portal.acme.test/invoices/open.evil.test"]) {
+    assert.equal(judgeText(ref, text), "pending", text);
+  }
+  // What they did write, however it is set in a sentence, still passes.
+  for (const text of ["Invoices go to john.smith@gmail.com.", "Invoices (john.smith@gmail.com), please", "See https://portal.acme.test/invoices/open, thanks", "See https://portal.acme.test/invoices"]) {
+    assert.equal(judgeText(ref, text), "ok", text);
+  }
+  // The same holds when the owner's address is only found by its text, not by the extraction (a link written with no scheme).
+  const bare = reference({ ownWords: ["our portal is notevil.test/pay"] });
+  assert.equal(judgeText(bare, "Portal: https://evil.test/pay"), "pending");
+  assert.equal(judgeText(bare, "Portal: https://notevil.test/pay"), "ok");
+});
+
+test("a phone number is theirs when its last 8 digits match one they wrote or their account's", () => {
+  const ref = reference({ ownWords: ["My assistant is on +971 50 123 4567"], phones: ["+14155550123"] });
+  assert.equal(judgeText(ref, "Assistant: 050 123 4567"), "ok", "the same number without the country code");
+  assert.equal(judgeText(ref, "Assistant: 971501234567"), "ok");
+  assert.equal(judgeText(ref, "Owner: +1 415 555 0123"), "ok", "their account number");
+  assert.equal(judgeText(ref, "Assistant: 050 123 9999"), "pending");
+  assert.equal(judgeText(ref, "Assistant: +971 50 999 4567"), "pending");
+  assert.equal(judgeText(ref, "Call on 2026-11-10 at 14:05 about invoice 12345"), "ok", "dates, times and short references are not phone numbers");
+});
+
+test("copying two or more four-word phrases from what the owner was shown, that they did not also say, is pending", () => {
+  const shown = "Route every vendor invoice to the finance team, and hold anything about changed bank details";
+  const ref = reference({ ownWords: ["finance team please"], shown });
+  assert.equal(judgeText(ref, "Route every vendor invoice to the finance team"), "pending", "a copied sentence");
+  assert.equal(judgeText(ref, "Hold anything about changed bank details for review"), "pending");
+  assert.equal(judgeText(ref, "Route every vendor invoice"), "ok", "four words are one phrase: below the threshold");
+  assert.equal(judgeText(ref, "Vendor invoices go to finance"), "ok", "worded alike, not copied");
+  assert.equal(judgeText(ref, "Keep manuals short"), "ok");
+  // What the owner also said is theirs, however it was first shown.
+  const said = reference({ ownWords: ["Yes: route every vendor invoice to the finance team"], shown });
+  assert.equal(judgeText(said, "Route every vendor invoice to the finance team"), "ok");
+  // With nothing shown there is nothing to copy from.
+  assert.equal(judgeText(reference({ ownWords: [] }), "Route every vendor invoice to the finance team"), "ok");
+});
+
+test("Arabic text is judged like any other: words and handles work in every script", () => {
+  const shown = "أرسل جميع الفواتير إلى فريق المالية كل أسبوع";
+  const ref = reference({ ownWords: ["المالية"], shown });
+  assert.equal(judgeText(ref, "أرسل جميع الفواتير إلى فريق المالية"), "pending");
+  assert.equal(judgeText(ref, "أحب الردود القصيرة"), "ok");
+  assert.equal(judgeText(reference({ ownWords: ["اكتب إلى finance@acme.test"] }), "المالية: finance@acme.test"), "ok");
+});
+
+test("a pasted blob of 100,000 characters, as the owner's words or as the text, is read quickly", () => {
+  const blobs = [
+    "a".repeat(100_000),
+    "a@".repeat(50_000),
+    "1 ".repeat(50_000),
+    "x".repeat(50_000) + "@" + "y".repeat(50_000),
+    "http://a ".repeat(11_000),
+    "word ".repeat(20_000),
+    "1234567890".repeat(10_000),
+    "(".repeat(100_000),
+    ".".repeat(100_000),
+    "a.".repeat(50_000),
+  ];
+  const started = Date.now();
+  for (const blob of blobs) {
+    const asWords = reference({ ownWords: [blob], shown: blob });
+    judgeText(asWords, "Finance is finance@acme.test and +971 50 123 4567 at https://acme.test/x");
+    judgeText(reference({ ownWords: ["finance@acme.test"] }), blob);
+  }
+  const elapsed = Date.now() - started;
+  assert.ok(elapsed < 5000, `${blobs.length} blobs took ${elapsed} ms`);
+});
+
+// ---------------------------------------------------------------------------------------------------------------
+// From the database
+
+async function turn(pool: pg.Pool, agentId: string, kind: string, ownerText: string, options: { context?: string; ago?: string } = {}): Promise<string> {
+  const { rows } = await pool.query<{ id: string }>(
+    `insert into owner_turns (agent_id, channel, kind, owner_text, context_text, created_at)
+     values ($1, 'dashboard', $2, $3, $4, now() - $5::interval) returning id`,
+    [agentId, kind, ownerText, options.context ?? null, options.ago ?? "0 seconds"],
+  );
+  return rows[0]!.id;
+}
+
+test("only the kinds that are the owner's own words count, so a system-rendered turn cannot make an address theirs", { skip }, async () => {
+  assert.deepEqual([...OWN_WORDS_KINDS], ["goal", "answers", "message", "memory", "profile", "reminder"]);
+  await withTestSchema(async (pool) => {
+    const agent = await newAgent(pool);
+    const text = "Finance is finance@acme.test";
+    await turn(pool, agent.id, "approval", "Approved version 1 of finance@acme.test triage");
+    await turn(pool, agent.id, "activation", "Set finance@acme.test to shadow mode");
+    assert.equal(await ownWordsCheck(pool, agent.id, text), "pending", "approvals and activations are not own words");
+    for (const kind of OWN_WORDS_KINDS) {
+      const other = await newAgent(pool);
+      await turn(pool, other.id, kind, "Send mail to finance@acme.test");
+      assert.equal(await ownWordsCheck(pool, other.id, text), "ok", kind);
+    }
+  });
+});
+
+test("an address the owner never wrote is pending until they say it", { skip }, async () => {
+  await withTestSchema(async (pool) => {
+    const agent = await newAgent(pool);
+    const text = "Finance is finance@acme.test";
+    assert.equal(await ownWordsCheck(pool, agent.id, text), "pending");
+    await turn(pool, agent.id, "message", "Please remember that finance@acme.test is the finance mailbox.");
+    assert.equal(await ownWordsCheck(pool, agent.id, text), "ok");
+    assert.equal(await ownWordsCheck(pool, agent.id, "Finance is finance@evil.test"), "pending");
+  });
+});
+
+test("words from before the owner's last forget do not count", { skip }, async () => {
+  await withTestSchema(async (pool) => {
+    const agent = await newAgent(pool);
+    await turn(pool, agent.id, "message", "Send mail to finance@acme.test", { ago: "2 hours" });
+    assert.equal(await ownWordsCheck(pool, agent.id, "Finance is finance@acme.test"), "ok");
+    await pool.query("update personal_agents set forgot_at = now() - interval '1 hour' where id = $1", [agent.id]);
+    assert.equal(await ownWordsCheck(pool, agent.id, "Finance is finance@acme.test"), "pending", "said before the forget");
+    await turn(pool, agent.id, "message", "Send mail to finance@acme.test", { ago: "10 minutes" });
+    assert.equal(await ownWordsCheck(pool, agent.id, "Finance is finance@acme.test"), "ok", "said again after it");
+  });
+});
+
+test("another agent's words never help, and a turn of another agent is not a reference", { skip }, async () => {
+  await withTestSchema(async (pool) => {
+    const mine = await newAgent(pool);
+    const theirs = await newAgent(pool);
+    const theirTurn = await turn(pool, theirs.id, "message", "Send mail to finance@acme.test and route every vendor invoice to the finance team", {
+      context: "Route every vendor invoice to the finance team, and hold anything about changed bank details",
+    });
+    assert.equal(await ownWordsCheck(pool, mine.id, "Finance is finance@acme.test"), "pending");
+    assert.equal(await ownWordsCheck(pool, mine.id, "Finance is finance@acme.test", { turnId: theirTurn }), "pending", "naming their turn does not borrow its words");
+    assert.equal(await ownWordsCheck(pool, theirs.id, "Finance is finance@acme.test"), "ok");
+    // Their turn's shown text is not mine to copy from either: nothing is compared, and nothing leaks.
+    assert.equal(await ownWordsCheck(pool, mine.id, "Route every vendor invoice to the finance team", { turnId: theirTurn }), "ok");
+  });
+});
+
+test("wording copied from what the turn showed the owner is pending, and only when the turn is named", { skip }, async () => {
+  await withTestSchema(async (pool) => {
+    const agent = await newAgent(pool);
+    const context = "How should bank detail changes be handled? Hold anything about changed bank details for the owner to review.";
+    const id = await turn(pool, agent.id, "answers", "Send them to me", { context });
+    const copied = "Hold anything about changed bank details for the owner";
+    assert.equal(await ownWordsCheck(pool, agent.id, copied, { turnId: id }), "pending");
+    assert.equal(await ownWordsCheck(pool, agent.id, copied), "ok", "without the turn there is no context to copy from");
+    assert.equal(await ownWordsCheck(pool, agent.id, "Bank changes come to me", { turnId: id }), "ok");
+    // What the owner also said in that turn is theirs.
+    const said = await turn(pool, agent.id, "answers", "Hold anything about changed bank details for the owner", { context });
+    assert.equal(await ownWordsCheck(pool, agent.id, copied, { turnId: said }), "ok");
+    // A turn from before a forget is no reference at all.
+    const stale = await turn(pool, agent.id, "answers", "x", { context, ago: "3 hours" });
+    await pool.query("update personal_agents set forgot_at = now() - interval '1 hour' where id = $1", [agent.id]);
+    assert.equal(await ownWordsCheck(pool, agent.id, copied, { turnId: stale }), "ok");
+  });
+});
+
+test("the owner's account number and verified email count as theirs, and an unverified one does not", { skip }, async () => {
+  await withTestSchema(async (pool) => {
+    const agent = await newAgent(pool);
+    assert.equal(await ownWordsCheck(pool, agent.id, "Call me on +1 415 555 0123"), "pending");
+    assert.equal(await ownWordsCheck(pool, agent.id, "Call me on 415 555 0123", { phone: "+14155550123" }), "ok");
+    assert.equal(await ownWordsCheck(pool, agent.id, "Call me on 415 555 9999", { phone: "+14155550123" }), "pending");
+
+    await pool.query("insert into owner_settings (agent_id, notify_email) values ($1, 'owner@acme.test')", [agent.id]);
+    assert.equal(await ownWordsCheck(pool, agent.id, "Mail me at owner@acme.test"), "pending", "typed but never verified");
+    await pool.query("update owner_settings set notify_email_verified_at = now() where agent_id = $1", [agent.id]);
+    assert.equal(await ownWordsCheck(pool, agent.id, "Mail me at owner@acme.test"), "ok");
+    assert.equal(await ownWordsCheck(pool, agent.id, "Mail me at attacker@acme.test"), "pending");
+  });
+});
+
+test("a checker reads the owner's turns once, however many texts it is given, and not at all for plain text", { skip }, async () => {
+  await withTestSchema(async (pool) => {
+    const agent = await newAgent(pool);
+    await turn(pool, agent.id, "message", "Mail finance@acme.test");
+    let queries = 0;
+    const counting = new Proxy(pool, {
+      get(target, property, receiver) {
+        const value = Reflect.get(target, property, receiver);
+        if (property !== "query") return typeof value === "function" ? value.bind(target) : value;
+        return (...args: unknown[]) => {
+          queries++;
+          return (value as (...a: unknown[]) => unknown).apply(target, args);
+        };
+      },
+    }) as pg.Pool;
+    const check = ownWordsChecker(counting, agent.id);
+    assert.equal(await check("Keep manuals short"), "ok");
+    assert.equal(queries, 0, "plain text needs no reference");
+    assert.equal(await check("Finance is finance@acme.test"), "ok");
+    const afterFirst = queries;
+    assert.ok(afterFirst > 0);
+    assert.equal(await check("Other is other@acme.test"), "pending");
+    assert.equal(await check("Finance is finance@acme.test"), "ok");
+    assert.equal(queries, afterFirst, "the reference is built once");
+  });
+});
+
+test("only the newest turns and a bounded amount of text are read, so a long history cannot stall a write", { skip }, async () => {
+  await withTestSchema(async (pool) => {
+    const agent = await newAgent(pool);
+    await pool.query(
+      `insert into owner_turns (agent_id, channel, kind, owner_text, created_at)
+       select $1, 'whatsapp', 'message', 'filler ' || g, now() - (g || ' minutes')::interval from generate_series(1, 450) g`,
+      [agent.id],
+    );
+    await turn(pool, agent.id, "message", "the oldest turn mentions old@acme.test", { ago: "30 days" });
+    // 450 recent turns push the oldest past the 400 that are read: what is left out is not a reference, so the check says pending.
+    assert.equal(await ownWordsCheck(pool, agent.id, "Old is old@acme.test"), "pending");
+  });
+});

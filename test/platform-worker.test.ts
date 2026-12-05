@@ -30,7 +30,22 @@ const PAYLOADS: Payloads = {
   "mail.decide": () => ({ eventId: randomUUID() }),
   "outbox.send": () => ({ effectId: randomUUID() }),
   "replay.fresh": () => ({ versionId: randomUUID() }),
+  "memory.review": () => ({ turnId: randomUUID() }),
+  "summary.roll": () => ({ uptoTurnId: randomUUID() }),
+  "schedule.run": () => ({ scheduleId: randomUUID(), occurrence: new Date().toISOString() }),
+  "notice.send": () => ({ noticeId: randomUUID() }),
 };
+/**
+ * The personal layer's kinds. Which of them the default wiring has a handler for depends on which pull requests have landed, so a
+ * test of "no handler, so it stays queued" takes the handler out itself (`withoutHandlers`) instead of counting on there being none.
+ */
+const PERSONAL_KINDS: readonly JobKind[] = ["memory.review", "summary.roll", "schedule.run", "notice.send"];
+
+/** Handlers for a test worker that has none for `kinds` whatever the default wiring holds (an explicit undefined replaces a default), plus the given ones. */
+const withoutHandlers = (kinds: readonly JobKind[], handlers: Partial<Record<JobKind, JobHandler>> = {}): Partial<Record<JobKind, JobHandler | undefined>> => ({
+  ...Object.fromEntries(kinds.map((kind) => [kind, undefined])),
+  ...handlers,
+});
 
 /** Queues one job of `kind` for the agent (a payload valid for the kind, unless one is given). */
 async function enqueue(pool: pg.Pool, agentId: string, kind: JobKind, options: { payload?: Record<string, unknown>; maxAttempts?: number; runAfter?: Date } = {}): Promise<Job> {
@@ -65,20 +80,73 @@ test("each kind of job goes to its own handler, and a handler's done completes t
         }) as JobHandler,
       ]),
     ) as Record<JobKind, JobHandler>;
-    const worker = testWorker(pool, { handlers, concurrency: 7, kindLimits: { "research.interpret": 7, "research.synthesize": 7, "replay.fresh": 7 } });
+    const kinds = Object.keys(PAYLOADS) as JobKind[];
+    const worker = testWorker(pool, { handlers, concurrency: kinds.length, kindLimits: { "research.interpret": 7, "research.synthesize": 7, "replay.fresh": 7, "memory.review": 7, "summary.roll": 7 } });
 
     const queued = new Map<JobKind, Job>();
-    for (const kind of Object.keys(PAYLOADS) as JobKind[]) queued.set(kind, await enqueue(pool, agent.id, kind));
+    for (const kind of kinds) queued.set(kind, await enqueue(pool, agent.id, kind));
     const result = await worker.tickOnce();
 
-    assert.deepEqual(result, { leased: 7, done: 7, retried: 0, failed: 0, lost: 0, released: 0 });
-    assert.equal(seen.length, 7);
+    assert.deepEqual(result, { leased: kinds.length, done: kinds.length, retried: 0, failed: 0, lost: 0, released: 0 });
+    assert.equal(seen.length, kinds.length);
     for (const [kind, job] of queued) {
       assert.deepEqual(seen.filter((entry) => entry.kind === kind).map((entry) => entry.id), [job.id], `${kind} ran once, as its own kind`);
       assert.equal((await jobRow(pool, job.id)).status, "done");
     }
     // Sends and decisions are leased before research.
     assert.deepEqual(seen.slice(0, 2).map((entry) => entry.kind), ["outbox.send", "mail.decide"]);
+  });
+});
+
+test("a kind with no handler stays queued: never leased, never failed, and it runs once a worker has a handler", { skip }, async () => {
+  await withTestSchema(async (pool) => {
+    const agent = await newAgent(pool);
+    const waiting = new Map<JobKind, Job>();
+    for (const kind of PERSONAL_KINDS) waiting.set(kind, await enqueue(pool, agent.id, kind));
+    const decision = await enqueue(pool, agent.id, "mail.decide");
+
+    // A worker with no handler for these kinds leaves them, however many ticks go by.
+    const worker = testWorker(pool, { handlers: withoutHandlers(PERSONAL_KINDS, { "mail.decide": done }) });
+    assert.deepEqual(await worker.tickOnce(), { leased: 1, done: 1, retried: 0, failed: 0, lost: 0, released: 0 });
+    for (let tick = 0; tick < 3; tick++) assert.deepEqual(await worker.tickOnce(), { leased: 0, done: 0, retried: 0, failed: 0, lost: 0, released: 0 });
+    assert.equal((await jobRow(pool, decision.id)).status, "done", "the kinds it can run still run");
+    for (const [kind, job] of waiting) {
+      const row = await jobRow(pool, job.id);
+      assert.deepEqual([row.status, row.attempts, row.lease_owner, row.lease_until, row.last_error], ["queued", 0, null, null, null], `${kind} is untouched`);
+    }
+    assert.equal((await worker.health()).queued, PERSONAL_KINDS.length, "they show as waiting, so a deployment that never gets a handler is noticed");
+
+    // Due for a long time, they are still not failed by the lease sweep.
+    await pool.query("update jobs set run_after = now() - interval '1 hour' where kind = any($1)", [PERSONAL_KINDS]);
+    assert.equal((await worker.tickOnce()).leased, 0);
+    assert.equal((await pool.query("select count(*)::int as n from jobs where status = 'queued' and kind = any($1)", [PERSONAL_KINDS])).rows[0].n, PERSONAL_KINDS.length);
+
+    // A worker that has a handler for one of them runs that one and still leaves the rest.
+    const ran: string[] = [];
+    const capable = testWorker(pool, { handlers: withoutHandlers(PERSONAL_KINDS, { "memory.review": async (job) => (ran.push(job.id), "done") }) });
+    assert.deepEqual(await capable.tickOnce(), { leased: 1, done: 1, retried: 0, failed: 0, lost: 0, released: 0 });
+    assert.deepEqual(ran, [waiting.get("memory.review")!.id]);
+    assert.equal((await jobRow(pool, waiting.get("memory.review")!.id)).status, "done");
+    for (const kind of PERSONAL_KINDS.filter((candidate) => candidate !== "memory.review")) assert.equal((await jobRow(pool, waiting.get(kind)!.id)).status, "queued", kind);
+  });
+});
+
+test("the personal layer's job payloads are validated for their kind, and an invalid one fails the job at once", { skip }, async () => {
+  await withTestSchema(async (pool) => {
+    const agent = await newAgent(pool);
+    // The queue refuses a payload that is not valid for its kind (strict: no extra keys, ids and an ISO time only).
+    await assert.rejects(enqueue(pool, agent.id, "memory.review", { payload: { turnId: "not-a-uuid" } }), /memory\.review job payload/);
+    await assert.rejects(enqueue(pool, agent.id, "summary.roll", { payload: { uptoTurnId: randomUUID(), extra: true } }), /summary\.roll job payload/);
+    await assert.rejects(enqueue(pool, agent.id, "schedule.run", { payload: { scheduleId: randomUUID(), occurrence: "tomorrow" } }), /schedule\.run job payload/);
+    await assert.rejects(enqueue(pool, agent.id, "notice.send", { payload: {} }), /notice\.send job payload/);
+    // One that got in some other way (a bad write, an older writer) is failed for good by the worker that has the handler.
+    const row = await pool.query<{ id: string }>(
+      `insert into jobs (kind, agent_id, ref_id, payload) values ('memory.review', $1, 'bad', '{"turnId": 5}'::jsonb) returning id`,
+      [agent.id],
+    );
+    const worker = testWorker(pool, { handlers: { "memory.review": done } });
+    assert.deepEqual(await worker.tickOnce(), { leased: 1, done: 0, retried: 0, failed: 1, lost: 0, released: 0 });
+    assert.equal((await jobRow(pool, row.rows[0]!.id)).status, "failed");
   });
 });
 

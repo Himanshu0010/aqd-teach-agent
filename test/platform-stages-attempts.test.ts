@@ -56,8 +56,13 @@ function withHook(pool: Pool, before: (sql: string, params: unknown[]) => Promis
 
 const stageSignal = (body: string) => ({ kind: "signal" as const, type: "aqd.stage", body });
 
-test("the default budgets are 25 s for classify, 4 min for research, 6 min for synthesis, 2 min for interpret", () => {
-  assert.deepEqual({ ...DEFAULT_STAGE_BUDGETS }, { classify: 25_000, research: 240_000, synthesis: 360_000, interpret: 120_000 });
+test("the default budgets are 25 s for classify, 4 min for research, 6 min for synthesis, 2 min for interpret, 90 s for memory review, 3 min for the summary", () => {
+  assert.equal(DEFAULT_STAGE_BUDGETS.classify, 25_000);
+  assert.equal(DEFAULT_STAGE_BUDGETS.research, 240_000);
+  assert.equal(DEFAULT_STAGE_BUDGETS.synthesis, 360_000);
+  assert.equal(DEFAULT_STAGE_BUDGETS.interpret, 120_000);
+  assert.equal(DEFAULT_STAGE_BUDGETS.memory_review, 90_000);
+  assert.equal(DEFAULT_STAGE_BUDGETS.owner_summary, 180_000);
   assert.ok(Object.isFrozen(DEFAULT_STAGE_BUDGETS));
 });
 

@@ -22,6 +22,7 @@ import {
   SourceKind,
   StageAttemptStatus,
   StageName,
+  SubagentStageName,
 } from "../lib/platform/contracts";
 import { migrate } from "../lib/platform/db";
 import { migrations } from "../lib/platform/migrations";
@@ -245,8 +246,13 @@ test("every table in the specification exists", { skip }, async () => {
       "platform_migrations", "replay_items", "research_runs", "send_counters", "skill_versions", "skills",
       "stage_attempts", "subagent_attachments", "trigger_bindings",
     ];
+    // The personal layer's tables (migration 004) are checked in platform-personal-schema.test.ts; this list is the platform's own.
+    const personal = new Set([
+      "agent_memories", "agent_schedules", "email_challenges", "owner_notices", "owner_profile_fields", "owner_settings",
+      "owner_summaries", "owner_turns", "skill_recalls",
+    ]);
     const tables = await pool.query("select table_name from information_schema.tables where table_schema = current_schema() order by 1");
-    assert.deepEqual(tables.rows.map((row) => row.table_name), expected);
+    assert.deepEqual(tables.rows.map((row) => row.table_name).filter((name) => !personal.has(name)), expected);
   });
 });
 
@@ -301,7 +307,7 @@ test("enum check constraints mirror the contract enums exactly", { skip }, async
       ["trigger_bindings", column("source_kind"), SourceKind.options],
       ["stage_attempts", column("stage"), StageName.options],
       ["stage_attempts", column("status"), StageAttemptStatus.options],
-      ["subagent_attachments", /allowed_stages <@ ARRAY\[(.*?)\]/, StageName.options],
+      ["subagent_attachments", /allowed_stages <@ ARRAY\[(.*?)\]/, SubagentStageName.options],
     ];
     for (const [table, pattern, options] of cases) {
       const match = pattern.exec(await checks(table));

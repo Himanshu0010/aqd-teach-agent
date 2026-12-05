@@ -8,6 +8,8 @@ export function installFauxModel(): FauxProviderHandle {
   process.env.PLATFORM_MODEL = "faux/test";
   delete process.env.PLATFORM_SYNTH_MODEL;
   delete process.env.PLATFORM_CLASSIFY_MODEL;
+  delete process.env.PLATFORM_MEMORY_MODEL;
+  delete process.env.PLATFORM_SUMMARY_MODEL;
   const faux = fauxProvider({ provider: "faux", models: [{ id: "test" }] });
   setProvider(faux.provider);
   return faux;

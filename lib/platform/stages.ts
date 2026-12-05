@@ -20,6 +20,8 @@ import {
   EvidenceFindings,
   GoalBrief,
   ManualProposal,
+  MemoryReviewResult,
+  OwnerSummaryResult,
   type StageAttemptStatus,
   type StageName,
 } from "./contracts";
@@ -30,11 +32,12 @@ import {
   ClassifyInput,
   EvidenceBatchInput,
   InterpretInput,
+  MemoryReviewInput,
+  OwnerSummaryInput,
   SynthesisInput,
   type PlatformStages,
   type StageAttachments,
   type StageResult,
-  type StageScope,
 } from "./stage-io";
 import { isAttachmentCurrent } from "./subagents";
 
@@ -51,6 +54,8 @@ export const DEFAULT_STAGE_BUDGETS: Readonly<StageBudgets> = Object.freeze({
   research: 4 * 60_000,
   synthesis: 6 * 60_000,
   interpret: 2 * 60_000,
+  memory_review: 90_000,
+  owner_summary: 3 * 60_000,
 });
 
 /** The most characters a stage's model-facing input may render to (about 150k tokens). Callers send smaller batches. */
@@ -231,12 +236,15 @@ export async function finalizeManual(input: SynthesisInput, proposal: ManualProp
 // ---------------------------------------------------------------------------------------------------------------
 // The four stages, as data. `run` below is the only code that talks to PostgreSQL and Flue.
 
+/** What every attempt hangs off: the agent and the job. A skill id is not needed (an owner-level stage has none). */
+type AttemptScope = { agentId: string; jobId: string };
+
 type StageSpec<I, O> = {
   stage: StageName;
   agentName: PlatformAgentName;
   inputSchema: v.GenericSchema<unknown, I>;
   outputSchema: v.GenericSchema<unknown, O>;
-  scope(input: I): StageScope;
+  scope(input: I): AttemptScope;
   attachments(input: I): StageAttachments | undefined;
   /** The frozen opaque ids (and, for the reviewer, the packet) the agent reads with `useInitialData`. */
   initialData(input: I, attemptId: string): Record<string, unknown>;
@@ -364,6 +372,36 @@ const interpretSpec: StageSpec<InterpretInput, GoalBrief> = {
   problem: (_input, brief) => briefProblem(brief),
 };
 
+/**
+ * The two owner-level stages work on what the owner said, never on mail, and mount no subagent (`attachments` is always
+ * undefined, so an attempt freezes agent revision 0). A result is checked by schema only: a memory operation's `old_text` is
+ * free text that code matches against the stored entries, and a profile key is already a closed set in the schema. What the
+ * result may do is decided later, in code, by the gates of the memory and summary writers.
+ */
+const memoryReviewSpec: StageSpec<MemoryReviewInput, MemoryReviewResult> = {
+  stage: "memory_review",
+  agentName: PLATFORM_AGENT_NAMES.memory_review,
+  inputSchema: MemoryReviewInput,
+  outputSchema: MemoryReviewResult,
+  scope: (input) => input.scope,
+  attachments: () => undefined,
+  initialData: (input, attemptId) => ({ attemptId, scope: input.scope, turnId: input.turn.id }),
+  body: (input) => ({ task: "review_memory", turn: input.turn, memory: input.memory, profile: input.profile }),
+  problem: () => null,
+};
+
+const ownerSummarySpec: StageSpec<OwnerSummaryInput, OwnerSummaryResult> = {
+  stage: "owner_summary",
+  agentName: PLATFORM_AGENT_NAMES.owner_summary,
+  inputSchema: OwnerSummaryInput,
+  outputSchema: OwnerSummaryResult,
+  scope: (input) => input.scope,
+  attachments: () => undefined,
+  initialData: (input, attemptId) => ({ attemptId, scope: input.scope }),
+  body: (input) => ({ task: "summarize_owner_conversation", previous: input.previous, turns: input.turns }),
+  problem: () => null,
+};
+
 // ---------------------------------------------------------------------------------------------------------------
 // Attempt rows
 
@@ -463,7 +501,7 @@ export function createPlatformStages(options: PlatformStagesOptions): PlatformSt
 
   const query = <T extends Record<string, unknown>>(sql: string, params: unknown[]) => db.query<T>(sql, params);
 
-  async function listAttempts(scope: StageScope, stage: StageName, inputDigest: string): Promise<AttemptRow[]> {
+  async function listAttempts(scope: AttemptScope, stage: StageName, inputDigest: string): Promise<AttemptRow[]> {
     const { rows } = await query<AttemptRow>(
       `select ${ATTEMPT_COLUMNS} from stage_attempts
        where job_id = $1 and agent_id = $2 and stage = $3 and input_digest = $4
@@ -479,7 +517,7 @@ export function createPlatformStages(options: PlatformStagesOptions): PlatformSt
   }
 
   /** The settled result of an earlier attempt, a still-open attempt to continue, or a freshly frozen one. */
-  async function acquire<I, O>(spec: StageSpec<I, O>, scope: StageScope, input: I, inputDigest: string): Promise<Settled<O> | Open> {
+  async function acquire<I, O>(spec: StageSpec<I, O>, scope: AttemptScope, input: I, inputDigest: string): Promise<Settled<O> | Open> {
     for (let tries = 0; tries < 3; tries += 1) {
       const rows = await listAttempts(scope, spec.stage, inputDigest);
       for (const row of rows) {
@@ -694,6 +732,8 @@ export function createPlatformStages(options: PlatformStagesOptions): PlatformSt
     researchBatch: (input) => run(researchSpec, input),
     synthesize: (input) => run(synthesisSpec, input),
     classify: (input) => run(classifySpec, input),
+    memoryReview: (input) => run(memoryReviewSpec, input),
+    ownerSummary: (input) => run(ownerSummarySpec, input),
     async cancelAttempt(attemptId, agentId) {
       const { rows } = await query<{ flue_agent: string; instance_id: string }>(
         `update stage_attempts set status = 'superseded', error = 'cancelled: the attempt was cancelled', updated_at = $3

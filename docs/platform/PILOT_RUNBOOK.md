@@ -126,6 +126,7 @@ Imported example sets and skills have no owner-facing delete yet; they age out a
 ## Deploying this version
 
 1. Run `npm run platform:migrate` (migration `003_question_log` adds `research_runs.question_log` and `stage_attempts.usage`; the worker also applies it when it starts). Do it before restarting the app: saving answers writes the new column.
+   The personal layer adds migration `004_personal_layer` (the owner conversation log, profile, settings and the tables the later memory, summary and notice work uses). Run it before restarting the app too: the owner routes and WhatsApp write an owner turn after each action, and without the table they log a failure and carry on, so the history stays empty until it is applied. Its job kinds wait in the queue until their handlers ship, and the new environment variables are optional (see the Environment table in ARCHITECTURE.md).
 2. Restart the worker, then the app.
 3. Gmail stays off until `AQD_GMAIL_OWNER_PHONES` names the person who owns the mailbox the Composio key is connected to.
 4. Expose only `POST /api/platform/ingress/email` through the tunnel. A quick tunnel publishes the whole app; for anything beyond a demo use a named tunnel with an ingress rule (or a WAF rule) that allows only that path, so the dashboard and the owner APIs are not on the public internet.
