@@ -1,6 +1,7 @@
 // Plain-words formatting and small decisions for the personal agent dashboard. Pure: no React, no DOM, no fetch, so every
 // function can be unit-tested (test/agent-ui-format.test.ts). Types come from lib/platform with `import type` only: those
-// modules pull in server code, and a value import would drag it into the client bundle.
+// modules pull in server code, and a value import would drag it into the client bundle. The one exception is
+// lib/platform/owner/zone.ts, which imports nothing.
 import type {
   ActivationMode,
   AuthoringState,
@@ -35,6 +36,7 @@ import type {
   SubagentView,
   VersionView,
 } from "@/lib/platform/views";
+import { ETC_OFFSET_MESSAGE, isEtcOffsetZone } from "@/lib/platform/owner/zone";
 
 // ---------------------------------------------------------------------------------------------------------------
 // Chips: status and activation
@@ -939,7 +941,7 @@ export const PROFILE_FIELDS: readonly { key: ProfileKey; label: string; hint: st
   { key: "address_as", label: "What to call you", hint: "How the agent addresses you.", placeholder: "Sam" },
   { key: "organisation", label: "Organisation", hint: "Where you work.", placeholder: "Acme Trading" },
   { key: "role", label: "Role", hint: "What you do there.", placeholder: "Finance manager" },
-  { key: "timezone", label: "Time zone", hint: "A city or region name, such as Asia/Dubai. An offset like GMT+4 is not accepted: it ignores daylight saving.", placeholder: "Asia/Dubai" },
+  { key: "timezone", label: "Time zone", hint: "A city or region name, such as Asia/Dubai. An offset like GMT+4 or Etc/GMT-4 is not accepted: it ignores daylight saving.", placeholder: "Asia/Dubai" },
   { key: "language", label: "Language", hint: "The language the agent answers you in.", placeholder: "English" },
   { key: "working_hours", label: "Working hours", hint: "When you are usually at work.", placeholder: "Sun to Thu, 9 to 6" },
   { key: "reply_style", label: "How you like replies", hint: "For example short, or detailed.", placeholder: "Short and plain" },
@@ -982,6 +984,7 @@ export function profileProblems(drafts: Readonly<ProfileDrafts>, limits: Readonl
   for (const { key } of PROFILE_FIELDS) {
     const value = (drafts[key] ?? "").trim();
     if (Array.from(value).length > limits[key]) problems[key] = `At most ${limits[key]} characters.`;
+    else if (key === "timezone" && value !== "" && isEtcOffsetZone(value)) problems[key] = ETC_OFFSET_MESSAGE;
     else if (key === "timezone" && value !== "" && !/^[A-Za-z][A-Za-z0-9_+-]*(?:\/[A-Za-z0-9_+-]+)+$|^(?:UTC|GMT)$/i.test(value)) {
       problems[key] = "Use a city or region name such as Asia/Dubai, not an offset like GMT+4.";
     }

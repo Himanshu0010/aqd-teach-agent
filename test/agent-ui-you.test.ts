@@ -31,7 +31,7 @@ test("the form has a field for every profile key, once, with a label, a hint and
   assert.deepEqual(PROFILE_FIELDS.map((entry) => entry.key).sort(), [...ProfileKey.options].sort());
   assert.equal(new Set(PROFILE_FIELDS.map((entry) => entry.key)).size, PROFILE_FIELDS.length);
   for (const entry of PROFILE_FIELDS) assert.ok(entry.label && entry.hint && entry.placeholder, entry.key);
-  assert.match(PROFILE_FIELDS.find((entry) => entry.key === "timezone")!.hint, /offset like GMT\+4 is not accepted/);
+  assert.match(PROFILE_FIELDS.find((entry) => entry.key === "timezone")!.hint, /offset like GMT\+4 or Etc\/GMT-4 is not accepted/);
 });
 
 test("every kind of turn, channel and notification choice has words, and the choices are the platform's own", () => {
@@ -67,7 +67,9 @@ test("a draft is checked before it is sent: its length, and a time zone given as
   for (const bad of ["GMT+4", "UTC+4", "+04:00", "Dubai", "Gulf Standard Time", "4"]) {
     assert.match(profileProblems({ timezone: bad }, LIMITS).timezone ?? "", /not an offset like GMT\+4/, bad);
   }
-  for (const good of ["Asia/Dubai", "europe/london", "America/Argentina/Buenos_Aires", "Etc/GMT-4", "UTC", "GMT"]) assert.deepEqual(profileProblems({ timezone: good }, LIMITS), {}, good);
+  // Etc/GMT+N and Etc/GMT-N are offsets with their sign reversed: refused, with a message that points at a city.
+  for (const bad of ["Etc/GMT-4", "Etc/GMT+5", "etc/gmt-12"]) assert.match(profileProblems({ timezone: bad }, LIMITS).timezone ?? "", /Etc\/GMT zones are not accepted.*reverse of what you would expect.*city you are in, such as Asia\/Dubai/, bad);
+  for (const good of ["Asia/Dubai", "europe/london", "America/Argentina/Buenos_Aires", "Etc/UTC", "UTC", "GMT"]) assert.deepEqual(profileProblems({ timezone: good }, LIMITS), {}, good);
   assert.deepEqual(profileProblems({ timezone: "   " }, LIMITS), {}, "a blank box is a clear, not a problem");
 });
 

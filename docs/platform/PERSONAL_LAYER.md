@@ -252,7 +252,7 @@ Retention (`lib/platform/retention.ts`, existing hourly sweep):
 ```text
 lib/platform/owner/
   zone.ts          canonicalZone(text) and isIanaZone: an IANA name with its capitals put right, never a bare offset
-                   (`GMT+4` ignores daylight saving). No imports, so config.ts and time.ts both use it.
+                   (`GMT+4` ignores daylight saving), and never `Etc/GMT+N` or `Etc/GMT-N` (`isEtcOffsetZone`, `ETC_OFFSET_MESSAGE`: the sign is reversed, and an owner who types `Etc/GMT+4` for Dubai gets a zone eight hours out). The same refusal covers `AQD_DEFAULT_TIMEZONE` and the dashboard form. No imports, so config.ts and time.ts both use it.
   time.ts          zone resolution (zoneFor: the profile's timezone, else AQD_DEFAULT_TIMEZONE, default Asia/Dubai, and
                    Asia/Dubai again if that is misconfigured), local formatting (formatLocal "Tue 10 Nov 2026, 14:05
                    (Asia/Dubai)", formatLocalBrief "Tue 14:05", formatLocalDate), isQuiet / afterQuietHours (the window runs
@@ -406,7 +406,7 @@ PR A registers both stages everywhere the shared stage registries list them, so 
    | `address_as` | 40 | Not used |
    | `organisation` | 120 | Not used |
    | `role` | 60 | Not used |
-   | `timezone` | 40 | An IANA name validated with `Intl.DateTimeFormat` and canonical casing. Offsets like `GMT+4` are refused, because they ignore daylight saving. |
+   | `timezone` | 40 | An IANA name validated with `Intl.DateTimeFormat` and canonical casing. Offsets like `GMT+4` are refused, because they ignore daylight saving, and so are `Etc/GMT+N` and `Etc/GMT-N` (their sign is the reverse of what people expect: `Etc/GMT-4` is UTC+4): the message says so and suggests a city zone such as Asia/Dubai or Europe/London. |
    | `language` | 40 | One to four words of letters |
    | `working_hours` | 80 | Not used |
    | `reply_style` | 80 | Not used |

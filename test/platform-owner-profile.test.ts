@@ -68,6 +68,11 @@ test("a time zone is an IANA name with its capitals put right; an offset is refu
     return new Error("not refused");
   })();
   assert.match(error.message, /daylight saving/);
+  // Etc/GMT+N and Etc/GMT-N are offsets with the sign reversed: refused too, from the dashboard and from a review, and the message says why and
+  // names a city to use instead.
+  for (const bad of ["Etc/GMT-4", "Etc/GMT+4", "etc/gmt+10"]) {
+    assert.throws(() => normalizeProfileValue("timezone", bad), (caught: unknown) => caught instanceof ProfileError && caught.code === "invalid_timezone" && /reverse of what you would expect/.test(caught.message) && /Asia\/Dubai or Europe\/London/.test(caught.message), bad);
+  }
   assert.ok(!error.message.includes("9:30"), "the refusal does not echo the value");
 });
 

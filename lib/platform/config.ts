@@ -2,7 +2,7 @@
 // so tests and processes can change the environment freely. Errors name the variable, never its value.
 import path from "node:path";
 import { canonicalizePhone } from "../auth";
-import { canonicalZone } from "./owner/zone";
+import { canonicalZone, isEtcOffsetZone } from "./owner/zone";
 import { RUNS_DIR } from "../store";
 
 export type MailTransportKind = "fake" | "cloudflare-worker" | "cloudflare-rest";
@@ -77,7 +77,13 @@ export function defaultTimezone(): string {
   if (configured === undefined) return FALLBACK_TIMEZONE;
   // A city or region name, with its capitals put right; a bare offset (GMT+4) is not a zone and is refused.
   const zone = canonicalZone(configured);
-  if (zone === null) throw new Error("AQD_DEFAULT_TIMEZONE must be an IANA time zone name such as Asia/Dubai.");
+  if (zone === null) {
+    throw new Error(
+      isEtcOffsetZone(configured)
+        ? "AQD_DEFAULT_TIMEZONE must be a city zone such as Asia/Dubai, not an Etc/GMT offset: its sign is the reverse of what people expect and it ignores daylight saving."
+        : "AQD_DEFAULT_TIMEZONE must be an IANA time zone name such as Asia/Dubai.",
+    );
+  }
   return zone;
 }
 

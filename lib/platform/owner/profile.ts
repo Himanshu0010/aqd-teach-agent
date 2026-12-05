@@ -20,6 +20,7 @@ import { ownWordsCheck } from "./own-words";
 import { cleanText, refusalFor } from "./refusals";
 import { retimeSchedules } from "./retime";
 import { canonicalZone, zoneFor } from "./time";
+import { ETC_OFFSET_MESSAGE, isEtcOffsetZone } from "./zone";
 import { recordOwnerTurnSafely } from "./turns";
 
 export const PROFILE_KEYS: readonly ProfileKey[] = ProfileKey.options;
@@ -121,7 +122,10 @@ export function normalizeProfileValue(key: string, raw: string): string {
   if (profileKey === "timezone") {
     const zone = canonicalZone(value);
     if (zone === null) {
-      throw new ProfileError("invalid_timezone", "Time zone must be a city or region name such as Asia/Dubai or Europe/London. An offset like GMT+4 is not accepted: it ignores daylight saving.");
+      throw new ProfileError(
+        "invalid_timezone",
+        isEtcOffsetZone(value) ? ETC_OFFSET_MESSAGE : "Time zone must be a city or region name such as Asia/Dubai or Europe/London. An offset like GMT+4 is not accepted: it ignores daylight saving.",
+      );
     }
     return zone;
   }
