@@ -5,9 +5,11 @@ import ActivityTab from "./ActivityTab";
 import AgentSummary from "./AgentSummary";
 import AgentTabs, { type TabSpec } from "./AgentTabs";
 import ConnectionsTab from "./ConnectionsTab";
+import MemoryTab from "./MemoryTab";
 import PlatformNotice from "./PlatformNotice";
 import SkillsTab from "./SkillsTab";
 import SubagentsTab from "./SubagentsTab";
+import TodayCard from "./TodayCard";
 import UpdatesTab from "./UpdatesTab";
 import YouTab from "./YouTab";
 import { attentionActivityFilters, type ActivityFilters, type Attention } from "./format";
@@ -16,11 +18,11 @@ import type { WhatsAppRunSummary } from "@/lib/run-feed";
 import type { ProcedureSummary } from "@/lib/types";
 import styles from "./agent.module.css";
 
-export type AgentTab = "skills" | "subagents" | "connections" | "activity" | "you" | "updates";
+export type AgentTab = "skills" | "subagents" | "connections" | "activity" | "you" | "memory" | "updates";
 /** Where to open the home: a tab, and for the activity tab the filters to start with. */
 export type HomeTarget = { tab: AgentTab; activity?: Partial<ActivityFilters> };
 
-/** The signed-in home: "Your agent", its numbers, and the Skills, Subagents, Connections, Activity and You tabs. */
+/** The signed-in home: "Your agent", its numbers, and the Skills, Subagents, Connections, Activity, You, Memory and Updates tabs. */
 export default function AgentHome({
   catalog,
   onReloadCatalog,
@@ -59,6 +61,7 @@ export default function AgentHome({
     { id: "connections", label: "Connections", count: ready ? catalog.agent.counts.connections : undefined },
     { id: "activity", label: "Activity" },
     { id: "you", label: "You" },
+    { id: "memory", label: "Memory" },
     { id: "updates", label: "Updates" },
   ];
 
@@ -88,6 +91,9 @@ export default function AgentHome({
 
       <AgentSummary catalog={catalog} browserSkills={procedures?.length} onAttention={attention} onReload={onReloadCatalog} />
 
+      {/* Today (PR C): the day so far, and the last seven days, from the deterministic digest. Only once there is an email skill to report on. */}
+      {ready && emailSkills.length > 0 && <TodayCard onOpenSkill={(id) => onSelect(`email:${id}`)} />}
+
       <AgentTabs tabs={tabs} selected={tab} onChange={setTab} idPrefix="agent" label="Your agent" />
       <div className={styles.tabPanel} role="tabpanel" id="agent-panel" aria-labelledby={`agent-tab-${tab}`} tabIndex={-1}>
         {tab === "skills" && (
@@ -107,6 +113,7 @@ export default function AgentHome({
         {tab === "connections" && (unconfigured ? <PlatformNotice what="Connections" /> : <ConnectionsTab onChanged={onReloadCatalog} />)}
         {tab === "activity" && (unconfigured ? <PlatformNotice what="Activity" /> : <ActivityTab key={activity.key} skills={skillChoices} initialFilters={activity.filters} onChanged={onReloadCatalog} />)}
         {tab === "you" && (unconfigured ? <PlatformNotice what="Your profile" /> : <YouTab />)}
+        {tab === "memory" && (unconfigured ? <PlatformNotice what="Memory" /> : <MemoryTab />)}
         {tab === "updates" && (unconfigured ? <PlatformNotice what="Updates" /> : <UpdatesTab />)}
       </div>
     </div>

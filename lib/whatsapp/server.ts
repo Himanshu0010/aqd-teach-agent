@@ -8,6 +8,8 @@ import type { PersonalAgent } from "../platform/agents";
 import { getPlatformPool, isPlatformConfigured, type Queryable } from "../platform/db";
 import { findOwnerCommand } from "../platform/owner/commands";
 import { ownerContext, renderOwnerContext } from "../platform/owner/context";
+// Registers MEMORY, FORGET <n> and FORGET ALL in the command registry (long-term memory, docs/platform/PERSONAL_LAYER.md).
+import "../platform/owner/memory-commands";
 import { ackWhatsAppNotice, claimWhatsAppNotices, type ServedPhones } from "../platform/owner/notices";
 import { ownerZone } from "../platform/owner/profile";
 import { createOwnerReminder, ReminderError, reminderReply, undeliverableNote } from "../platform/owner/reminders";

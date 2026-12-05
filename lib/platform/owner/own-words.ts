@@ -184,6 +184,75 @@ export function judgeText(reference: OwnWordsReference, text: string, options: {
   return "ok";
 }
 
+/** What stands where a handle that is not the owner's was taken out. The same word `scrub` uses for a secret. */
+const FOREIGN_HANDLE_REMOVED = "[removed]";
+
+/**
+ * A copy of `text` with every decimal digit of any script written as an ASCII digit and the same length, so a span found in the
+ * copy is the span of `text`. (`asciiDigits` normalises as well, which changes lengths: its output cannot be cut back out of the
+ * original.) A digit outside the basic plane is two UTF-16 units and becomes its ASCII digit and a space, which a number run
+ * allows between its digits.
+ */
+function sameLengthAscii(text: string): string {
+  let out = "";
+  for (let at = 0; at < text.length; ) {
+    const character = String.fromCodePoint(text.codePointAt(at)!);
+    out += /\p{Nd}/u.test(character) ? (asciiDigits(character).slice(0, 1) || "#").padEnd(character.length, " ") : character;
+    at += character.length;
+  }
+  return out;
+}
+
+/** `view` with each match of `pattern` overwritten by `#`, keeping every position: what was taken out must not join the digits around it. */
+const blank = (view: string, pattern: RegExp): string => view.replace(pattern, (match) => "#".repeat(match.length));
+
+/**
+ * `text` with every email address, link and phone number that is not the owner's own taken out (`[removed]`), judged against a
+ * reference by the rules of `judgeText`: an address or link written whole in their own words, or the number of their account, is
+ * theirs; anything else is not, and nothing says where it came from. For text a model wrote that is kept and shown to a model
+ * again (a summary): it cannot be refused whole, since the next request would carry the same words, so the handle goes and the
+ * rest stays. A text with none is returned as it is. Linear in the length of the text.
+ */
+export function removeForeignHandles(reference: OwnWordsReference, text: string): string {
+  const spans: [number, number][] = [];
+  for (const match of text.matchAll(EMAIL)) {
+    const email = trimEnd(match[0].toLowerCase());
+    if (!reference.emails.has(email) && !writtenWhole(reference.ownLower, email)) spans.push([match.index, match.index + match[0].length]);
+  }
+  for (const match of text.matchAll(LINK)) {
+    const link = linkKey(match[0]);
+    if (link !== "" && !reference.links.has(link) && !writtenWhole(reference.ownLinks, link)) spans.push([match.index, match.index + match[0].length]);
+  }
+  // The same order as `phonesIn`: what is not a number (an address, a link, a date, a time) is set aside first.
+  const rest = [EMAIL, LINK, SHORT_DATE, ISO_DATE, CLOCK_TIME].reduce(blank, sameLengthAscii(text));
+  for (const match of rest.matchAll(NUMBER_RUN)) {
+    const digits = match[0].replace(/\D/g, "");
+    if (digits.length >= PHONE_DIGITS_MIN && digits.length <= PHONE_DIGITS_MAX && !reference.phones.some((phone) => samePhone(phone, digits))) {
+      const end = match.index + match[0].length;
+      // A last digit outside the basic plane is a digit and a space in the copy: the run ends after its first unit, and the span must take both.
+      const splits = /[\ud800-\udbff]/.test(text[end - 1] ?? "") && /[\udc00-\udfff]/.test(text[end] ?? "");
+      spans.push([match.index, splits ? end + 1 : end]);
+    }
+  }
+  if (spans.length === 0) return text;
+
+  spans.sort((a, b) => a[0] - b[0] || a[1] - b[1]);
+  // One marker for spans that overlap or touch.
+  const merged: [number, number][] = [];
+  for (const span of spans) {
+    const last = merged[merged.length - 1];
+    if (last !== undefined && span[0] <= last[1]) last[1] = Math.max(last[1], span[1]);
+    else merged.push([span[0], span[1]]);
+  }
+  let out = "";
+  let cursor = 0;
+  for (const [from, to] of merged) {
+    out += text.slice(cursor, from) + FOREIGN_HANDLE_REMOVED;
+    cursor = to;
+  }
+  return out + text.slice(cursor);
+}
+
 /** True when a text has anything that needs comparing, so a plain sentence never costs a database read. Wording is only compared when there is a turn to compare it with. */
 function needsReference(text: string, withTurn: boolean, shownOnly: string | undefined): boolean {
   if (withTurn && (shownOnly !== undefined || phrasesOf(text).size >= COPIED_PHRASES)) return true;

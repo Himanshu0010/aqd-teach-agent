@@ -6,6 +6,7 @@ import { skillPath } from "./client";
 import DiscardRun from "./DiscardRun";
 import {
   buildAnswers,
+  initialAnswerDrafts,
   initialRecipientRows,
   missingDestinations,
   plural,
@@ -37,7 +38,8 @@ export default function QuestionsStep({
   const action = useAction();
   const research = detail.research;
   const questions = useMemo(() => research?.questions ?? [], [research?.questions]);
-  const [drafts, setDrafts] = useState<Record<string, AnswerDraft | undefined>>({});
+  // What the agent remembered the owner choosing is preselected; they still submit the batch, and can press another choice.
+  const [drafts, setDrafts] = useState<Record<string, AnswerDraft | undefined>>(() => initialAnswerDrafts(questions));
   const [rows, setRows] = useState<RecipientRow[]>(() => (research ? initialRecipientRows(research) : []));
   const [touched, setTouched] = useState(false);
 
@@ -96,6 +98,7 @@ export default function QuestionsStep({
         rows={rows}
         errors={validation.errors}
         missing={missing}
+        suggestions={research.knownDestinations}
         onChange={(next) => {
           setTouched(true);
           setRows(next);

@@ -95,9 +95,13 @@ const oneLine = (text: string): string => text.replace(/\s+/g, " ").trim();
 const cut = (text: string, max: number): string => (text.length <= max ? text : `${text.slice(0, Math.max(0, max - 1)).trimEnd()}…`);
 const plural = (count: number, one: string, many = `${one}s`): string => `${count} ${count === 1 ? one : many}`;
 
-/** One earlier skill as a compact block: what it was for, where it sent mail, what the owner settled, and what its rules do. */
-function recallBlock({ recall }: OwnerContext["skills"][number]): string {
-  const lines = [`- ${oneLine(recall.title)} (version ${recall.versionNumber}, ${recall.mode}). Goal: ${oneLine(recall.goal)}`];
+/**
+ * One earlier skill as a compact block: what it was for, where it sent mail, what the owner settled, and what its rules do. With
+ * `withId` it opens with the skill's id in brackets, the way a memory entry does, so that a question the research asks can say
+ * which earlier skill an answer was remembered from.
+ */
+function recallBlock({ skillId, recall }: OwnerContext["skills"][number], withId: boolean): string {
+  const lines = [`- ${withId ? `[${skillId}] ` : ""}${oneLine(recall.title)} (version ${recall.versionNumber}, ${recall.mode}). Goal: ${oneLine(recall.goal)}`];
   if (recall.recipients.length > 0) lines.push(`  Sends to: ${recall.recipients.map((r) => `${oneLine(r.label)} <${oneLine(r.address)}>`).join(", ")}`);
   if (recall.sensitiveTopics.length > 0) lines.push(`  Sensitive topics: ${recall.sensitiveTopics.map(oneLine).join("; ")}`);
   if (recall.forbiddenActions.length > 0) lines.push(`  Never: ${recall.forbiddenActions.map(oneLine).join(", ")}`);
@@ -108,7 +112,7 @@ function recallBlock({ recall }: OwnerContext["skills"][number]): string {
 
 type Shown = { notes: number; skills: number; summary: string | null };
 
-function compose(context: OwnerContext, shown: Shown): string {
+function compose(context: OwnerContext, shown: Shown, withIds: boolean): string {
   const sections: string[] = [];
   if (context.profile.length > 0) sections.push(["Profile:", ...context.profile.map(({ key, value }) => `- ${key}: ${oneLine(value)}`)].join("\n"));
   if (context.preferences.length > 0) sections.push(["Preferences:", ...context.preferences.map(({ id, text }) => `[${id}] ${oneLine(text)}`)].join("\n"));
@@ -120,7 +124,7 @@ function compose(context: OwnerContext, shown: Shown): string {
   }
   if (context.skills.length > 0) {
     const left = context.skills.length - shown.skills;
-    sections.push(["Earlier skills:", ...context.skills.slice(0, shown.skills).map(recallBlock), ...(left > 0 ? [`(${plural(left, "earlier skill")} left out to keep this short)`] : [])].join("\n"));
+    sections.push(["Earlier skills:", ...context.skills.slice(0, shown.skills).map((entry) => recallBlock(entry, withIds)), ...(left > 0 ? [`(${plural(left, "earlier skill")} left out to keep this short)`] : [])].join("\n"));
   }
   if (shown.summary !== null) sections.push(`Summary of earlier conversations:\n${shown.summary}`);
   return sections.length === 0 ? "" : [OWNER_CONTEXT_HEADER, ...sections].join("\n\n");
@@ -131,25 +135,44 @@ function compose(context: OwnerContext, shown: Shown): string {
  * field), `Preferences:` and `Notes:` (`[id] text`), `Earlier skills:` (a compact block per recall) and, for the WhatsApp
  * chat only, `Summary of earlier conversations:`. At most 12,000 characters: when it is longer, the oldest notes go first and
  * the block says how many were left out, then the oldest earlier skills, then the end of the summary.
+ *
+ * For the `synthesis` purpose each earlier skill opens with its id in brackets too (`- [id] Title (version ...`): a question the
+ * research asks can then say which earlier skill an answer was remembered from. The other purposes do not name skills by id.
  */
 export function renderOwnerContext(context: OwnerContext, purpose: OwnerContextPurpose): string {
+  const withIds = purpose === "synthesis";
   const shown: Shown = { notes: context.notes.length, skills: context.skills.length, summary: purpose === "whatsapp" && context.summary ? context.summary.text.trim() || null : null };
-  let text = compose(context, shown);
+  let text = compose(context, shown, withIds);
   if (text === "") return "";
   while (text.length > MAX_OWNER_CONTEXT_CHARS && shown.notes > 0) {
     shown.notes -= 1;
-    text = compose(context, shown);
+    text = compose(context, shown, withIds);
   }
   while (text.length > MAX_OWNER_CONTEXT_CHARS && shown.skills > 0) {
     shown.skills -= 1;
-    text = compose(context, shown);
+    text = compose(context, shown, withIds);
   }
   if (text.length > MAX_OWNER_CONTEXT_CHARS && shown.summary !== null) {
     // What is left once the summary is empty is what the summary may fill.
-    const room = MAX_OWNER_CONTEXT_CHARS - compose(context, { ...shown, summary: "" }).length;
+    const room = MAX_OWNER_CONTEXT_CHARS - compose(context, { ...shown, summary: "" }, withIds).length;
     shown.summary = room > 40 ? cut(shown.summary, room) : null;
-    text = compose(context, shown);
+    text = compose(context, shown, withIds);
   }
   // The profile and preferences alone can only exceed the bound if their own limits were broken: cut, never overflow.
   return text.length > MAX_OWNER_CONTEXT_CHARS ? cut(text, MAX_OWNER_CONTEXT_CHARS) : text;
+}
+
+const UUID = "[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}";
+const MEMORY_LINE = new RegExp(`^\\[(${UUID})\\] `, "gm");
+const SKILL_LINE = new RegExp(`^- \\[(${UUID})\\] `, "gm");
+
+/**
+ * The ids a rendered block shows: the memory entries (`[id] text` lines) and, for the `synthesis` purpose, the earlier skills
+ * (`- [id] Title` lines). A research stage may only cite these, so the lists are read from the text the model was given and
+ * frozen with its attempt. Every entry is one line (see `oneLine`), so no text of an entry can add a line that looks like another.
+ * Not for the WhatsApp block: its summary is free text with lines of its own.
+ */
+export function idsInOwnerContext(text: string): { memoryIds: string[]; skillIds: string[] } {
+  const ids = (pattern: RegExp) => [...new Set([...text.matchAll(pattern)].map((match) => match[1]!))];
+  return { memoryIds: ids(MEMORY_LINE), skillIds: ids(SKILL_LINE) };
 }

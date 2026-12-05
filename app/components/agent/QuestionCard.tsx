@@ -1,6 +1,6 @@
 "use client";
 
-import { QUESTION_DEFAULT_TEXT, type AnswerDraft } from "./format";
+import { QUESTION_DEFAULT_TEXT, rememberedNote, type AnswerDraft } from "./format";
 import type { Question } from "@/lib/platform/contracts";
 import styles from "./skill-page.module.css";
 
@@ -20,12 +20,18 @@ export default function QuestionCard({
   const textId = `question-${question.id}-text`;
   const hintId = `question-${question.id}-tradeoff`;
   const groupId = `question-${question.id}-label`;
+  const note = rememberedNote(question);
   return (
     <li className={styles.question}>
       <h3 id={groupId} className={styles.questionPrompt}>
         <span className={styles.questionNumber} aria-hidden="true">{index}</span> {question.prompt}
       </h3>
       <p id={hintId} className={styles.tradeoff}>{question.tradeoff}</p>
+      {note !== null && (
+        <p className={styles.remembered}>
+          <strong>From earlier:</strong> {note} <span>Still your call: change it if it no longer fits.</span>
+        </p>
+      )}
       {question.choices.length > 0 && (
         <div className={styles.choices} role="radiogroup" aria-labelledby={groupId} aria-describedby={hintId}>
           {question.choices.map((choice) => (

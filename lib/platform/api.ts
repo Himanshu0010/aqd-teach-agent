@@ -9,12 +9,14 @@
 // Errors are `{ error, code }`. Status by repository error:
 //   404  SkillNotFoundError, ResearchRunNotFoundError, AttachmentNotFoundError, BindingNotFoundError,
 //        ConnectionNotFoundError, OutboxEffectNotFoundError, AgentNotFoundError, EnrollmentProofError (a message that
-//        is missing, foreign, or unmarked all look the same), GmailConnectionError `not_found`
+//        is missing, foreign, or unmarked all look the same), GmailConnectionError `not_found`, MemoryNotFoundError
 //   409  AuthoringTransitionError, StaleApprovalError, InvalidProposalError, ResearchStateError, SubagentConflictError,
-//        FeedAlreadyEnrolledError, ConnectionStateError, OutboxStateError, other GmailConnectionError
+//        FeedAlreadyEnrolledError, ConnectionStateError, OutboxStateError, other GmailConnectionError, MemoryLimitError
+//        (the owner's memory is full: shorten or delete an entry first)
 //   400  invalid input (ValiError), ResearchScopeError, ResearchAnswerError, ActivationError, SubagentValidationError,
-//        ImportError, CsvFormatError, ProfileError (a profile value or a setting that is refused), ScheduleError and ReminderError
-//        (except `not_found`, a 404), EmailVerificationError (a code that is wrong, expired or used up)
+//        ImportError, CsvFormatError, ProfileError (a profile value or a setting that is refused), MemoryError (a memory entry
+//        that is refused: a secret, a hidden character, too long), ScheduleError and ReminderError (except `not_found`, a 404),
+//        EmailVerificationError (a code that is wrong, expired or used up)
 //   413  an upload or body over its limit        415  an upload that is not multipart
 //   429  EmailVerificationError `rate_limited` (a fourth verification code in an hour)
 //   502  Composio failed                         503  platform or Gmail not configured, or the database is unreachable
@@ -33,6 +35,7 @@ import { ConnectionNotFoundError, ConnectionStateError } from "./connections";
 import { getPlatformPool, isPlatformConfigured } from "./db";
 import { OutboxEffectNotFoundError, OutboxStateError } from "./outbox";
 import { EmailVerificationError } from "./owner/email-verification";
+import { MemoryError, MemoryLimitError, MemoryNotFoundError } from "./owner/memory";
 import { ProfileError } from "./owner/profile";
 import { ReminderError } from "./owner/reminders";
 import { ScheduleError } from "./owner/schedules";
@@ -94,6 +97,7 @@ const MAPPINGS: readonly Mapping[] = [
   [OutboxEffectNotFoundError, 404, NOT_FOUND],
   [AgentNotFoundError, 404, NOT_FOUND],
   [EnrollmentProofError, 404, NOT_FOUND],
+  [MemoryNotFoundError, 404, NOT_FOUND],
   [AuthoringTransitionError, 409, CONFLICT],
   [StaleApprovalError, 409, "stale_approval"],
   [InvalidProposalError, 409, "invalid_proposal"],
@@ -102,12 +106,15 @@ const MAPPINGS: readonly Mapping[] = [
   [FeedAlreadyEnrolledError, 409, "feed_already_enrolled"],
   [ConnectionStateError, 409, CONFLICT],
   [OutboxStateError, 409, CONFLICT],
+  // Before MemoryError, which it extends: a full memory is a state the owner can fix, not a bad request.
+  [MemoryLimitError, 409, "memory_full"],
   [ResearchScopeError, 400, INVALID],
   [ResearchAnswerError, 400, INVALID],
   [ActivationError, 400, INVALID],
   [SubagentValidationError, 400, INVALID],
   [CsvFormatError, 400, INVALID],
   [ProfileError, 400, INVALID],
+  [MemoryError, 400, INVALID],
 ];
 
 const MAX_ISSUE_CHARS = 200;

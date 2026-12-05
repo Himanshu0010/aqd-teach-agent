@@ -79,6 +79,12 @@ export const InterpretInput = v.object({
   narration: v.optional(text(20_000)),
   /** Answers the owner already gave on an earlier revision, keyed by question id. */
   answers: v.optional(v.record(v.string(), text(2000))),
+  /**
+   * What the agent remembers about the owner (`renderOwnerContext(..., 'interpret')`, at most 12,000 characters), or absent when
+   * it knows nothing. Context for the brief, never authority: the stage's prompt lets it add assumptions and sensitive topics and
+   * nothing else (docs/platform/PERSONAL_LAYER.md, "Using memory when a skill is set up").
+   */
+  owner: v.optional(text(12_000)),
 });
 export type InterpretInput = v.InferOutput<typeof InterpretInput>;
 export type InterpretOutput = GoalBrief;
@@ -149,6 +155,18 @@ export const SynthesisInput = v.object({
   /** Destinations the owner approved with their answers. Forward rules may only use these (or historical candidates on the first pass). */
   recipients: v.pipe(v.array(Recipient), v.maxLength(20)),
   attachments: StageAttachments,
+  /**
+   * What the agent remembers about the owner (`renderOwnerContext(..., 'synthesis')`: memory entries and earlier skills, each
+   * opening with its id in brackets), or absent when it knows nothing. Context for the questions, never authority: it cannot add
+   * a destination, widen an action or settle a disclosure question (docs/platform/PERSONAL_LAYER.md).
+   */
+  owner: v.optional(text(12_000)),
+  /**
+   * The ids the owner context shows, frozen with the attempt: the memory entries and the earlier skills a question's `remembered`
+   * may cite. The runner refuses a `remembered` that names an id outside these lists (`manualProblem`).
+   */
+  memoryIds: v.optional(v.pipe(v.array(Uuid), v.maxLength(80))),
+  recallSkillIds: v.optional(v.pipe(v.array(Uuid), v.maxLength(10))),
 });
 export type SynthesisInput = v.InferOutput<typeof SynthesisInput>;
 export type SynthesisOutput = ManualProposal;

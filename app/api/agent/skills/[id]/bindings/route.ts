@@ -6,6 +6,7 @@ import * as v from "valibot";
 import { BindingInput } from "@/lib/platform/contracts";
 import { ApiError, json, readJsonBody, requireEmailSkill, withOwner } from "@/lib/platform/api";
 import { BindingNotFoundError, disableBinding, enrollBinding, listBindings } from "@/lib/platform/activations";
+import { refreshSkillRecallSafely } from "@/lib/platform/owner/recall";
 import { bindingItem, bindingView, capturedMessages } from "@/lib/platform/views";
 
 export const runtime = "nodejs";
@@ -43,6 +44,9 @@ export async function DELETE(req: Request, ctx: RouteContext<"/api/agent/skills/
     // Only this skill's own bindings: another skill's (or owner's) binding is not found.
     const mine = await listBindings(db, agent.id, id, { includeDisabled: true });
     if (!mine.some((binding) => binding.id === bindingId)) throw new BindingNotFoundError();
-    return json(bindingItem(await disableBinding(db, agent.id, bindingId, actor)));
+    const retired = await disableBinding(db, agent.id, bindingId, actor);
+    // Retiring a feed pauses the skill's activation, so its recall (which says what mode the skill is in) is rebuilt. Never fails the retirement.
+    await refreshSkillRecallSafely(db, agent.id, id);
+    return json(bindingItem(retired));
   });
 }

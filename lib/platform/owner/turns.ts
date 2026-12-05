@@ -10,8 +10,10 @@
 //
 // Everything is scoped by `agent_id`, and a read sees only what came after the owner's last forget (`personal_agents.forgot_at`).
 import pg from "pg";
+import { memoryReviewEnabled } from "../config";
 import { isUuid, type OwnerChannel, type OwnerTurnKind } from "../contracts";
 import type { Queryable } from "../db";
+import { enqueueJob } from "../jobs";
 import { cutText, scrub } from "./refusals";
 
 /** The kinds whose `owner_text` is the owner's own words: what they wrote, chose or said. Approvals and activations are rendered by the system. */
@@ -197,12 +199,37 @@ export async function recordOwnerTurnSafely(db: Queryable, input: RecordTurnInpu
   }
 }
 
+/** The most times the queue tries a memory review: it is housekeeping on the owner's words, so a model that keeps failing is not paid for five times. */
+export const MEMORY_REVIEW_ATTEMPTS = 3;
+
 /**
- * Called after a `goal`, `answers` or `message` turn is recorded. A hook with nothing behind it yet: the memory review
- * (PR B) makes it enqueue `memory.review` for the turn. It must never throw into the owner's action, and callers do not rely
- * on it: `recordOwnerTurnSafely` catches whatever it throws.
+ * Called after a `goal`, `answers` or `message` turn is recorded: queues `memory.review {turnId}` (one job per turn, `ref_id`
+ * the turn's id, so calling it twice is one review), unless AQD_MEMORY_REVIEW is 0. The worker does the review; this only
+ * writes the job, so the owner's action never waits for a model.
+ *
+ * It runs after the turn's own savepoint is released, so when it is given a client inside the owner's transaction it takes a
+ * savepoint of its own: a failed enqueue must not leave that transaction aborted. It never needs to be caught for the owner's
+ * sake (`recordOwnerTurnSafely` does), and callers do not rely on it.
  */
-export async function afterOwnerTurn(_db: Queryable, _turn: OwnerTurn): Promise<void> {}
+export async function afterOwnerTurn(db: Queryable, turn: OwnerTurn): Promise<void> {
+  if (!REVIEWED_KINDS.includes(turn.kind) || !memoryReviewEnabled()) return;
+  let savepoint = false;
+  if (!(db instanceof pg.Pool)) {
+    try {
+      await db.query("savepoint owner_review");
+      savepoint = true;
+    } catch (error) {
+      if ((error as { code?: unknown } | null)?.code !== "25P01") throw error;
+    }
+  }
+  try {
+    await enqueueJob(db, { kind: "memory.review", agentId: turn.agentId, refId: turn.id, payload: { turnId: turn.id }, maxAttempts: MEMORY_REVIEW_ATTEMPTS });
+  } catch (error) {
+    if (savepoint) await db.query("rollback to savepoint owner_review").catch(() => undefined);
+    throw error;
+  }
+  if (savepoint) await db.query("release savepoint owner_review");
+}
 
 /** Sets what the agent replied, once it is known (a WhatsApp turn is recorded before the model answers). Best-effort: false when it could not. */
 export async function setTurnReply(db: Queryable, agentId: string, turnId: string, reply: string): Promise<boolean> {

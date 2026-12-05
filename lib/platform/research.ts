@@ -40,6 +40,7 @@ import {
   trainItemsById,
 } from "./evidence";
 import { cancelJobs, enqueueJob, type Job } from "./jobs";
+import { interpretOwnerContext, synthesisOwnerContext } from "./owner/stage-context";
 import { freshSimulation, policyReplay, ReplayError, ReplayInterruptedError, type ReplayMetrics } from "./replay";
 import { AuthoringTransitionError, getSkill, ResearchRunNotFoundError, SkillNotFoundError, transitionAuthoring } from "./skills";
 import { ComposioError } from "./sources/composio-connect";
@@ -634,6 +635,8 @@ async function interpret(db: Queryable, job: Job, deps: ResearchDeps, context: R
     title: skill.title,
     goal: skill.goal,
     ...(skill.intent.narration === undefined ? {} : { narration: skill.intent.narration }),
+    // What the agent remembers about the owner: context for the brief, never authority (docs/platform/PERSONAL_LAYER.md).
+    ...(await interpretOwnerContext(db, agentId, skillId)),
   });
   if (!result.ok) return stageFailed(db, job, runId, ["interpreting"], "Understanding the goal", result);
 
@@ -854,6 +857,9 @@ async function runSynthesis(db: Queryable, job: Job, deps: ResearchDeps, run: Ru
     answers: run.answers,
     recipients: run.recipients,
     attachments: snapshot,
+    // What the agent remembers about the owner, and the ids of the memory entries and earlier skills it shows, frozen with the
+    // attempt: a question may say it remembered only what is in them (manualProblem). Context for the questions, never authority.
+    ...(await synthesisOwnerContext(db, agentId, run.skill_id)),
   };
   const result = await deps.stages.synthesize(input);
   if (!result.ok) return stageFailed(db, job, run.id, ["synthesizing"], "Writing the manual", result);

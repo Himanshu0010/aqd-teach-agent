@@ -4,6 +4,7 @@
 import { ActivationInput } from "@/lib/platform/contracts";
 import { ApiError, json, readJsonBody, requireEmailSkill, withOwner } from "@/lib/platform/api";
 import { getActivation, setActivation } from "@/lib/platform/activations";
+import { refreshSkillRecallSafely } from "@/lib/platform/owner/recall";
 import { recordActivationTurn } from "@/lib/platform/owner/record";
 import { ensureDefaultSchedules } from "@/lib/platform/owner/schedules";
 import { describeError } from "@/lib/platform/owner/turns";
@@ -37,6 +38,8 @@ export async function POST(req: Request, ctx: RouteContext<"/api/agent/skills/[i
       version: version.version,
       previous: previous === null ? null : { mode: previous.mode, versionId: previous.versionId },
     });
+    // The skill's recall says which mode it is in: rebuilt on every change. Never fails the change.
+    await refreshSkillRecallSafely(db, agent.id, id);
     // The first skill that runs (shadow or live) gives the agent its default schedules: the daily digest and the rest. Best-effort, like
     // the log above: the worker also gives them to any agent that is running and lacks them, so a failure here is only a delay.
     if (activation.mode !== "paused") {
