@@ -126,3 +126,12 @@ export function recordActivationTurn(
     ownerText: activationTurnText(skill.title, change.mode, change.version),
   });
 }
+
+/**
+ * An entry the owner wrote or rewrote in the Memory tab. It is their own words (a `memory` turn counts as such), so an address
+ * or a name in it is theirs when a later review restates it. It is kept in the history, and it is nothing for the memory review to
+ * read: the entry is already saved, by the owner.
+ */
+export function recordMemoryTurn(db: Queryable, agentId: string, text: string): Promise<OwnerTurn | null> {
+  return recordOwnerTurnSafely(db, { agentId, channel: DASHBOARD, kind: "memory", ownerText: text }, { review: false });
+}

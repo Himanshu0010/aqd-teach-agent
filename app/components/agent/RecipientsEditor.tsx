@@ -1,6 +1,7 @@
 "use client";
 
-import { blankRecipientRow, suggestRecipientId, MAX_RECIPIENTS, type RecipientErrors, type RecipientRow } from "./format";
+import { blankRecipientRow, offeredDestinations, rowFromKnown, suggestRecipientId, MAX_RECIPIENTS, type RecipientErrors, type RecipientRow } from "./format";
+import type { KnownDestination } from "@/lib/platform/views";
 import styles from "./skill-page.module.css";
 
 /**
@@ -11,6 +12,7 @@ export default function RecipientsEditor({
   rows,
   errors,
   missing,
+  suggestions = [],
   onChange,
   idPrefix,
 }: {
@@ -18,18 +20,43 @@ export default function RecipientsEditor({
   errors: RecipientErrors[];
   /** Ids that rules forward to but that are not in the list. */
   missing: string[];
+  /** Destinations approved in the owner's other skills: one-click "add" chips. Never added by themselves. */
+  suggestions?: readonly KnownDestination[];
   onChange: (rows: RecipientRow[]) => void;
   idPrefix: string;
 }) {
   const update = (key: string, patch: Partial<RecipientRow>) => onChange(rows.map((row) => (row.key === key ? { ...row, ...patch } : row)));
   const taken = (except: string) => new Set(rows.filter((row) => row.key !== except).map((row) => row.id.trim()));
   const nextKey = () => `new-${Date.now().toString(36)}-${rows.length}`;
+  const offered = offeredDestinations(suggestions, rows);
 
   return (
     <fieldset className={styles.recipients}>
       <legend>Approved destinations</legend>
       <p className={styles.hint}>Where the agent may forward mail. In shadow mode it only logs what it would send.</p>
       {rows.length === 0 && <p className={styles.muted}>No destinations yet. The agent will not forward anything until you add one.</p>}
+      {offered.length > 0 && (
+        <div className={styles.offered}>
+          <p className={styles.hint} id={`${idPrefix}-offered`}>
+            You approved these in your other skills. Adding one only lists it here: nothing is forwarded anywhere until you approve the manual.
+          </p>
+          <ul className={styles.offeredList} aria-describedby={`${idPrefix}-offered`}>
+            {offered.map((known) => (
+              <li key={known.address}>
+                <button
+                  type="button"
+                  className="btn secondary compact"
+                  onClick={() => onChange([...rows.filter((row) => !(row.id.trim() === "" && row.address.trim() === "" && row.label.trim() === "")), rowFromKnown(known, rows, nextKey())])}
+                  disabled={rows.length >= MAX_RECIPIENTS}
+                  aria-label={`Add ${known.label}, ${known.address}, from ${known.skillTitle}`}
+                >
+                  + {known.label} <span className={styles.offeredAddress}>{known.address}</span> <small>from {known.skillTitle}</small>
+                </button>
+              </li>
+            ))}
+          </ul>
+        </div>
+      )}
       <ul className={styles.recipientList}>
         {rows.map((row, index) => {
           const error = errors[index] ?? {};

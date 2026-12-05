@@ -163,9 +163,12 @@ async function withPlatform(fn: (pool: pg.Pool, agents: { mine: PersonalAgent; t
 
 const TABLES = ["personal_agents", "skills", "skill_versions", "activations", "decisions", "inbound_events", "audit_events", "agent_revisions", "jobs", "outbox_effects", "research_runs", "trigger_bindings"];
 
-/** Every platform row, so a test can prove an operation changed nothing. */
+/**
+ * Every platform row, so a test can prove an operation changed nothing. A message the owner sends is kept as a turn and queued for
+ * the memory review (the personal layer), which is not a change to a skill, a decision or a send: those jobs are left out.
+ */
 async function snapshot(pool: pg.Pool): Promise<string> {
-  return JSON.stringify(await Promise.all(TABLES.map(async (table) => (await pool.query(`select * from ${table} order by 1, 2`)).rows)));
+  return JSON.stringify(await Promise.all(TABLES.map(async (table) => (await pool.query(`select * from ${table === "jobs" ? "(select * from jobs where kind <> 'memory.review') as j" : table} order by 1, 2`)).rows)));
 }
 
 // ---------------------------------------------------------------------------------------------------------------

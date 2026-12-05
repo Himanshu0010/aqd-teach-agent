@@ -280,6 +280,24 @@ export type Rule = v.InferOutput<typeof Rule>;
 
 const Choice = v.object({ id: KebabId, label: text(1, 120) });
 
+/**
+ * Where a question's preselected answer came from (docs/platform/PERSONAL_LAYER.md, "Using memory when a skill is set up"):
+ * a memory entry or an earlier skill the owner answered it in, the choice that matches, and a note the owner reads. It only
+ * preselects a choice on the page; the owner still submits the batch, and the question is still asked. The stage runner
+ * refuses a `remembered` whose memory entry or skill was not in the owner context the attempt froze, or whose choice is not
+ * one of the question's choices (`manualProblem`).
+ */
+export const Remembered = v.pipe(
+  v.object({
+    memoryId: v.optional(Uuid),
+    skillId: v.optional(Uuid),
+    choiceId: v.optional(KebabId),
+    note: text(1, 200),
+  }),
+  v.check((remembered) => remembered.memoryId !== undefined || remembered.skillId !== undefined, "A remembered answer names the memory entry or the earlier skill it comes from."),
+);
+export type Remembered = v.InferOutput<typeof Remembered>;
+
 export const Question = v.object({
   id: KebabId,
   prompt: text(1, 500),
@@ -287,6 +305,7 @@ export const Question = v.object({
   defaultOutcome: v.optional(DecisionAction, "review"),
   choices: v.pipe(v.array(Choice), v.maxLength(6), uniqueBy((choice: v.InferOutput<typeof Choice>) => choice.id, "Choice ids must be unique.")),
   affectsRules: uniqueList(KebabId, 40),
+  remembered: v.optional(Remembered),
 });
 export type Question = v.InferOutput<typeof Question>;
 
@@ -419,6 +438,14 @@ export type Weekday = v.InferOutput<typeof Weekday>;
 
 export const MemoryTarget = v.picklist(["preferences", "notes"]);
 export type MemoryTarget = v.InferOutput<typeof MemoryTarget>;
+
+/** `active` is in force and may be shown to a model; `pending` was proposed and stays invisible to every model until the owner confirms it. */
+export const MemoryState = v.picklist(["active", "pending"]);
+export type MemoryState = v.InferOutput<typeof MemoryState>;
+
+/** Who wrote an entry: the owner on the dashboard, the memory review of something they said, or the owner's own WhatsApp message. */
+export const MemorySource = v.picklist(["dashboard", "review", "whatsapp"]);
+export type MemorySource = v.InferOutput<typeof MemorySource>;
 
 /**
  * One change a memory review proposes. A review can only add or patch: it never removes, so a model that misreads a turn
@@ -693,3 +720,18 @@ export const ProfilePatchInput = v.pipe(
   ),
 );
 export type ProfilePatchInput = v.InferOutput<typeof ProfilePatchInput>;
+
+/**
+ * `POST /api/agent/memory`: the owner adds an entry on the dashboard. Strict. The text is bounded again, and checked, by the
+ * memory store (`applyMemory`): a secret, a hidden character or an order to the agent is refused there.
+ */
+export const MemoryAddInput = v.strictObject({ target: MemoryTarget, text: v.pipe(v.string(), v.maxLength(2000)) });
+export type MemoryAddInput = v.InferOutput<typeof MemoryAddInput>;
+
+/** `PATCH /api/agent/memory/[id]`: the owner rewrites one entry. */
+export const MemoryEditInput = v.strictObject({ text: v.pipe(v.string(), v.maxLength(2000)) });
+export type MemoryEditInput = v.InferOutput<typeof MemoryEditInput>;
+
+/** `POST /api/agent/forget`: forgetting everything cannot be done by an empty request; the dashboard sends the confirmation it asked for. */
+export const ForgetInput = v.strictObject({ confirm: v.literal(true) });
+export type ForgetInput = v.InferOutput<typeof ForgetInput>;

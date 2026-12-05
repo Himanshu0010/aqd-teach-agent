@@ -20,6 +20,7 @@
 // nothing in an audit detail may carry mail content. The worker calls it at most once an hour (lib/platform/worker.ts).
 import { ownerTurnRetentionDays } from "./config";
 import { inTransaction, type Queryable } from "./db";
+import { expirePendingMemory } from "./owner/memory";
 
 /** How long the text of a received message is kept. */
 export const MAIL_RETENTION_DAYS = 7;
@@ -164,6 +165,8 @@ export type OwnerPurgeCounts = {
   emailChallenges: number;
   /** Results of finished memory-review and summary stages older than MAIL_RETENTION_DAYS, whose text was cleared. */
   ownerStageResults: number;
+  /** Memory suggestions that waited more than PENDING_MEMORY_DAYS for the owner to confirm them. */
+  pendingMemory: number;
 };
 
 /**
@@ -213,6 +216,8 @@ export async function clearOwnerStageResults(db: Queryable, options: { agentId?:
  * - `email_challenges` past their expiry are deleted: a code that can no longer be used is not kept.
  * - The results of finished `memory_review` and `owner_summary` stage attempts are cleared after MAIL_RETENTION_DAYS, like what a
  *   classifier wrote about a message: they hold the owner's words as the model reworded them (see `clearOwnerStageResults`).
+ * - Memory entries that were only suggested (state `pending`: an address, link or number the owner never wrote) and that the
+ *   owner has not confirmed within PENDING_MEMORY_DAYS (14) are deleted. Confirmed memory is the owner's to keep or forget.
  *
  * Runs for every agent at once and writes no audit event: nothing here has an actor, and a turn's words never go in an audit
  * detail. Running it again changes nothing.
@@ -225,6 +230,7 @@ export async function purgeExpiredOwnerData(db: Queryable, now: Date = new Date(
     const notices = await tx.query("delete from owner_notices where created_at <= $1::timestamptz - $2 * interval '1 day'", [now, OWNER_NOTICE_RETENTION_DAYS]);
     const challenges = await tx.query("delete from email_challenges where expires_at <= $1", [now]);
     const results = await clearOwnerStageResults(tx, { finishedBefore: new Date(now.getTime() - MAIL_RETENTION_DAYS * 86_400_000) });
-    return { ownerTurns: turns.rowCount ?? 0, ownerNotices: notices.rowCount ?? 0, emailChallenges: challenges.rowCount ?? 0, ownerStageResults: results };
+    const pendingMemory = await expirePendingMemory(tx, now);
+    return { ownerTurns: turns.rowCount ?? 0, ownerNotices: notices.rowCount ?? 0, emailChallenges: challenges.rowCount ?? 0, ownerStageResults: results, pendingMemory };
   });
 }
