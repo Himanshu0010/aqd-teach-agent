@@ -13,8 +13,10 @@
 //   409  AuthoringTransitionError, StaleApprovalError, InvalidProposalError, ResearchStateError, SubagentConflictError,
 //        FeedAlreadyEnrolledError, ConnectionStateError, OutboxStateError, other GmailConnectionError
 //   400  invalid input (ValiError), ResearchScopeError, ResearchAnswerError, ActivationError, SubagentValidationError,
-//        ImportError, CsvFormatError, ProfileError (a profile value or a setting that is refused)
+//        ImportError, CsvFormatError, ProfileError (a profile value or a setting that is refused), ScheduleError and ReminderError
+//        (except `not_found`, a 404), EmailVerificationError (a code that is wrong, expired or used up)
 //   413  an upload or body over its limit        415  an upload that is not multipart
+//   429  EmailVerificationError `rate_limited` (a fourth verification code in an hour)
 //   502  Composio failed                         503  platform or Gmail not configured, or the database is unreachable
 //   500  anything else; only the error's class and database code are logged, never its message, which can quote mail.
 import type pg from "pg";
@@ -30,7 +32,10 @@ import { composioApiKey, gmailOwnerPhones, platformOperatorPhones } from "./conf
 import { ConnectionNotFoundError, ConnectionStateError } from "./connections";
 import { getPlatformPool, isPlatformConfigured } from "./db";
 import { OutboxEffectNotFoundError, OutboxStateError } from "./outbox";
+import { EmailVerificationError } from "./owner/email-verification";
 import { ProfileError } from "./owner/profile";
+import { ReminderError } from "./owner/reminders";
+import { ScheduleError } from "./owner/schedules";
 import { ResearchAnswerError, ResearchScopeError, ResearchStateError } from "./research";
 import {
   AuthoringTransitionError,
@@ -131,6 +136,9 @@ export function errorResponse(error: unknown): Response {
     console.error(`Owner API: Composio failed (${error.code}).`);
     return failure(502, "composio_unavailable", "Composio Connect is not answering right now. Try again in a moment, or import example messages instead.");
   }
+  // The schedules, reminders and email verification of the personal layer (docs/platform/PERSONAL_LAYER.md, PR D): their codes pick the status.
+  if (error instanceof ScheduleError || error instanceof ReminderError) return failure(error.code === "not_found" ? 404 : 400, error.code === "not_found" ? NOT_FOUND : INVALID, error.message);
+  if (error instanceof EmailVerificationError) return failure(error.status, error.status === 429 ? "rate_limited" : INVALID, error.message);
   for (const [type, status, code] of MAPPINGS) {
     if (error instanceof type) return failure(status, code, error.message);
   }

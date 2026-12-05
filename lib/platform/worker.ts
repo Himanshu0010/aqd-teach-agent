@@ -37,6 +37,8 @@ import { CohortsNotAssignedError, EvidenceSourceNotFoundError } from "./evidence
 import { stopPlatformFlue } from "./flue";
 import { completeJob, failJob, heartbeat, leaseJobs, type Job } from "./jobs";
 import { handleMailDecide, recordFailedDecisions } from "./decide";
+import { handleNoticeSend, sweepNotices } from "./owner/notices";
+import { ensureDefaultSchedulesForAll, handleScheduleRun, sweepDueSchedules } from "./owner/schedules";
 import { DEFAULT_SEND_DEADLINE_MS, handleOutboxSend, reconcileStalledEffects } from "./outbox";
 import { createResearchHandlers, EVIDENCE_CONCURRENCY, failRunOfFailedJob, failStalledRuns, settleRevokedRuns } from "./research";
 import { freshSimulation, ReplayError, ReplayInterruptedError } from "./replay";
@@ -60,6 +62,10 @@ const RETENTION_RETRY_MS = 5 * 60 * 1000;
 const FAILED_DECISIONS_INTERVAL_MS = 30 * 1000;
 /** How soon the worker looks again for an idle moment to rotate the Flue journal. */
 const FLUE_BUSY_RETRY_MS = 60 * 1000;
+/** How often the worker settles notices whose send went unanswered (personal layer). */
+const NOTICES_INTERVAL_MS = 15 * 1000;
+/** How often the worker gives agents that were already running before schedules existed their default schedules. */
+const DEFAULT_SCHEDULES_INTERVAL_MS = 10 * 60 * 1000;
 const MAX_BACKOFF_MS = 5 * 60 * 1000;
 const BASE_BACKOFF_MS = 5_000;
 const MAX_REVOKED_PER_SWEEP = 100;
@@ -109,6 +115,9 @@ const DEFAULT_KIND_LIMITS: Readonly<Partial<Record<JobKind, number>>> = Object.f
   "memory.review": 2,
   "summary.roll": 1,
 });
+
+/** Kinds whose handler may queue its own job again and then return `done`: the worker finds the lease gone and leaves the job as the handler set it. */
+const HANDS_BACK_JOBS: ReadonlySet<JobKind> = new Set<JobKind>(["outbox.send", "schedule.run", "notice.send"]);
 
 /** What runs each kind. A kind with no entry is never leased: its jobs wait in the queue until a worker that has a handler runs. */
 type HandlerMap = Partial<Record<JobKind, JobHandler>>;
@@ -343,6 +352,8 @@ class Worker implements PlatformWorker {
   private nextRetentionAt = 0;
   private nextFlueCheckAt = 0;
   private nextFailedDecisionsAt = 0;
+  private nextNoticesAt = 0;
+  private nextDefaultSchedulesAt = 0;
   /** Mail decisions are being held back for want of a usable shared address (logged when it changes). */
   private decisionsWaiting = false;
 
@@ -563,7 +574,8 @@ class Worker implements PlatformWorker {
     if (result === "done") {
       const completed = await this.guarded(running, () => completeJob(this.pool, job));
       if (completed === true) return "done";
-      return job.kind === "outbox.send" && !running.lost ? "released" : "lost";
+      // A handler that handed the job back itself (an outbox send rejected before acceptance, an occurrence or a notice held until later) leaves it queued.
+      return HANDS_BACK_JOBS.has(job.kind) && !running.lost ? "released" : "lost";
     }
     const status = await this.guarded(running, () =>
       failJob(this.pool, job, { error: "The handler asked for another attempt.", retryable: true, backoffMs: this.backoff(job.attempts) }),
@@ -673,6 +685,9 @@ class Worker implements PlatformWorker {
           ...(this.options.backoffMs === undefined ? {} : { backoffMs: this.options.backoffMs }),
         }),
       "replay.fresh": (job, context) => this.replayFresh(job, context.signal),
+      // The personal layer's schedules and notices (docs/platform/PERSONAL_LAYER.md, PR D).
+      "schedule.run": (job) => handleScheduleRun(pool, job, { now: this.now }),
+      "notice.send": (job) => handleNoticeSend(pool, job, { transport, now: this.now, sendDeadlineMs: this.sendDeadlineMs }),
     };
     return { ...defaults, ...this.options.handlers };
   }
@@ -725,12 +740,49 @@ class Worker implements PlatformWorker {
   // -- sweeps ------------------------------------------------------------------------------------------------------
 
   private async sweep(): Promise<void> {
+    await this.sweepSchedules();
+    await this.sweepNotices();
     await this.sweepOutbox();
     await this.sweepRevokedRuns();
     await this.sweepStalledRuns();
     await this.sweepFailedDecisions();
     await this.sweepRetention();
     await this.sweepFlueStore();
+  }
+
+  /**
+   * The personal layer's schedules (owner/schedules.ts): what is due is moved on and queued as `schedule.run` jobs, one per occurrence,
+   * every tick (at most 20 a pass), and now and then an agent that was already running gets its default schedules.
+   */
+  private async sweepSchedules(): Promise<void> {
+    const at = this.now();
+    try {
+      const counts = await sweepDueSchedules(this.pool, { now: at });
+      if (counts.enqueued + counts.skipped > 0) this.logger.info("schedules.due", { ...counts });
+    } catch (error) {
+      this.logger.error("sweep.schedules_failed", { error: describeFailure(error) });
+    }
+    if (at.getTime() < this.nextDefaultSchedulesAt) return;
+    this.nextDefaultSchedulesAt = at.getTime() + DEFAULT_SCHEDULES_INTERVAL_MS;
+    try {
+      const created = await ensureDefaultSchedulesForAll(this.pool, { now: at });
+      if (created > 0) this.logger.info("schedules.defaults_created", { schedules: created });
+    } catch (error) {
+      this.logger.error("sweep.default_schedules_failed", { error: describeFailure(error) });
+    }
+  }
+
+  /** Notices whose send went unanswered become `unknown` (never sent again), and ones nobody could send in a day fail (owner/notices.ts). */
+  private async sweepNotices(): Promise<void> {
+    const at = this.now();
+    if (at.getTime() < this.nextNoticesAt) return;
+    this.nextNoticesAt = at.getTime() + NOTICES_INTERVAL_MS;
+    try {
+      const counts = await sweepNotices(this.pool, at);
+      if (counts.unknown + counts.expired > 0) this.logger.warn("notices.swept", { ...counts });
+    } catch (error) {
+      this.logger.error("sweep.notices_failed", { error: describeFailure(error) });
+    }
   }
 
   /** A message whose decision job failed for good gets a visible `review` decision, so it does not vanish (decide.ts). */

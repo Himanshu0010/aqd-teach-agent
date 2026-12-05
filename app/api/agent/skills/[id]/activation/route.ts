@@ -5,6 +5,8 @@ import { ActivationInput } from "@/lib/platform/contracts";
 import { ApiError, json, readJsonBody, requireEmailSkill, withOwner } from "@/lib/platform/api";
 import { getActivation, setActivation } from "@/lib/platform/activations";
 import { recordActivationTurn } from "@/lib/platform/owner/record";
+import { ensureDefaultSchedules } from "@/lib/platform/owner/schedules";
+import { describeError } from "@/lib/platform/owner/turns";
 import { getVersion } from "@/lib/platform/skills";
 import { activationView } from "@/lib/platform/views";
 
@@ -35,6 +37,15 @@ export async function POST(req: Request, ctx: RouteContext<"/api/agent/skills/[i
       version: version.version,
       previous: previous === null ? null : { mode: previous.mode, versionId: previous.versionId },
     });
+    // The first skill that runs (shadow or live) gives the agent its default schedules: the daily digest and the rest. Best-effort, like
+    // the log above: the worker also gives them to any agent that is running and lacks them, so a failure here is only a delay.
+    if (activation.mode !== "paused") {
+      try {
+        await ensureDefaultSchedules(db, agent.id);
+      } catch (error) {
+        console.warn(`The default schedules could not be created (${describeError(error)}).`);
+      }
+    }
     return json(await activationView(db, agent.id, activation));
   });
 }
