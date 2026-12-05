@@ -17,6 +17,12 @@ export type SeededDecision = {
   mode?: ActivationMode;
   /** An SQL interval before now, for example "3 hours". Default now. */
   ago?: string;
+  /** The reason the decision recorded. Default "No rule matched." (the weekly digest counts the code `no_rule`). */
+  reason?: string;
+  /** The rule that decided it: null for none. Default the forward rule of the fixtures' manual for a forward, none otherwise. */
+  ruleId?: string | null;
+  /** The sender's address of the message that was decided. Default none. */
+  from?: string;
 };
 
 /** An admitted inbound event with a decision pinned to it. The skill needs an approved version to pin. */
@@ -32,16 +38,17 @@ export async function seedDecision(pool: pg.Pool, seed: Pick<Seeded, "agent" | "
   const event = await pool.query<{ id: string }>(
     `insert into inbound_events (delivery_key, shared_address, source_identity, binding_id, agent_id, skill_id, version_id, generation, mode, status, content_hash, mail)
      values ($1, 'agent@agents.example.com', 'list:x', $2, $3, $4, $5, 1, $6, 'admitted', $7, $8::jsonb) returning id`,
-    [randomUUID(), binding.rows[0]!.id, agent.id, skill.id, version.id, mode, sha256Hex(randomUUID()), JSON.stringify({ subject: "Invoice 42", text: "Never shown by WhatsApp." })],
+    [randomUUID(), binding.rows[0]!.id, agent.id, skill.id, version.id, mode, sha256Hex(randomUUID()), JSON.stringify({ subject: "Invoice 42", text: "Never shown by WhatsApp.", ...(options.from === undefined ? {} : { from: { address: options.from } }) })],
   );
   const decision = await pool.query<{ id: string }>(
     `insert into decisions (event_id, agent_id, skill_id, version_id, generation, mode, action, rule_id, recipient, reason, created_at)
-     values ($1, $2, $3, $4, 1, $5, $6, $7, $8, 'No rule matched.', now() - $9::interval) returning id`,
+     values ($1, $2, $3, $4, 1, $5, $6, $7, $8, $10, now() - $9::interval) returning id`,
     [
       event.rows[0]!.id, agent.id, skill.id, version.id, mode, action,
-      action === "forward" ? "invoice-to-finance" : null,
+      options.ruleId === undefined ? (action === "forward" ? "invoice-to-finance" : null) : options.ruleId,
       action === "forward" ? "finance@example.com" : null,
       options.ago ?? "0 seconds",
+      options.reason ?? "No rule matched.",
     ],
   );
   return decision.rows[0]!.id;

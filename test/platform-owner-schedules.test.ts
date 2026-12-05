@@ -7,6 +7,7 @@ import { test } from "node:test";
 import type pg from "pg";
 import { ensurePersonalAgent } from "../lib/platform/agents";
 import { enqueueJob, leaseJobs } from "../lib/platform/jobs";
+import { shadowReadiness } from "../lib/platform/owner/digest";
 import { insertNotice } from "../lib/platform/owner/notices";
 import { updateOwnerSettings, updateProfileFromDashboard } from "../lib/platform/owner/profile";
 import {
@@ -48,6 +49,14 @@ async function ownerOf(pool: pg.Pool, user: { id: string }, options: { zone?: st
   await updateProfileFromDashboard(pool, agent.id, { timezone: options.zone ?? "Asia/Dubai" });
   if (options.quiet !== true) await updateOwnerSettings(pool, agent.id, { quietStart: 0, quietEnd: 0 });
   return agent;
+}
+/**
+ * Moves a skill's activation back in time, as if it had been started that many days ago. The shadow facts of the digest read it from the
+ * audit trail of the activation (a changed limit does not start the clock again) and fall back to the activation's own time.
+ */
+async function backdateActivation(pool: pg.Pool, skillId: string, days: number): Promise<void> {
+  await pool.query("update activations set updated_at = now() - $2 * interval '1 day' where skill_id = $1", [skillId, days]);
+  await pool.query("update audit_events set created_at = now() - $2 * interval '1 day' where target = $1 and operation = 'activation.set'", [skillId, days]);
 }
 const scheduleRow = async (pool: pg.Pool, id: string) => (await pool.query("select * from agent_schedules where id = $1", [id])).rows[0];
 
@@ -554,6 +563,54 @@ test("the weekly review needs activity in the week, even when something waits on
   });
 });
 
+test("the weekly review carries the weekly view of the digest: the rules that decided nothing, the senders of mail that matched no rule, and the suggestion with its link", { skip }, async () => {
+  await withTestSchema(async (pool) => {
+    const agent = await ownerOf(pool, alice);
+    const now = new Date();
+    // A live skill that has run its version for a month: forwards and skips decided, bank-change never did; and mail from one sender
+    // keeps matching no rule.
+    const forwards = Array.from({ length: 3 }, () => ({ action: "forward" as const, mode: "live" as const, ago: "2 days" }));
+    const strays = Array.from({ length: 6 }, () => ({ action: "review" as const, mode: "live" as const, ago: "1 day", reason: "no_rule", from: "billing@newvendor.test" }));
+    const skipped = { action: "skip" as const, mode: "live" as const, ago: "3 days", ruleId: "auto-reports", reason: "matched:auto-reports" };
+    const seed = await seedEmailSkill(pool, agent, { mode: "live", decisions: [...forwards, ...strays, skipped] });
+    await backdateActivation(pool, seed.skill.id, 30);
+    const schedule = await insertSchedule(pool, agent.id, { kind: "weekly_review", next: now, repeat: "weekly", localTime: 570, weekday: 1, createdBy: "system" });
+    await runOccurrence(pool, schedule, now, now);
+    const [notice] = await noticesOf(pool, agent.id);
+    assert.deepEqual([notice!.kind, notice!.status], ["weekly_review", "queued"]);
+    // The daily facts, and then the weekly view's blocks: the same text the Today card's week and a digest of the week are made of.
+    assert.match(notice!.body, /Invoice triage \(live, version 1\)/);
+    assert.match(notice!.body, /Suggestions:\n- Invoice triage: 6 messages from newvendor\.test matched no rule\. Revise the manual\?\n {2}https:\/\/example\.com\/\?email=/);
+    assert.match(notice!.body, /Mail that matched no rule:\n- Invoice triage: newvendor\.test \(6\)/);
+    assert.match(notice!.body, /Rules that decided no message in 7 days:\n- Invoice triage \(1 of 3 rules\): /);
+    assert.ok(notice!.body.includes(`https://example.com/?email=${seed.skill.id}`), "the suggestion links to the skill");
+    assert.doesNotMatch(notice!.body, /billing@newvendor\.test/, "a sender's address is never in a digest");
+  });
+});
+
+test("the shadow check agrees with the digest's shadow facts: the clock starts at the mode or version change, not at a saved limit, and a nudge is made exactly for the skills the facts call ready", { skip }, async () => {
+  await withTestSchema(async (pool) => {
+    const agent = await ownerOf(pool, alice);
+    const decisions = Array.from({ length: 12 }, () => ({ action: "review" as const, mode: "shadow" as const, ago: "1 hour" }));
+    const ready = await seedEmailSkill(pool, agent, { title: "Shadowed a week", mode: "shadow", decisions });
+    const fresh = await seedEmailSkill(pool, agent, { title: "Shadowed an hour", mode: "shadow", decisions });
+    await backdateActivation(pool, ready.skill.id, 8);
+    // The owner only changed the daily limit of the first one. That rewrites the activation's own time (the old query read it, and saw a
+    // skill that had only just started) but not the stretch the skill has shadowed this version.
+    await setActivation(pool, { agentId: agent.id, skillId: ready.skill.id, versionId: ready.version.id, mode: "shadow", dailyCap: 5, actor: "test" });
+
+    const now = new Date();
+    const schedule = await insertSchedule(pool, agent.id, { kind: "shadow_check", next: now, repeat: "daily", localTime: 600 });
+    const facts = await shadowReadiness(pool, agent.id, now);
+    assert.deepEqual(facts.filter((skill) => skill.days >= 3 && skill.decisions >= 10).map((skill) => skill.skillId), [ready.skill.id], "what the Today card and the weekly review would say is ready");
+    await runOccurrence(pool, schedule, now, now);
+    const nudges = (await noticesOf(pool, agent.id)).filter((notice) => notice.kind === "shadow_check");
+    assert.deepEqual(nudges.map((notice) => notice.dedupe_key.slice(-36)), [ready.skill.id], "one nudge, for that skill and no other");
+    assert.match(nudges[0]!.body, /Shadowed a week has been in shadow mode for 8 days and has looked at 12 messages\. 100% of them would have been held for you\./);
+    assert.ok(!nudges.some((notice) => notice.body.includes("Shadowed an hour")));
+  });
+});
+
 test("the review reminder lists the mail held since the morning digest, and says nothing when the digest already listed it", { skip }, async () => {
   await withTestSchema(async (pool) => {
     const agent = await ownerOf(pool, alice);
@@ -609,7 +666,7 @@ test("the shadow check nudges a skill after three days and ten decisions, once, 
     await runOccurrence(pool, schedule, now, now);
     assert.equal((await noticesOf(pool, agent.id)).length, 0);
     // Old enough, but only nine decisions.
-    await pool.query("update activations set updated_at = now() - interval '5 days' where skill_id = $1", [seed.skill.id]);
+    await backdateActivation(pool, seed.skill.id, 5);
     await runOccurrence(pool, schedule, hours(1), hours(1));
     assert.equal((await noticesOf(pool, agent.id)).length, 0, "nine decisions are not ten");
     // Ten or more: nudged, with a link to look and no action.
@@ -637,7 +694,7 @@ test("the shadow check does not nudge a skill that is paused or live, or one nud
     const now = new Date();
     const decisions = Array.from({ length: 11 }, () => ({ action: "review" as const, mode: "shadow" as const, ago: "1 hour" }));
     const seed = await seedEmailSkill(pool, agent, { mode: "shadow", decisions });
-    await pool.query("update activations set updated_at = now() - interval '5 days' where skill_id = $1", [seed.skill.id]);
+    await backdateActivation(pool, seed.skill.id, 5);
     const schedule = await insertSchedule(pool, agent.id, { kind: "shadow_check", next: now, repeat: "daily", localTime: 600 });
     await updateOwnerSettings(pool, agent.id, { notifyChannel: "none" });
     await runOccurrence(pool, schedule, now, now);
@@ -664,7 +721,7 @@ test("every link in a notice is the dashboard's own, and none of them is an acti
     const live = await seedEmailSkill(pool, agent, { title: "Live skill", mode: "live", decisions: [{ action: "review", mode: "live", ago: "1 hour" }, { action: "forward", mode: "live", ago: "2 hours" }] });
     const shadowDecisions = Array.from({ length: 12 }, () => ({ action: "review" as const, mode: "shadow" as const, ago: "1 hour" }));
     const shadow = await seedEmailSkill(pool, agent, { title: "Shadow skill", mode: "shadow", decisions: shadowDecisions });
-    await pool.query("update activations set updated_at = now() - interval '5 days' where skill_id = $1", [shadow.skill.id]);
+    await backdateActivation(pool, shadow.skill.id, 5);
     // A mail from a sender that carries a link of its own: it must never come back in anything the agent sends.
     await pool.query(`update inbound_events set mail = mail || jsonb_build_object('from', jsonb_build_object('address', 'vendor@vendor.example.com'), 'subject', 'Pay at https://evil.example.com/pay?approve=1 now')`);
     // The reminder comes before the digest: what the digest lists is not news to it.
@@ -689,7 +746,7 @@ test("every link in a notice is the dashboard's own, and none of them is an acti
     for (const notice of notices) assert.doesNotMatch(notice.body, /evil\.example\.com|vendor@vendor/, `${notice.kind} carries nothing from the mail`);
     // The nudge links to its own skill, and only that.
     const nudge = notices.find((notice) => notice.kind === "shadow_check")!;
-    assert.ok(nudge.body.includes(`https://example.com/?skill=${shadow.skill.id}`));
+    assert.ok(nudge.body.includes(`https://example.com/?email=${shadow.skill.id}`), "the email skill's own page, which the home page opens");
     assert.ok(!nudge.body.includes(live.skill.id));
   });
 });

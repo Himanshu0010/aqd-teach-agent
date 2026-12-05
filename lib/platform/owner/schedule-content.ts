@@ -3,19 +3,21 @@
 // anything by the mail it describes. A builder returns nothing when there is nothing worth saying, and the schedule then stays
 // silent and records nothing.
 //
-// - daily digest and weekly review: the digest of owner/digest.ts (the weekly one over seven days, and only when there was activity);
+// - daily digest and weekly review: the digest of owner/digest.ts (the weekly one over seven days with its weekly view, which adds the rules
+//   that decided nothing, where the mail that matched no rule came from and a suggestion line, and only when there was activity);
 // - review reminder: the messages the agent put to review in the last 24 hours that the morning digest did not already list
 //   (those decided after it was made, or in the last day when no digest was sent), by subject, sender's domain and reason;
 // - shadow check: a nudge for each skill that has run in shadow mode for three days with ten decisions and was not nudged in
-//   the last three days, as a link to look at it, never an action;
+//   the last three days, as a link to look at it, never an action. Which skills are ready is the digest's own `shadowReadiness`, the
+//   facts the Today card and the weekly review show, so the card and the nudge never disagree;
 // - reminder: "Reminder: {note}", the note being the owner's own words, kept as data.
 //
 // A message never carries a mail body, an address of a sender, or a link taken from mail. Links are the dashboard's own, and only
 // when AQD_PUBLIC_URL is a secure URL.
 import { describeReason } from "../../../app/components/agent/format";
 import type { Queryable } from "../db";
-import { dashboardHomeUrl, dashboardUrl } from "../whatsapp";
-import { buildDigestFacts, DIGEST_LIMITS, renderDigest, type DigestSkill } from "./digest";
+import { dashboardHomeUrl } from "../whatsapp";
+import { buildDigestFacts, DIGEST_LIMITS, renderDigest, shadowReadiness, skillLink, type DigestSkill } from "./digest";
 import { cleanText, cutText, scrub } from "./refusals";
 import { formatLocal, formatLocalDate, nextOccurrence, type Recurrence } from "./time";
 
@@ -102,7 +104,9 @@ async function dailyDigest(context: ContentContext): Promise<NoticeContent[]> {
 
 async function weeklyReview(context: ContentContext): Promise<NoticeContent[]> {
   const { now, zone } = context;
-  const facts = await buildDigestFacts(context.db, context.agentId, { from: new Date(now.getTime() - 7 * DAY_MS), to: now });
+  // The weekly view, so that the review carries what the Today card's week shows: the rules that decided no message, the senders of the
+  // mail that matched no rule, the suggestion that links to the skill, and how long each shadow skill has been shadowing.
+  const facts = await buildDigestFacts(context.db, context.agentId, { from: new Date(now.getTime() - 7 * DAY_MS), to: now }, { weekly: true });
   // A week of nothing is not worth a message, even when a skill is waiting on the owner (the daily digest says that).
   if (!facts.skills.some(hasActivity)) return [];
   const week = `Week to ${formatLocalDate(now, zone)}`;
@@ -165,24 +169,16 @@ export function reviewReminderText(skills: readonly DigestSkill[], channel: "wha
 // ---------------------------------------------------------------------------------------------------------------
 // Shadow check
 
-type ShadowRow = { skill_id: string; title: string; since: Date; decisions: number; review: number };
-
 async function shadowCheck(context: ContentContext): Promise<NoticeContent[]> {
   const { db, agentId, now } = context;
-  // "Days in shadow" count from the activation's last change (a mode, version or recipient change starts the clock again), and the
-  // decisions are the shadow ones made since.
-  const { rows } = await db.query<ShadowRow>(
-    `select s.id as skill_id, s.title, a.updated_at as since, count(d.id)::int as decisions, count(d.id) filter (where d.action = 'review')::int as review
-     from skills s
-     join activations a on a.skill_id = s.id and a.agent_id = s.agent_id and a.mode = 'shadow'
-     left join decisions d on d.skill_id = s.id and d.agent_id = s.agent_id and d.mode = 'shadow' and d.created_at >= a.updated_at and d.created_at <= $3
-     where s.agent_id = $1 and s.kind = 'email_triage' and a.updated_at <= $2
-     group by s.id, s.title, a.updated_at
-     having count(d.id) >= $4
-     order by count(d.id) desc, s.created_at, s.id`,
-    [agentId, new Date(now.getTime() - SHADOW_NUDGE_AFTER_DAYS * DAY_MS), now, SHADOW_NUDGE_MIN_DECISIONS],
-  );
-  if (rows.length === 0) return [];
+  // Which skills have shadowed long enough, and decided enough, is read by the digest's own `shadowReadiness` (the stretch since the
+  // skill's mode or version last changed, and the shadow decisions of that version since), not by a query of this file's own: the
+  // Today card and the weekly review show the same facts, and a nudge must never say "ready" about a skill they say is not.
+  const ready = (await shadowReadiness(db, agentId, now))
+    .filter((skill) => skill.days >= SHADOW_NUDGE_AFTER_DAYS && skill.decisions >= SHADOW_NUDGE_MIN_DECISIONS)
+    // The skill with the most to look at first. The sort is stable, so equal counts keep the oldest skill first.
+    .sort((a, b) => b.decisions - a.decisions);
+  if (ready.length === 0) return [];
   // The ledger of nudges is the notices themselves: one per skill, keyed by the skill's id at the end of its dedupe key.
   const nudged = await db.query<{ skill_id: string }>(
     `select right(dedupe_key, 36) as skill_id from owner_notices
@@ -190,19 +186,19 @@ async function shadowCheck(context: ContentContext): Promise<NoticeContent[]> {
     [agentId, new Date(now.getTime() - SHADOW_NUDGE_AFTER_DAYS * DAY_MS)],
   );
   const recently = new Set(nudged.rows.map((row) => row.skill_id));
-  return rows
-    .filter((row) => !recently.has(row.skill_id))
+  return ready
+    .filter((skill) => !recently.has(skill.skillId))
     .slice(0, MAX_NUDGES_PER_RUN)
-    .map((row) => {
-      const days = Math.floor((now.getTime() - row.since.getTime()) / DAY_MS);
-      const share = Math.round((row.review / row.decisions) * 100);
-      const link = dashboardUrl(row.skill_id) ?? dashboardHomeUrl();
+    .map((skill) => {
+      const share = Math.round((skill.reviewShare ?? 0) * 100);
+      // The email skill's own page (`?email=`, which the home page opens), never a link taken from mail and never an action.
+      const link = skillLink(dashboardHomeUrl() ?? null, skill.skillId) ?? dashboardHomeUrl();
       const body = [
-        `${oneLine(row.title, MAX_SKILL_TITLE)} has been in shadow mode for ${plural(days, "day")} and has looked at ${plural(row.decisions, "message")}. ${share}% of them would have been held for you.`,
+        `${oneLine(skill.title, MAX_SKILL_TITLE)} has been in shadow mode for ${plural(skill.days, "day")} and has looked at ${plural(skill.decisions, "message")}. ${share}% of them would have been held for you.`,
         "In shadow mode it only logs what it would do and sends nothing. If you are happy with what it would have done, you can switch it to live yourself in your dashboard.",
         ...(link === undefined ? [] : [`Take a look: ${link}`]),
       ].join("\n");
-      return { suffix: `:${row.skill_id}`, subject: `${oneLine(row.title, MAX_SKILL_TITLE)} may be ready to go live`, body };
+      return { suffix: `:${skill.skillId}`, subject: `${oneLine(skill.title, MAX_SKILL_TITLE)} may be ready to go live`, body };
     });
 }
 
