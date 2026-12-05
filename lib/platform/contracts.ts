@@ -17,6 +17,9 @@ const EVIDENCE_ID = /^[A-Za-z0-9_-]{1,64}$/;
 export const INGRESS_MAX_RAW_BYTES = 512 * 1024;
 const MAX_RAW_SIZE = 64 * 1024 * 1024;
 const MAX_BASE64_LENGTH = Math.ceil(INGRESS_MAX_RAW_BYTES / 3) * 4;
+/** Most bytes of header section the Email Worker sends with a message it truncated (see `IngressBody.head`). */
+export const INGRESS_MAX_HEAD_BYTES = 64 * 1024;
+const MAX_HEAD_BASE64_LENGTH = Math.ceil(INGRESS_MAX_HEAD_BYTES / 3) * 4;
 
 /** A trimmed string with length bounds. */
 const text = (min: number, max: number) => v.pipe(v.string(), v.trim(), v.minLength(min), v.maxLength(max));
@@ -293,7 +296,7 @@ const distinctRecipients = <T extends { id: string; address: string }>() =>
     "Recipient ids and addresses must each be unique.",
   );
 
-const Coverage = v.object({
+export const Coverage = v.object({
   acquired: count(100_000),
   eligible: count(100_000),
   labelled: count(100_000),
@@ -394,9 +397,17 @@ export const IngressBody = v.pipe(
     rawSha256: Sha256Hex,
     raw: v.nullable(v.pipe(v.string(), v.maxLength(MAX_BASE64_LENGTH), v.base64())),
     truncated: v.boolean(),
+    /**
+     * Optional, and only with a truncated message: the base64 of the message's header section (everything before the first
+     * blank line), sent when that section is complete and within INGRESS_MAX_HEAD_BYTES. It lets the app read the From,
+     * Message-ID, and Subject of an oversize message and so route it to the feed enrolled by its From identity. Absent or
+     * null means the Worker sent none, and the message is routed by its envelope sender alone.
+     */
+    head: v.optional(v.nullable(v.pipe(v.string(), v.maxLength(MAX_HEAD_BASE64_LENGTH), v.base64()))),
     cfAuthenticationResults: v.nullable(v.pipe(v.string(), v.maxLength(8192))),
   }),
   v.check((body) => (body.raw === null) === body.truncated, "raw is null exactly when the message is truncated."),
+  v.check((body) => body.head == null || body.truncated, "head accompanies a truncated message only."),
   v.check((body) => body.raw === null || base64DecodedLength(body.raw) === body.rawSize, "rawSize does not match the length of raw."),
 );
 export type IngressBody = v.InferOutput<typeof IngressBody>;

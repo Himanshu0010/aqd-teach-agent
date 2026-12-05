@@ -1,0 +1,55 @@
+// Public, signed ingress for the Email Worker (docs/platform/ARCHITECTURE.md, "Email ingress protocol"). There is no
+// session here: the HMAC signature over the exact request bytes is the authentication, and it is checked before the body
+// is parsed. Answers: 200 once the event is committed, 401 for a bad signature, 400 for a body that is not an ingress
+// body, 413 for an oversize body, and 503 for anything that should make the Worker temp-fail so the sender retries
+// (platform not configured, missing credentials, database errors). No mail content is logged or returned.
+import { getPlatformPool, isPlatformConfigured } from "@/lib/platform/db";
+import { admitInbound, IngressNotConfiguredError, MAX_INGRESS_BODY_BYTES } from "@/lib/platform/mail/ingress";
+import { readCapped } from "@/lib/read-body";
+
+export const runtime = "nodejs";
+
+const HEADERS = { "cache-control": "no-store" };
+const reply = (body: Record<string, unknown>, status: number) => Response.json(body, { status, headers: HEADERS });
+const unavailable = () => reply({ error: "unavailable" }, 503);
+
+export async function POST(req: Request) {
+  if (!isPlatformConfigured()) return reply({ error: "not_configured" }, 503);
+  const rawBody = await readCapped(req, MAX_INGRESS_BODY_BYTES);
+  if (rawBody === undefined) return reply({ error: "too_large" }, 413);
+
+  try {
+    const outcome = await admitInbound(getPlatformPool(), {
+      rawBody,
+      headers: req.headers,
+      method: req.method,
+      pathname: new URL(req.url).pathname,
+    });
+    if (outcome.ok) return reply({ status: outcome.status, eventId: outcome.eventId }, 200);
+    switch (outcome.error) {
+      case "unauthorized":
+        // The reason is a code such as "stale" or "bad_signature"; it helps an operator and is never mail content.
+        console.warn(`Platform email ingress refused a request: ${outcome.reason}.`);
+        return reply({ error: "unauthorized" }, 401);
+      case "too_large":
+        return reply({ error: "too_large" }, 413);
+      case "malformed":
+        console.warn(`Platform email ingress refused a malformed body: ${outcome.reason}.`);
+        return reply({ error: "malformed", reason: outcome.reason }, 400);
+    }
+  } catch (error) {
+    console.error(`Platform email ingress failed: ${describeFailure(error)}.`);
+    return unavailable();
+  }
+}
+
+/**
+ * What to log about a failure. A configuration error names the missing variable (never its value). Anything else is
+ * its class and database code only, since a database error message can quote the values being written, which come from mail.
+ */
+function describeFailure(error: unknown): string {
+  if (error instanceof IngressNotConfiguredError) return error.message.replace(/\.$/, "");
+  const name = error instanceof Error ? error.name : "Error";
+  const code = (error as { code?: unknown } | null)?.code;
+  return typeof code === "string" ? `${name} ${code}` : name;
+}

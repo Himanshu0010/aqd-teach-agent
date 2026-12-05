@@ -1,0 +1,281 @@
+// The `mail.decide` job: one admitted message, judged under the version it was admitted with
+// (docs/platform/ARCHITECTURE.md, "Policy semantics" and "Jobs"). The flow is: load the event and its pinned version,
+// ask the classifier only when a category could change the outcome, evaluate the rules, then record the decision, and
+// for a live forward the outbox row and its send job, in one transaction. Everything is idempotent: a decision exists
+// at most once per event, and an effect at most once per effect key, however often the job runs or races itself.
+import * as v from "valibot";
+import {
+  ManualProposal,
+  NormalizedMail,
+  parseJobPayload,
+  Recipient,
+  type Category,
+  type Classification,
+  type Decision,
+} from "./contracts";
+import { inTransaction, type Queryable } from "./db";
+import { buildForwardPayload, effectKey, forwardPayloadHash } from "./forward-payload";
+import { enqueueJob, type Job } from "./jobs";
+import { evaluate, needsClassification, type PolicyVersion } from "./policy";
+import type { PlatformStages } from "./stage-io";
+
+/** The reasons a live forward is turned into a review, after `live_check:`. */
+export type LiveCheckFailure =
+  | "no_activation"
+  | "paused"
+  | "mode_changed"
+  | "generation_changed"
+  | "version_changed"
+  | "recipient_not_allowed"
+  | "recipient_is_shared_address"
+  | "recipient_is_source";
+
+export type DecideDeps = {
+  /** Only the classify stage is used, so a test can pass a spy and the worker can pass the real runner. */
+  stages: Pick<PlatformStages, "classify">;
+  /** The shared agent address: mail from it is a loop and a forward to it would be one. */
+  sharedAddress: string;
+};
+
+export type DecideJob = Pick<Job, "id" | "agentId" | "payload">;
+
+/** Classifier results that mean "run this job again" rather than "decide without a classification". */
+const RETRY_STAGE_REASONS: ReadonlySet<string> = new Set(["superseded", "cancelled"]);
+
+type PinnedEvent = {
+  id: string;
+  agentId: string;
+  skillId: string;
+  skillTitle: string;
+  versionId: string;
+  generation: number;
+  mode: "paused" | "shadow" | "live";
+  deliveryKey: string;
+  sourceIdentity: string | null;
+  mail: NormalizedMail;
+};
+
+type EventRow = {
+  id: string;
+  delivery_key: string;
+  status: string;
+  source_identity: string | null;
+  skill_id: string;
+  version_id: string | null;
+  generation: number | null;
+  mode: PinnedEvent["mode"] | null;
+  mail: unknown;
+  skill_title: string;
+};
+
+type VersionContents = { policy: PolicyVersion; categories: Category[] };
+
+/**
+ * Handles one `mail.decide` job. Returns `done` once the event has a decision (or has nothing to decide), and `retry`
+ * when the classifier attempt was superseded or cancelled and the work should be leased again. Database errors are
+ * thrown for the worker's retry and backoff.
+ *
+ * The event, the version, and the mail are read for the job's own agent only. The pinned version decides: a newer
+ * approved version, or a changed activation, never changes how an admitted message is judged. Shadow mode records the
+ * decision and nothing else, ever. In live mode a `forward` becomes an effect only if the activation, re-read under a
+ * row lock in the same transaction, is still live at the pinned generation and version, the recipient is still allowed,
+ * and the recipient is neither the shared address nor the feed's own address; otherwise the decision is recorded as a
+ * `review` with reason `live_check:<why>` and nothing is queued.
+ */
+export async function handleMailDecide(db: Queryable, job: DecideJob, deps: DecideDeps): Promise<"done" | "retry"> {
+  const { eventId } = parseJobPayload("mail.decide", job.payload);
+  const event = await loadEvent(db, job.agentId, eventId);
+  if (event === null) return "done";
+  if (await decisionExists(db, event.agentId, event.id)) return "done";
+
+  const version = await loadVersion(db, event);
+  const policyContext = { sharedAddress: deps.sharedAddress };
+
+  let classification: Classification | null = null;
+  let attemptId: string | null = null;
+  if (needsClassification(version.policy, event.mail, policyContext)) {
+    const result = await classify(deps.stages, event, job, version.categories);
+    if (!result.ok && RETRY_STAGE_REASONS.has(result.reason)) return "retry";
+    classification = result.ok ? result.value : null;
+    attemptId = result.attemptId ?? null;
+  }
+  const stageAttemptId = attemptId === null ? null : await existingAttempt(db, event.agentId, attemptId);
+
+  const decision = evaluate(version.policy, event.mail, classification, policyContext);
+  await record(db, event, decision, { classification, stageAttemptId }, deps.sharedAddress);
+  return "done";
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Reading
+
+/** The event, if it is this agent's, admitted, running (not paused), and carries its mail. Anything else has nothing to decide. */
+async function loadEvent(db: Queryable, agentId: string, eventId: string): Promise<PinnedEvent | null> {
+  const { rows } = await db.query<EventRow>(
+    `select e.id, e.delivery_key, e.status, e.source_identity, e.skill_id, e.version_id, e.generation, e.mode, e.mail, s.title as skill_title
+     from inbound_events e
+     join skills s on s.id = e.skill_id and s.agent_id = e.agent_id
+     where e.id = $1 and e.agent_id = $2`,
+    [eventId, agentId],
+  );
+  const row = rows[0];
+  if (row === undefined || row.status !== "admitted" || row.mode === null || row.mode === "paused") return null;
+  if (row.version_id === null || row.generation === null) return null;
+  const mail = v.safeParse(NormalizedMail, row.mail);
+  if (!mail.success) throw new Error("The stored message does not satisfy the mail contract.");
+  return {
+    id: row.id,
+    agentId,
+    skillId: row.skill_id,
+    skillTitle: row.skill_title,
+    versionId: row.version_id,
+    generation: row.generation,
+    mode: row.mode,
+    deliveryKey: row.delivery_key,
+    sourceIdentity: row.source_identity,
+    mail: mail.output,
+  };
+}
+
+async function decisionExists(db: Queryable, agentId: string, eventId: string): Promise<boolean> {
+  const { rowCount } = await db.query("select 1 from decisions where event_id = $1 and agent_id = $2", [eventId, agentId]);
+  return rowCount === 1;
+}
+
+/** The version the event was admitted under: its approved rules, categories, and recipients, never a newer one. */
+async function loadVersion(db: Queryable, event: PinnedEvent): Promise<VersionContents> {
+  const { rows } = await db.query<{ manual: unknown; recipients: unknown }>(
+    "select manual, recipients from skill_versions where id = $1 and skill_id = $2 and agent_id = $3",
+    [event.versionId, event.skillId, event.agentId],
+  );
+  const manual = v.safeParse(ManualProposal, rows[0]?.manual);
+  const recipients = v.safeParse(v.array(Recipient), rows[0]?.recipients);
+  if (!manual.success || !recipients.success) throw new Error("The pinned skill version cannot be read.");
+  return {
+    policy: { rules: manual.output.rules, categories: manual.output.categories, recipients: recipients.output },
+    categories: manual.output.categories,
+  };
+}
+
+/** The classifier's answer. A throwing stage counts as a failed one: the decision then falls back to review. */
+async function classify(stages: DecideDeps["stages"], event: PinnedEvent, job: DecideJob, categories: Category[]) {
+  try {
+    return await stages.classify({
+      scope: { agentId: event.agentId, skillId: event.skillId, jobId: job.id },
+      eventId: event.id,
+      versionId: event.versionId,
+      mail: event.mail,
+      categories,
+    });
+  } catch {
+    return { ok: false as const, reason: "model_error" as const, detail: "The classify stage threw.", attemptId: undefined };
+  }
+}
+
+/** The stage attempt's id when it is a row of this agent's, so a stage runner that lost its row cannot block the decision. */
+async function existingAttempt(db: Queryable, agentId: string, attemptId: string): Promise<string | null> {
+  const { rowCount } = await db.query("select 1 from stage_attempts where id = $1 and agent_id = $2", [attemptId, agentId]);
+  return rowCount === 1 ? attemptId : null;
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Recording
+
+type Evidence = { classification: Classification | null; stageAttemptId: string | null };
+
+async function record(db: Queryable, event: PinnedEvent, policyDecision: Decision, evidence: Evidence, sharedAddress: string): Promise<void> {
+  await inTransaction(db, async (tx) => {
+    let decision: RecordedDecision = policyDecision;
+    // A live forward is the only decision that can act. The activation is locked so a pause, a version change, or a
+    // recipient change committed before this point is seen, and one committed after it finds the effect already written.
+    if (event.mode === "live" && policyDecision.action === "forward") {
+      const failure = await liveCheck(tx, event, policyDecision.recipient, sharedAddress);
+      if (failure !== null) decision = { ...policyDecision, action: "review", reason: `live_check:${failure}` };
+    }
+
+    const { rows } = await tx.query<{ id: string }>(
+      `insert into decisions (event_id, agent_id, skill_id, version_id, generation, mode, action, rule_id, recipient, reason, classification, stage_attempt_id)
+       values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11::jsonb, $12)
+       on conflict (event_id) do nothing
+       returning id`,
+      [
+        event.id,
+        event.agentId,
+        event.skillId,
+        event.versionId,
+        event.generation,
+        event.mode,
+        decision.action,
+        decision.ruleId,
+        decision.recipient,
+        decision.reason,
+        evidence.classification === null ? null : JSON.stringify(evidence.classification),
+        evidence.stageAttemptId,
+      ],
+    );
+    const decisionId = rows[0]?.id;
+    if (decisionId === undefined) return; // Another run of this job decided first.
+    if (event.mode === "live" && decision.action === "forward") await queueForward(tx, event, decision, decisionId, sharedAddress);
+  });
+}
+
+type RecordedDecision = Pick<Decision, "action" | "ruleId" | "recipient" | "reason">;
+
+/** Why a live forward may not go ahead, or null when everything still holds. Locks the activation row until the transaction ends. */
+async function liveCheck(tx: Queryable, event: PinnedEvent, recipient: string | null, sharedAddress: string): Promise<LiveCheckFailure | null> {
+  const { rows } = await tx.query<{ version_id: string; mode: string; generation: number; allowed_recipients: string[] }>(
+    "select version_id, mode, generation, allowed_recipients from activations where skill_id = $1 and agent_id = $2 for update",
+    [event.skillId, event.agentId],
+  );
+  const activation = rows[0];
+  if (activation === undefined) return "no_activation";
+  if (activation.mode === "paused") return "paused";
+  if (activation.mode !== "live") return "mode_changed";
+  if (activation.generation !== event.generation) return "generation_changed";
+  if (activation.version_id !== event.versionId) return "version_changed";
+
+  const address = recipient?.trim().toLowerCase() ?? "";
+  if (address === "" || !activation.allowed_recipients.some((allowed) => allowed.trim().toLowerCase() === address)) return "recipient_not_allowed";
+  if (address === sharedAddress.trim().toLowerCase()) return "recipient_is_shared_address";
+  if (feedAddresses(event).has(address)) return "recipient_is_source";
+  return null;
+}
+
+/**
+ * The addresses of the feed the message came through, which a forward must never go back to: the address of a `sender:`
+ * identity, the posting addresses a list names in `List-Post`, and, for a list, the From address (a group rewrites it to its
+ * own address).
+ */
+function feedAddresses(event: PinnedEvent): Set<string> {
+  const addresses = new Set<string>();
+  const identity = event.sourceIdentity?.trim().toLowerCase() ?? "";
+  if (identity.startsWith("sender:")) addresses.add(identity.slice("sender:".length));
+  if (identity.startsWith("list:")) addresses.add(event.mail.from.address.trim().toLowerCase());
+  for (const match of (event.mail.headers["list-post"] ?? "").toLowerCase().matchAll(/mailto:([^\s<>?,;]+)/g)) addresses.add(match[1]);
+  addresses.delete("");
+  return addresses;
+}
+
+/** Writes the effect and its send job. The effect key makes this a no-op if the effect already exists. */
+async function queueForward(tx: Queryable, event: PinnedEvent, decision: RecordedDecision, decisionId: string, sharedAddress: string): Promise<void> {
+  if (decision.ruleId === null || decision.recipient === null) throw new Error("A forward decision names its rule and recipient.");
+  const payload = buildForwardPayload({
+    skillTitle: event.skillTitle,
+    ruleId: decision.ruleId,
+    sharedAddress,
+    recipient: decision.recipient,
+    mail: event.mail,
+  });
+  const key = effectKey(event.deliveryKey, event.skillId, "forward", decision.recipient);
+  const inserted = await tx.query<{ id: string }>(
+    `insert into outbox_effects (effect_key, agent_id, skill_id, decision_id, version_id, generation, recipient, payload, payload_hash)
+     values ($1, $2, $3, $4, $5, $6, $7, $8::jsonb, $9)
+     on conflict (effect_key) do nothing
+     returning id`,
+    [key, event.agentId, event.skillId, decisionId, event.versionId, event.generation, payload.to, JSON.stringify(payload), forwardPayloadHash(payload)],
+  );
+  const effectId =
+    inserted.rows[0]?.id ?? (await tx.query<{ id: string }>("select id from outbox_effects where effect_key = $1 and agent_id = $2", [key, event.agentId])).rows[0]?.id;
+  if (effectId === undefined) throw new Error("The outbox effect could not be recorded.");
+  await enqueueJob(tx, { kind: "outbox.send", agentId: event.agentId, refId: effectId, payload: { effectId } });
+}

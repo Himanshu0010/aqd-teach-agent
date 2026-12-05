@@ -24,10 +24,12 @@ import {
   StageName,
 } from "../lib/platform/contracts";
 import { migrate } from "../lib/platform/db";
+import { migrations } from "../lib/platform/migrations";
 import { sha256Hex } from "../lib/platform/digest";
 import { testDatabaseUrl, withTestSchema } from "./helpers/platform-db";
 
 const skip = !testDatabaseUrl();
+const migrationNames = migrations.map((migration) => migration.name);
 
 // ---------------------------------------------------------------------------------------------------------------
 // Fixtures
@@ -125,11 +127,11 @@ async function withBlankSchema(parent: pg.Pool, fn: (pool: pg.Pool) => Promise<v
 test("migrate is idempotent and records each migration once", { skip }, async () => {
   await withTestSchema(async (parent) => {
     await withBlankSchema(parent, async (pool) => {
-      assert.deepEqual(await migrate(pool), ["001_platform"]);
+      assert.deepEqual(await migrate(pool), migrationNames);
       assert.deepEqual(await migrate(pool), []);
       assert.deepEqual(await migrate(pool), []);
       const rows = await pool.query("select name, applied_at from platform_migrations");
-      assert.deepEqual(rows.rows.map((row) => row.name), ["001_platform"]);
+      assert.deepEqual(rows.rows.map((row) => row.name), migrationNames);
       assert.ok(rows.rows[0].applied_at instanceof Date);
     });
   });
@@ -140,7 +142,7 @@ test("withTestSchema hands out a migrated schema that is isolated from other cal
   await withTestSchema(async (pool) => {
     first = (await pool.query<{ schema: string }>("select current_schema() as schema")).rows[0]!.schema;
     assert.match(first, /^t_[0-9a-f]{32}$/);
-    assert.equal((await pool.query("select count(*)::int as n from platform_migrations")).rows[0].n, 1);
+    assert.equal((await pool.query("select count(*)::int as n from platform_migrations")).rows[0].n, migrationNames.length);
     await pool.query("insert into personal_agents (owner_id, display_name) values ('isolated', 'A')");
   });
   await withTestSchema(async (pool) => {
@@ -177,9 +179,9 @@ test("concurrent migrators apply each migration exactly once", { skip }, async (
   await withTestSchema(async (parent) => {
     await withBlankSchema(parent, async (pool) => {
       const results = await Promise.all(Array.from({ length: 8 }, () => migrate(pool)));
-      assert.equal(results.filter((applied) => applied.length === 1).length, 1, "exactly one migrator applied it");
+      assert.equal(results.filter((applied) => applied.length === migrationNames.length).length, 1, "exactly one migrator applied them");
       assert.equal(results.filter((applied) => applied.length === 0).length, 7);
-      assert.equal((await pool.query("select count(*)::int as n from platform_migrations")).rows[0].n, 1);
+      assert.equal((await pool.query("select count(*)::int as n from platform_migrations")).rows[0].n, migrationNames.length);
       assert.equal((await pool.query("select count(*)::int as n from platform_controls")).rows[0].n, 1);
     });
   });
@@ -192,7 +194,7 @@ test("concurrent migrators on separate pools serialize on the advisory lock", { 
       const second = new pg.Pool({ connectionString: testDatabaseUrl(), options: `-c search_path=${schema}` });
       try {
         const results = await Promise.all([migrate(first), migrate(second), migrate(first), migrate(second)]);
-        assert.deepEqual(results.flat(), ["001_platform"]);
+        assert.deepEqual(results.flat(), migrationNames);
       } finally {
         await second.end();
       }
