@@ -19,6 +19,8 @@ import {
   AGENT_ADDRESS,
   countRows,
   deliver,
+  failJobInserts,
+  headerBlock,
   inboundMail,
   ingressBody,
   INGRESS_CREDENTIALS,
@@ -338,11 +340,57 @@ test("a test message that failed authentication keeps its mail but names no iden
   });
 });
 
-test("mail that merely looks like a code but is not one is not kept", { skip }, async () => {
+test("mail with the wrong shape of code is not kept", { skip }, async () => {
   await inSchema(async (pool) => {
     const delivered = await deliver(pool, inboundMail({ from: "lead@example.net", subject: "aqd-enroll-abc is a prefix", text: "aqd-enroll-0123 is too short" }));
     assert.equal(delivered.status, "unassigned");
     assert.equal((await eventRow(pool, delivered.eventId)).mail, null);
+  });
+});
+
+test("a well-formed code that belongs to no skill keeps no mail, however the message authenticated", { skip }, async () => {
+  await inSchema(async (pool) => {
+    // Skills exist, so this is not an empty table answering no; the code is just nobody's.
+    const seed = await seedApproved(pool);
+    const nobodys = "aqd-enroll-0123456789abcdef01234567";
+    assert.notEqual(enrollmentCode(seed.agent.id, seed.skill.id), nobodys);
+    const secret = "Third-party text that must not be stored.";
+
+    const authenticated = await deliver(pool, inboundMail({ from: "stranger@elsewhere.example.net", subject: `${nobodys} free storage`, text: `${secret}\n${nobodys}` }));
+    assert.equal(authenticated.status, "unassigned");
+    const row = await eventRow(pool, authenticated.eventId);
+    assert.equal(row.mail, null);
+    assert.equal(row.source_identity, "sender:stranger@elsewhere.example.net");
+    assert.equal(row.review_reason, "no_binding");
+
+    // Mail that failed authentication outright gets the same treatment, so nobody can plant it either.
+    const unauthenticated = await deliver(pool, inboundMail({ from: "stranger@elsewhere.example.net", subject: nobodys, text: secret, auth: null }));
+    const unverified = await eventRow(pool, unauthenticated.eventId);
+    assert.equal(unverified.mail, null);
+    assert.equal(unverified.source_identity, null);
+    assert.equal(unverified.review_reason, "no_binding");
+
+    // Sixteen made-up codes and no real one are no better than one.
+    const crowd = Array.from({ length: 16 }, (_, index) => `aqd-enroll-${index.toString(16).padStart(24, "a")}`).join(" ");
+    const flooded = await deliver(pool, inboundMail({ from: "stranger@elsewhere.example.net", text: `${secret} ${crowd}` }));
+    assert.equal((await eventRow(pool, flooded.eventId)).mail, null);
+
+    assert.equal(await countRows(pool, "select 1 from inbound_events e where e::text like '%must not be stored%'"), 0);
+    assert.equal((await decideJobs(pool)).length, 0);
+  });
+});
+
+test("a real code keeps the mail whoever sent it, and what is kept is what enrollBinding enrolls from", { skip }, async () => {
+  await inSchema(async (pool) => {
+    const mine = await seedApproved(pool);
+    const notMine = await seedApproved(pool);
+    // Another agent's real code keeps its mail as well: the platform cannot tell whose message it is, only that the code is real.
+    // It is useless to anyone else, because enrollBinding accepts a skill's own code only.
+    const delivered = await deliver(pool, inboundMail({ from: "lead@example.net", text: `Enroll ${enrollmentCode(notMine.agent.id, notMine.skill.id)}` }));
+    assert.ok((await eventRow(pool, delivered.eventId)).mail);
+    await assert.rejects(enrollBinding(pool, { agentId: mine.agent.id, skillId: mine.skill.id, eventId: delivered.eventId }, "owner:test"), EnrollmentProofError);
+    const binding = await enrollBinding(pool, { agentId: notMine.agent.id, skillId: notMine.skill.id, eventId: delivered.eventId }, "owner:test");
+    assert.equal(binding.sourceIdentity, "sender:lead@example.net");
   });
 });
 
@@ -491,6 +539,109 @@ test("truncated mail is admitted for a matched feed with its review reason, and 
   });
 });
 
+/** A feed enrolled by its From identity, and a message from it whose SMTP envelope sender is a bounce address on another domain. */
+async function bouncedFeed(pool: pg.Pool, mode: "shadow" | "live" = "live") {
+  const feed = await seedFeed(pool, { mode });
+  const bounced = feed.mail({ envelopeFrom: "bounce@mailer.vendor.example.com", subject: "Invoice INV-3001 (large)", text: "Large invoice with its scanned pages attached." });
+  return { feed, bounced };
+}
+
+test("an oversize message without a header block reaches only a feed enrolled by its envelope sender", { skip }, async () => {
+  await inSchema(async (pool) => {
+    const { feed, bounced } = await bouncedFeed(pool);
+    assert.equal(feed.binding.sourceIdentity, `sender:${feed.sender}`);
+
+    // The same message at a normal size is routed by its From identity.
+    assert.equal((await deliver(pool, bounced)).status, "admitted");
+
+    // Cut off at the size cap with nothing of its headers, it has no From to authenticate: only the SPF envelope sender
+    // is left, and no feed is enrolled under that. It is recorded for the operator, with no text and no decision.
+    const oversize = await deliver(pool, bounced, { body: { raw: null, truncated: true, rawSize: 3_000_000 } });
+    assert.equal(oversize.status, "unassigned");
+    const row = await eventRow(pool, oversize.eventId);
+    assert.equal(row.source_identity, "sender:bounce@mailer.vendor.example.com");
+    assert.equal(row.review_reason, "no_binding");
+    assert.equal(row.mail, null);
+    assert.equal(row.agent_id, null);
+    assert.equal((await decideJobs(pool)).length, 1, "only the normal delivery has a job");
+  });
+});
+
+test("an oversize message with a header block is routed by its From identity and reviewed", { skip }, async () => {
+  await inSchema(async (pool) => {
+    const { feed, bounced } = await bouncedFeed(pool);
+    const body = { raw: null, truncated: true, rawSize: 3_000_000, head: headerBlock(bounced) };
+    const delivered = await deliver(pool, bounced, { body });
+    assert.equal(delivered.status, "admitted");
+    const row = await eventRow(pool, delivered.eventId);
+    assert.equal(row.agent_id, feed.agent.id);
+    assert.equal(row.skill_id, feed.skill.id);
+    assert.equal(row.binding_id, feed.binding.id);
+    assert.equal(row.source_identity, `sender:${feed.sender}`);
+    assert.equal(row.review_reason, "truncated");
+    assert.equal(row.mail?.truncated, true);
+    assert.equal(row.mail?.subject, "Invoice INV-3001 (large)");
+    assert.equal(row.mail?.text, "", "the body was never sent");
+    const jobs = await decideJobs(pool);
+    assert.equal(jobs.length, 1);
+    assert.equal(jobs[0]?.ref_id, delivered.eventId);
+
+    // A retry of the delivery is a duplicate, and a second oversize message from the feed is its own event.
+    assert.equal((await deliver(pool, bounced, { body })).status, "duplicate");
+    const another = feed.mail({ envelopeFrom: "bounce@mailer.vendor.example.com", subject: "Invoice INV-3002 (large)" });
+    const second = await deliver(pool, another, { body: { raw: null, truncated: true, rawSize: 4_000_000, rawSha256: sha256Hex("another"), head: headerBlock(another) } });
+    assert.equal(second.status, "admitted");
+    assert.notEqual(second.eventId, delivered.eventId);
+  });
+});
+
+test("a header block gives its headers and never any body text", { skip }, async () => {
+  await inSchema(async (pool) => {
+    const { bounced } = await bouncedFeed(pool, "shadow");
+    // A Worker that sent the whole message as its header block still gets nothing past the blank line stored.
+    const whole = { ...bounced, raw: bounced.raw.replace("Large invoice with its scanned pages attached.", "Body text that must not be stored.") };
+    const body = { raw: null, truncated: true, rawSize: 3_000_000, head: Buffer.from(whole.raw, "utf8").toString("base64") };
+    const delivered = await deliver(pool, whole, { body });
+    assert.equal(delivered.status, "admitted");
+    const row = await eventRow(pool, delivered.eventId);
+    assert.equal(row.mail?.text, "");
+    assert.equal(await countRows(pool, "select 1 from inbound_events e where e::text like '%must not be stored%'"), 0);
+  });
+});
+
+test("a header block that may have been cut, or that is too big, is ignored", { skip }, async () => {
+  await inSchema(async (pool) => {
+    const { bounced } = await bouncedFeed(pool, "shadow");
+    const section = Buffer.from(bounced.raw.slice(0, bounced.raw.indexOf("\r\n\r\n")), "utf8");
+    // No blank line: the section could end in the middle of the headers, with a second From header just past the cut.
+    const cut = await deliver(pool, bounced, { body: { raw: null, truncated: true, rawSize: 3_000_000, head: section.toString("base64") } });
+    assert.equal(cut.status, "unassigned");
+    assert.equal((await eventRow(pool, cut.eventId)).mail, null);
+
+    // A block over the bound (admit is handed bodies the schema has not seen when called directly).
+    const huge = Buffer.concat([section, Buffer.from("\r\nX-Padding: "), Buffer.alloc(64 * 1024, 0x61), Buffer.from("\r\n\r\n")]);
+    const body = { ...ingressBody(bounced), raw: null, truncated: true, rawSize: 3_000_000, head: huge.toString("base64") };
+    const outcome = await admit(pool, body);
+    assert.ok(outcome.ok);
+    assert.equal(outcome.status, "duplicate", "the same delivery as the first, so the block was ignored here too");
+    assert.equal(outcome.eventId, cut.eventId);
+  });
+});
+
+test("a header block with a second From header does not authenticate as the feed's sender", { skip }, async () => {
+  await inSchema(async (pool) => {
+    const { feed, bounced } = await bouncedFeed(pool, "shadow");
+    // A signature covers one From header, and a second one placed above it is what a replayed message looks like.
+    const replayed = { ...bounced, raw: `From: attacker@evil.example.net\r\n${bounced.raw}` };
+    const delivered = await deliver(pool, replayed, { body: { raw: null, truncated: true, rawSize: 3_000_000, head: headerBlock(replayed) } });
+    assert.equal(delivered.status, "unassigned");
+    const row = await eventRow(pool, delivered.eventId);
+    assert.notEqual(row.source_identity, `sender:${feed.sender}`);
+    assert.equal(row.mail, null);
+    assert.equal((await decideJobs(pool)).length, 0);
+  });
+});
+
 test("malformed mail is admitted for a matched feed with its review reason", { skip }, async () => {
   await inSchema(async (pool) => {
     const feed = await seedFeed(pool, { mode: "shadow" });
@@ -501,6 +652,34 @@ test("malformed mail is admitted for a matched feed with its review reason", { s
     assert.equal(row.review_reason, "malformed");
     assert.equal(row.agent_id, feed.agent.id);
     assert.equal((await decideJobs(pool)).length, 1);
+  });
+});
+
+// ---------------------------------------------------------------------------------------------------------------
+// Atomicity
+
+test("admission commits the event and its mail.decide job together or not at all", { skip }, async () => {
+  await inSchema(async (pool) => {
+    const feed = await seedFeed(pool, { mode: "live" });
+    const mail = feed.mail({ messageId: "<atomic-1@vendor.example.com>" });
+    const events = await eventCount(pool);
+    const jobs = await jobCount(pool);
+
+    // The job insert fails after the event row was written in the same request, as a database fault would.
+    const removeFault = await failJobInserts(pool, "mail.decide");
+    await assert.rejects(admitInbound(pool, await signedIngress(ingressBody(mail))), /injected fault/);
+    assert.equal(await eventCount(pool), events, "no event without its job: a 200 would have told the Worker the message was safe");
+    assert.equal(await jobCount(pool), jobs);
+    await removeFault();
+
+    // The Worker's retry finds nothing to dedup against and records both.
+    const retried = await deliver(pool, mail);
+    assert.equal(retried.status, "admitted");
+    assert.equal(await eventCount(pool), events + 1);
+    const queued = await decideJobs(pool);
+    assert.equal(queued.length, 1);
+    assert.equal(queued[0]?.ref_id, retried.eventId);
+    assert.equal((await deliver(pool, mail)).status, "duplicate");
   });
 });
 
@@ -575,6 +754,8 @@ test("a signed body that is not an ingress body is malformed and stores nothing"
     await malformed(JSON.stringify({ ...good, envelope: { from: "a@b.example.com" } }), "invalid_body");
     await malformed(JSON.stringify({ ...good, rawSha256: "ABC" }), "invalid_body");
     await malformed(JSON.stringify({ ...good, raw: "!!!not base64!!!" }), "invalid_body");
+    await malformed(JSON.stringify({ ...good, head: "SGVhZGVyOiB4DQoNCg==" }), "invalid_body");
+    await malformed(JSON.stringify({ ...good, raw: null, truncated: true, head: "!!!not base64!!!" }), "invalid_body");
 
     assert.equal(await eventCount(pool), events);
     assert.equal(await countRows(pool, "select 1 from inbound_events e where e::text like '%must not be stored%'"), 0);

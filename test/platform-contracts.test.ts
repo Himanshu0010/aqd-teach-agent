@@ -28,6 +28,7 @@ import {
   EvidenceSourceKind,
   GoalBrief,
   IngressBody,
+  INGRESS_MAX_HEAD_BYTES,
   INGRESS_MAX_RAW_BYTES,
   InboundStatus,
   JobKind,
@@ -515,6 +516,22 @@ test("IngressBody accepts a maximum-size message and rejects one byte over the c
   parse(IngressBody, ingress({ raw: base64Of(full), rawSize: full.length, rawSha256: sha256Hex(full) }));
   const over = Buffer.alloc(INGRESS_MAX_RAW_BYTES + 3, 0x61);
   reject(IngressBody, ingress({ raw: base64Of(over), rawSize: over.length, rawSha256: sha256Hex(over) }));
+});
+
+test("IngressBody takes the header section of a truncated message, and of no other", () => {
+  const head = Buffer.from("From: billing@vendor.example.com\r\nSubject: Invoice\r\n\r\n");
+  const truncated = { raw: null, truncated: true, rawSize: 700_000 };
+  assert.equal(parse(IngressBody, ingress({ ...truncated, head: base64Of(head) })).head, base64Of(head));
+  parse(IngressBody, ingress({ ...truncated, head: null }));
+  parse(IngressBody, ingress({ ...truncated }));
+  // A complete message has no use for it, and the header section is bounded.
+  reject(IngressBody, ingress({ head: base64Of(head) }), /head accompanies a truncated message only/);
+  parse(IngressBody, ingress({ head: null }));
+  assert.equal(INGRESS_MAX_HEAD_BYTES, 64 * 1024);
+  parse(IngressBody, ingress({ ...truncated, head: base64Of(Buffer.alloc(INGRESS_MAX_HEAD_BYTES, 0x61)) }));
+  reject(IngressBody, ingress({ ...truncated, head: base64Of(Buffer.alloc(INGRESS_MAX_HEAD_BYTES + 3, 0x61)) }));
+  reject(IngressBody, ingress({ ...truncated, head: "***not base64***" }));
+  reject(IngressBody, ingress({ ...truncated, head: 7 }));
 });
 
 test("SendBody validates the effect key, addresses, subject, and text, and is strict", () => {

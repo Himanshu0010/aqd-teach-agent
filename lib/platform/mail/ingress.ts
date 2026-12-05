@@ -9,10 +9,11 @@
 import * as v from "valibot";
 import { getActivation, resolveBinding } from "../activations";
 import { agentEmailAddress, emailIngressKeyId, emailIngressSecret } from "../config";
-import { IngressBody, INGRESS_MAX_RAW_BYTES, type ActivationMode, type InboundStatus, type NormalizedMail } from "../contracts";
+import { IngressBody, INGRESS_MAX_HEAD_BYTES, INGRESS_MAX_RAW_BYTES, type ActivationMode, type InboundStatus, type NormalizedMail } from "../contracts";
 import { inTransaction, type Queryable } from "../db";
 import { sha256Hex } from "../digest";
 import { enqueueJob } from "../jobs";
+import { carriesEnrollmentCode } from "./enrollment-capture";
 import { parseMime } from "./mime";
 import { verifyRequest, type VerifyFailure, type VerifyResult } from "./signing";
 import { contentHash, deliveryKey, sourceCandidates, type SourceOptions } from "./source";
@@ -22,8 +23,6 @@ export const INGRESS_PATH = "/api/platform/ingress/email";
 /** The largest request body the endpoint reads (the Worker caps raw MIME at 512 KiB, which is a little over 680 KiB as base64 JSON). */
 export const MAX_INGRESS_BODY_BYTES = 1024 * 1024;
 
-/** `aqd-enroll-` and 24 hex characters, the shape of `enrollmentCode` (activations.ts) without knowing whose it is. */
-const ENROLLMENT_CODE = /aqd-enroll-[0-9a-f]{24}/i;
 /** Stands in for the source in the delivery key of mail that authenticated as nothing. */
 const UNVERIFIED_SOURCE = "unverified";
 const MAX_STORE_ATTEMPTS = 3;
@@ -114,12 +113,16 @@ export function parseIngressBody(rawBody: string): { ok: true; body: IngressBody
  *
  * - One enabled binding matches. The event is pinned to that binding's skill, its activation's version, generation, and
  *   mode, and keeps the bounded mail. A shadow or live activation gets a `mail.decide` job; a paused one gets none.
- *   Truncated and malformed mail is admitted like any other and reviewed by the decision path. A binding whose skill has
- *   no activation yet cannot pin a version or generation, so its mail is stored as `unassigned` (`no_activation`) with no
- *   text.
+ *   Truncated and malformed mail is admitted like any other and reviewed by the decision path. A truncated message
+ *   carries no raw message, so it is read from the header section the Worker sent with it (`head`) when there is one.
+ *   Without one only its SMTP envelope sender can identify it, so it reaches a feed enrolled by that sender and no feed
+ *   enrolled by From. A binding whose skill has no activation yet cannot pin a version or generation, so its mail is
+ *   stored as `unassigned` (`no_activation`) with no text.
  * - More than one binding matches: `contested`, no text, no owner.
- * - None matches: `unassigned`. If the mail carries an enrollment code it is a captured test message, so its mail is kept
- *   and the best authenticated identity is recorded for `enrollBinding`. Otherwise only metadata is kept.
+ * - None matches: `unassigned`. If the mail carries the enrollment code of a skill that exists it is a captured test
+ *   message, so its mail is kept and the best authenticated identity is recorded for `enrollBinding`. Otherwise (no
+ *   code, or a code of the right shape that is nobody's) only metadata is kept. A test message that failed authentication
+ *   is kept too, with no identity: it cannot be enrolled, but the owner can be told why.
  *
  * A repeat of the same delivery (same delivery key, same content) returns `duplicate` with the first event's id. The same
  * key with different content is stored as `duplicate_conflict` under `sha256(key + "\n" + content hash)`, so a retry of
@@ -180,13 +183,34 @@ function configuredSharedAddress(): string {
 
 type DecodedRaw = { ok: true; bytes: Uint8Array } | { ok: false; reason: "raw_too_large" | "raw_digest_mismatch" };
 
-/** A truncated delivery carries no raw. Otherwise the bytes must be within the cap and match the size and digest the Worker computed. */
+const NO_BYTES = new Uint8Array(0);
+
+/**
+ * A truncated delivery carries no raw message, only the header section its Worker chose to send (see headerSection).
+ * Otherwise the bytes must be within the cap and match the size and digest the Worker computed.
+ */
 function decodeRaw(body: IngressBody): DecodedRaw {
-  if (body.raw === null) return { ok: true, bytes: new Uint8Array(0) };
+  if (body.raw === null) return { ok: true, bytes: headerSection(body.head) };
   const bytes = Buffer.from(body.raw, "base64");
   if (bytes.byteLength > INGRESS_MAX_RAW_BYTES) return { ok: false, reason: "raw_too_large" };
   if (bytes.byteLength !== body.rawSize || sha256Hex(bytes) !== body.rawSha256) return { ok: false, reason: "raw_digest_mismatch" };
   return { ok: true, bytes };
+}
+
+/**
+ * The header section of a truncated message, from the Worker's `head`: the bytes up to and including the first blank
+ * line, and nothing after it, so no body text gets in this way. Without a blank line the block may have been cut in the
+ * middle of the headers, where a second From header could be the part that is missing, so it counts as no block at all.
+ * It cannot be checked against `rawSha256` as a whole message can; it carries the trust of the signed request it came in.
+ */
+function headerSection(head: string | null | undefined): Uint8Array {
+  if (head === undefined || head === null) return NO_BYTES;
+  const bytes = Buffer.from(head, "base64");
+  if (bytes.byteLength > INGRESS_MAX_HEAD_BYTES) return NO_BYTES;
+  const crlf = bytes.indexOf("\r\n\r\n");
+  const lf = bytes.indexOf("\n\n");
+  const ends = [crlf === -1 ? -1 : crlf + 4, lf === -1 ? -1 : lf + 2].filter((end) => end !== -1);
+  return ends.length === 0 ? NO_BYTES : bytes.subarray(0, Math.min(...ends));
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -235,9 +259,9 @@ async function routeAndStore(tx: Queryable, input: RouteInput): Promise<Stored> 
   if (resolution.status === "contested") {
     return storeEvent(tx, { ...unrouted(key, "contested", base), sourceIdentity: identity, reviewReason: "contested" });
   }
-  // No binding. A message that carries an enrollment code is a captured test message and keeps its mail so the owner
-  // can enroll its feed; anything else keeps metadata only.
-  const captured = ENROLLMENT_CODE.test(`${mail.subject}\n${mail.text}`);
+  // No binding. A message that carries the enrollment code of a real skill is a captured test message and keeps its mail
+  // so the owner can enroll its feed; anything else, including a made-up code, keeps metadata only.
+  const captured = await carriesEnrollmentCode(tx, `${mail.subject}\n${mail.text}`);
   return storeEvent(tx, {
     ...unrouted(key, "unassigned", base),
     sourceIdentity: identity,

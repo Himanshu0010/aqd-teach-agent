@@ -8,6 +8,7 @@ import { MAX_INGRESS_BODY_BYTES } from "../lib/platform/mail/ingress";
 import { testDatabaseUrl, withTestSchema } from "./helpers/platform-db";
 import {
   countRows,
+  failJobInserts,
   inboundMail,
   ingressBody,
   ingressRequest,
@@ -223,6 +224,32 @@ test("a database error is a 503 and the log has the error class and code, never 
   const everything = logs.join("\n");
   assert.doesNotMatch(everything, /Confidential/);
   assert.ok(!everything.includes(INGRESS_CREDENTIALS.secret));
+});
+
+test("a fault while recording a delivery is a 503 with nothing committed, and the Worker's retry is then admitted", { skip }, async () => {
+  const logs: string[] = [];
+  await withRoute(async (pool) => {
+    const feed = await seedFeed(pool, { mode: "live" });
+    const mail = feed.mail({ messageId: "<route-fault-1@vendor.example.com>", text: "Text that must never reach a log." });
+    const events = await countRows(pool, "select 1 from inbound_events");
+
+    const removeFault = await failJobInserts(pool, "mail.decide");
+    const refused = await POST(await ingressRequest(ingressBody(mail)));
+    assert.equal(refused.status, 503, "the Worker must see a temporary failure, never a 200 for an event with no job");
+    assert.deepEqual(await json(refused), { error: "unavailable" });
+    assert.equal(await countRows(pool, "select 1 from inbound_events"), events);
+    assert.equal(await countRows(pool, "select 1 from jobs where kind = 'mail.decide'"), 0);
+    await removeFault();
+
+    const retried = await POST(await ingressRequest(ingressBody(mail)));
+    assert.equal(retried.status, 200);
+    const body = await json(retried);
+    assert.equal(body.status, "admitted");
+    assert.equal(await countRows(pool, "select 1 from jobs where kind = 'mail.decide' and ref_id = $1", [body.eventId]), 1);
+  }, logs);
+  assert.equal(logs.length, 1, "only the failure is logged");
+  assert.match(logs[0]!, /^Platform email ingress failed: \w+ P0001\.$/);
+  assert.doesNotMatch(logs.join("\n"), /never reach a log|injected/);
 });
 
 test("the route accepts POST only and runs on Node", () => {

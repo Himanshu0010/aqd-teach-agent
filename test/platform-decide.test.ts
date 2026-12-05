@@ -18,7 +18,9 @@ import {
   decideJobFor,
   deliver,
   deterministicManualFixture,
+  failJobInserts,
   FINANCE,
+  headerBlock,
   newAgent,
   seedClassifyAttempt,
   seedFeed,
@@ -248,6 +250,50 @@ test("truncated mail is reviewed, never forwarded", { skip }, async () => {
     assert.equal(decision.action, "review");
     assert.equal(decision.reason, "truncated");
     assert.equal((await effects(pool)).length, 0);
+  });
+});
+
+test("an oversize message routed by its header block is reviewed with its sender on record, never forwarded", { skip }, async () => {
+  await inSchema(async (pool) => {
+    const feed = await seedFeed(pool, { mode: "live", ...deterministic() });
+    // An invoice that would be forwarded at a normal size, bounced through another domain, over the size cap.
+    const mail = feed.mail({ envelopeFrom: "bounce@mailer.vendor.example.com", subject: "Invoice INV-4001 (scanned pages)" });
+    const delivered = await deliver(pool, mail, { body: { raw: null, truncated: true, rawSize: 2_000_000, head: headerBlock(mail) } });
+    assert.equal(delivered.status, "admitted");
+    const job = await decideJobFor(pool, delivered.eventId);
+    assert.equal(await handleMailDecide(pool, job, deps(neverClassify().stages)), "done");
+    const decision = await onlyDecision(pool, delivered.eventId);
+    assert.equal(decision.action, "review");
+    assert.equal(decision.reason, "truncated");
+    assert.equal(decision.agent_id, feed.agent.id);
+    assert.equal((await effects(pool)).length, 0);
+    assert.equal((await sendJobs(pool)).length, 0);
+  });
+});
+
+test("a live decision commits its decision, outbox row, and send job together or not at all", { skip }, async () => {
+  await inSchema(async (pool) => {
+    const { eventId, job } = await receive(pool, { mode: "live", ...deterministic() });
+
+    // The send job cannot be written, after the decision and the effect were: nothing may stay committed, or a forward
+    // would be recorded as decided with no job ever to send it.
+    const removeFault = await failJobInserts(pool, "outbox.send");
+    await assert.rejects(handleMailDecide(pool, job, deps(neverClassify().stages)), /injected fault/);
+    assert.equal((await decisionsFor(pool, eventId)).length, 0);
+    assert.equal((await effects(pool)).length, 0);
+    assert.equal((await sendJobs(pool)).length, 0);
+    await removeFault();
+
+    // The worker's retry of the same job then records all three, once.
+    assert.equal(await handleMailDecide(pool, job, deps(neverClassify().stages)), "done");
+    const decision = await onlyDecision(pool, eventId);
+    assert.equal(decision.action, "forward");
+    const rows = await effects(pool);
+    assert.equal(rows.length, 1);
+    assert.equal(rows[0]!.decision_id, decision.id);
+    const sends = await sendJobs(pool);
+    assert.equal(sends.length, 1);
+    assert.equal(sends[0]!.ref_id, rows[0]!.id);
   });
 });
 

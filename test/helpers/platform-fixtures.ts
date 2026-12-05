@@ -275,6 +275,13 @@ export function ingressBody(mail: InboundMail, overrides: Partial<IngressBody> =
   };
 }
 
+/** The header section of a message as the Worker sends it with an oversize delivery: everything up to the first blank line, in base64. */
+export function headerBlock(mail: Pick<InboundMail, "raw">): string {
+  const end = mail.raw.indexOf("\r\n\r\n");
+  assert.notEqual(end, -1, "the message has no blank line");
+  return Buffer.from(mail.raw.slice(0, end + 4), "utf8").toString("base64");
+}
+
 export type SignOptions = { timestamp?: number; secret?: string; keyId?: string; pathname?: string; method?: string };
 
 /** A signed request exactly as admitInbound takes it. A string body is signed and sent as is, so tests can send bytes that are not JSON. */
@@ -412,6 +419,21 @@ export async function seedClassifyAttempt(pool: pg.Pool, job: Pick<Job, "id" | "
     [id, job.id, job.agentId, `classify-${id}`, randomUUID(), sha256Hex(id)],
   );
   return id;
+}
+
+/**
+ * Makes every insert of a job of this kind fail from now on, as a database fault would, and returns the function that
+ * removes the fault. It hits partway through a transaction, after the rows written before the job, so a test can tell
+ * whether those rows were committed with it or rolled back.
+ */
+export async function failJobInserts(pool: pg.Pool, kind: "mail.decide" | "outbox.send"): Promise<() => Promise<void>> {
+  const name = `fail_${kind.replace(".", "_")}_jobs`;
+  await pool.query(`create function ${name}() returns trigger language plpgsql as $$ begin raise exception 'injected fault: job insert refused'; end $$`);
+  await pool.query(`create trigger ${name} before insert on jobs for each row when (new.kind = '${kind}') execute function ${name}()`);
+  return async () => {
+    await pool.query(`drop trigger ${name} on jobs`);
+    await pool.query(`drop function ${name}()`);
+  };
 }
 
 /** `select count(*) ...` as a number. */
