@@ -1,14 +1,18 @@
 import { createHash } from "node:crypto";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import path from "node:path";
-import { findUserByPhone } from "../auth";
+import { findUserByPhone, listWhatsAppPhones } from "../auth";
 import { BrowserProfileError } from "../browser-profile";
 import { isOwner } from "../ownership";
 import type { PersonalAgent } from "../platform/agents";
 import { getPlatformPool, isPlatformConfigured, type Queryable } from "../platform/db";
 import { findOwnerCommand } from "../platform/owner/commands";
 import { ownerContext, renderOwnerContext } from "../platform/owner/context";
-import { describeError, recordOwnerTurnSafely, setTurnReply } from "../platform/owner/turns";
+import { ackWhatsAppNotice, claimWhatsAppNotices, type ServedPhones } from "../platform/owner/notices";
+import { ownerZone } from "../platform/owner/profile";
+import { createOwnerReminder, ReminderError, reminderReply, undeliverableNote } from "../platform/owner/reminders";
+import { formatLocal } from "../platform/owner/time";
+import { describeError, recordOwnerTurnSafely, setTurnReply, type OwnerTurn } from "../platform/owner/turns";
 import { dashboardUrl, emailSkillsForPhone, emailSkillStatus, personalAgentForPhone } from "../platform/whatsapp";
 import { getProcedure, listProcedures } from "../procedures";
 import { answer, approve, getRunView, reviseApproval, RunInputError, startRun, stopRun } from "../runs";
@@ -18,7 +22,7 @@ import { RUNS_DIR } from "../store";
 import type { ProcedureDetail, RunView } from "../types";
 import type { ChatContext, ChatDecision, WhatsAppBackend, WhatsAppIntent, WhatsAppRun, WhatsAppSkill } from "./contracts";
 import { WhatsAppBackendError } from "./contracts";
-import { respondToWhatsApp, selectOwnedSkill } from "./selection";
+import { respondToWhatsApp, selectOwnedSkill, type RemindDecision } from "./selection";
 
 async function userId(phone: string): Promise<string> {
   const user = await findUserByPhone(phone);
@@ -100,6 +104,44 @@ async function ownerBlock(side: OwnerSide): Promise<string | undefined> {
     console.warn(`WhatsApp could not read what the agent knows about the owner: ${describeError(error)}.`);
     return undefined;
   }
+}
+
+/** The owner's own clock now ("Tue 10 Nov 2026, 14:05 (Asia/Dubai)"), for the model to turn "tomorrow at nine" into a reminder time; undefined when it cannot be read. */
+async function ownerClock(side: OwnerSide): Promise<string | undefined> {
+  try {
+    return formatLocal(new Date(), await ownerZone(side.db, side.agent.id));
+  } catch (error) {
+    console.warn(`WhatsApp could not read the owner's time zone: ${describeError(error)}.`);
+    return undefined;
+  }
+}
+
+/**
+ * Turns the model's `remind` decision into the owner's reminder and the reply they read. The model only proposed the words and the time;
+ * code reads the time in the owner's zone and keeps or refuses it (a time that is past, too soon, or beyond 90 days gets a reply that says so).
+ * It never fails the turn: whatever cannot be done is a plain reply.
+ */
+async function setReminder(side: OwnerSide | null, turn: OwnerTurn | null, decision: RemindDecision): Promise<ChatDecision> {
+  if (!side) return { kind: "reply", text: "I can't set reminders right now." };
+  try {
+    const result = await createOwnerReminder(side.db, { agentId: side.agent.id, at: decision.at, note: decision.note, repeat: decision.repeat ?? null, sourceTurnId: turn?.id ?? null });
+    const channelNote = await undeliverableNote(side.db, side.agent.id);
+    return { kind: "reply", text: reminderReply(result, channelNote === undefined ? {} : { channelNote }) };
+  } catch (error) {
+    if (error instanceof ReminderError) return { kind: "reply", text: error.message };
+    console.warn(`The WhatsApp reminder could not be set: ${describeError(error)}.`);
+    return { kind: "reply", text: "I couldn't set that reminder just now. Try again in a moment." };
+  }
+}
+
+/** The phones this bot serves, each with the owner of the account it belongs to: who a notice may be delivered to. */
+async function servedPhones(): Promise<ServedPhones> {
+  const served = new Map<string, string>();
+  for (const phone of await listWhatsAppPhones()) {
+    const user = await findUserByPhone(phone);
+    if (user) served.set(user.phone, user.id);
+  }
+  return served;
 }
 
 const CONTROL_REPLY = { approve: "Approved.", decline: "Declined.", revise: "Sent your changes.", answer: "Passed on your answer.", stop: "Asked the run to stop." } as const;
@@ -201,16 +243,19 @@ export const whatsappServer: WhatsAppBackend = {
       if (answered) return answered;
     }
     // The owner's words go in their conversation log before the model is asked, and the reply is added once it is known.
-    const [[summaries, email], turn, known] = await Promise.all([
+    const [[summaries, email], turn, known, localTime] = await Promise.all([
       catalogReads,
       side ? recordOwnerTurnSafely(side.db, { agentId: side.agent.id, channel: "whatsapp", kind: "message", ownerText: context.message }) : null,
       side ? ownerBlock(side) : undefined,
+      side ? ownerClock(side) : undefined,
     ]);
     const owned = (await Promise.all(summaries.filter(({ error }) => !error).map(({ id }) => ownSkill(owner, id)))).filter((detail) => detail !== undefined).map(skillView);
     const catalog = [...owned, ...email];
-    // `owner` is filled here and only here: whatever the caller sent under that name is not what the agent knows about this person.
-    const { owner: _sent, ...asked } = context;
-    const decision = await respondToWhatsApp({ ...asked, ...(known === undefined ? {} : { owner: known }) }, catalog);
+    // `owner` and `localTime` are filled here and only here: whatever the caller sent under those names is not what the agent knows about this person.
+    const { owner: _sent, localTime: _clock, ...asked } = context;
+    const proposed = await respondToWhatsApp({ ...asked, ...(known === undefined ? {} : { owner: known }), ...(localTime === undefined ? {} : { localTime }) }, catalog);
+    // A reminder the model proposed is made (or refused) here, and the bot only ever sees the reply.
+    const decision = proposed.kind === "remind" ? await setReminder(side, turn, proposed) : proposed;
     if (side && turn) await setTurnReply(side.db, side.agent.id, turn.id, renderedReply(decision, catalog));
     return decision;
   },
@@ -251,5 +296,25 @@ export const whatsappServer: WhatsAppBackend = {
     }
     if (control.action === "revise") return reviseApproval(runId, control.text, control.checkpoint);
     return approve(runId, control.action === "approve", control.checkpoint);
+  },
+
+  async claimNotices(limit) {
+    if (!isPlatformConfigured()) return [];
+    try {
+      return await claimWhatsAppNotices(getPlatformPool(), { limit, served: await servedPhones() });
+    } catch (error) {
+      console.warn(`WhatsApp could not claim notices: ${describeError(error)}.`);
+      throw error;
+    }
+  },
+
+  async ackNotice(id, result) {
+    if (!isPlatformConfigured()) return false;
+    try {
+      return await ackWhatsAppNotice(getPlatformPool(), id, result, { served: await servedPhones() });
+    } catch (error) {
+      console.warn(`WhatsApp could not record a notice: ${describeError(error)}.`);
+      throw error;
+    }
   },
 };

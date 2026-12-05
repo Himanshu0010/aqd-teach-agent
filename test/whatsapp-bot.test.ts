@@ -69,6 +69,8 @@ async function fixture() {
       state.run = { ...baseRun, status: control.action === "stop" ? "stopped" : "running" };
       return true;
     },
+    claimNotices: async () => [],
+    ackNotice: async () => false,
   };
   const messenger: WhatsAppMessenger = {
     markRead: async (target) => { reads.push(target.id); },

@@ -195,6 +195,8 @@ export async function createWhatsAppTransport(options: TransportOptions) {
 
   const messageKey = (target: MessageTarget) => quotes.get(targetKey(target))?.key ?? keyFor(target);
   const messenger: WhatsAppMessenger = {
+    // Whether a message can go out right now: the bot holds the agent's own notices until the connection is up.
+    ready: () => ready && !stopped && socket !== undefined,
     async react(target, emoji) {
       await activeSocket(target).sendMessage(target.jid, { react: { text: emoji, key: messageKey(target) } });
     },
@@ -202,11 +204,12 @@ export async function createWhatsAppTransport(options: TransportOptions) {
       await activeSocket(target).readMessages([messageKey(target)]);
     },
     async reply(target, text, deliveryId) {
-      const quoted = quotes.get(targetKey(target)) ?? { key: keyFor(target), message: { conversation: "WhatsApp message" } };
+      // A message the agent starts (a notice to its owner) answers nothing, so there is nothing to quote.
+      const quoted = target.unsolicited ? undefined : (quotes.get(targetKey(target)) ?? { key: keyFor(target), message: { conversation: "WhatsApp message" } });
       const messageId = deliveryId
         ? `3EB0${createHash("sha256").update(deliveryId).digest("hex").slice(0, 18).toUpperCase()}`
         : undefined;
-      const sent = await activeSocket(target).sendMessage(target.jid, { text }, { quoted, messageId });
+      const sent = await activeSocket(target).sendMessage(target.jid, { text }, { ...(quoted === undefined ? {} : { quoted }), messageId });
       if (!sent?.key.id) throw new Error("WhatsApp did not return a sent message ID");
       return sent.key.id;
     },
