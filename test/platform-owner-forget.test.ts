@@ -14,7 +14,7 @@ import { forgetEverything } from "../lib/platform/owner/forget";
 import { claimWhatsAppNotices, CODE_REMOVED } from "../lib/platform/owner/notices";
 import { addMemoryFromDashboard, applyMemory, listMemory } from "../lib/platform/owner/memory";
 import { FORGET_ALL_WINDOW_MS, forgetAllCommand, forgetOneCommand, forgetReply, LISTING_TTL_MS, memoryCommand } from "../lib/platform/owner/memory-commands";
-import { getProfileFields, setProfileField } from "../lib/platform/owner/profile";
+import { getProfileFields, setProfileField, updateOwnerSettings } from "../lib/platform/owner/profile";
 import { refreshSkillRecall } from "../lib/platform/owner/recall";
 import { listOwnerTurns, recordOwnerTurn } from "../lib/platform/owner/turns";
 import { CLEARED_OWNER_STAGE_RESULTS } from "../lib/platform/retention";
@@ -167,7 +167,8 @@ test("forgetting stops the notices that have not gone, keeps none of the owner's
     assert.deepEqual(await of(theirs).then((row) => [row.status, row.body]), ["queued", "Reminder: Their own words"]);
     assert.deepEqual(await of(theirsSent).then((row) => [row.status, row.body]), ["sent", "Reminder: Said already"]);
 
-    // The bot no longer claims a stopped notice.
+    // The bot no longer claims a stopped notice (quiet hours off, so that the time of day cannot be why it did not).
+    await updateOwnerSettings(pool, agent.id, { quietStart: 0, quietEnd: 0 });
     assert.deepEqual(await claimWhatsAppNotices(pool, { limit: 10, served: new Map([["+12025550100", agent.ownerId]]) }), []);
     // And the owner is told what was stopped.
     assert.match(forgetReply({ ...cleared, memories: 0, profileFields: 0, summaries: 0, turns: 0, reminders: 0, notices: 2 }), /2 messages I had ready to send you \(stopped\)/);

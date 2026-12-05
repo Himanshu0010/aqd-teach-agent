@@ -304,9 +304,12 @@ test("the claim and the answer are for the bot only: the token, a bounded limit,
 
 test("through the app the bot is given the notices of the accounts it serves and of nobody else, and answers only for those", { skip }, async () => {
   await withPlatform(async (pool) => {
+    const { updateOwnerSettings } = await import("../lib/platform/owner/profile");
     const mine = await ensurePersonalAgent(pool, alice.id);
     const theirs = await ensurePersonalAgent(pool, bob.id);
     const gone = await ensurePersonalAgent(pool, `closed-${randomUUID()}`);
+    // Quiet hours hold a notice at the claim, and these are claimed at the real time of day: they must not depend on it.
+    for (const agent of [mine, theirs, gone]) await updateOwnerSettings(pool, agent.id, { quietStart: 0, quietEnd: 0 });
     const forAlice = await queue(pool, mine.id, ALICE, "Reminder: Call Sam");
     const forBob = await queue(pool, theirs.id, BOB, "Reminder: Pay rent");
     const forStranger = await queue(pool, gone.id, STRANGER, "Reminder: Not for you");

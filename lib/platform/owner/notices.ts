@@ -30,7 +30,7 @@ import { MAX_ERROR_LENGTH, deadline, describeError, type MailTransport, type Sen
 import { findUserById } from "../../auth";
 import { getOwnerSettings, ownerZone } from "./profile";
 import { cutText } from "./refusals";
-import { localParts, wallTimeToInstant } from "./time";
+import { isQuiet, localParts, wallTimeToInstant } from "./time";
 
 export type NoticeKind = "daily_digest" | "weekly_review" | "review_reminder" | "shadow_check" | "reminder" | "email_code";
 /** The kinds that come from a schedule: they respect quiet hours and the daily cap. */
@@ -471,6 +471,12 @@ type ClaimedRow = ClaimRow & { notify_channel: NoticeChannel };
  * sent to its new holder), and WhatsApp must still be the owner's channel (`destination_changed` otherwise, like an email notice
  * whose address was replaced). A notice that waited more than a day fails instead of arriving late. Concurrent claims never
  * receive the same notice.
+ *
+ * Quiet hours hold here too, not only when the occurrence runs: a notice recorded in the morning that a bot which was not running
+ * claims at night must not wake the owner. While the owner's clock is inside their quiet hours a notice stays `queued` (its
+ * day-long expiry still runs, and the sweep fails it) and is claimed once they end. Three kinds of notice are not held: a
+ * verification code, a reminder the owner asked for at an exact minute (`exact`), and the digest the owner asked to see now on the
+ * dashboard (its dedupe key starts with `digest_now:`). A held notice does not use up the claim's `limit`.
  */
 export async function claimWhatsAppNotices(db: Queryable, options: { limit: number; served: ServedPhones; now?: Date }): Promise<ClaimedNotice[]> {
   const now = options.now ?? new Date();
@@ -478,14 +484,29 @@ export async function claimWhatsAppNotices(db: Queryable, options: { limit: numb
   const phones = [...options.served.keys()];
   if (phones.length === 0) return [];
   return inTransaction(db, async (tx) => {
+    // The owners whose clock is inside their quiet hours right now. Their zone and hours are the owner's settings, not a column of the
+    // notice, so they are worked out here and the query below leaves those owners' notices alone (apart from the kinds that are not held).
+    const waiting = await tx.query<{ agent_id: string }>(
+      "select distinct agent_id from owner_notices where channel = 'whatsapp' and status = 'queued' and destination = any($1::text[])",
+      [phones],
+    );
+    const quiet: string[] = [];
+    for (const { agent_id: agentId } of waiting.rows) {
+      const [settings, zone] = await Promise.all([getOwnerSettings(tx, agentId), ownerZone(tx, agentId)]);
+      if (isQuiet(now, zone, { start: settings.quietStart, end: settings.quietEnd })) quiet.push(agentId);
+    }
     const { rows } = await tx.query<ClaimedRow>(
       `select ${COLUMNS.split(", ").map((column) => `n.${column}`).join(", ")}, a.owner_id, coalesce(s.notify_channel, 'whatsapp') as notify_channel
        from owner_notices n join personal_agents a on a.id = n.agent_id left join owner_settings s on s.agent_id = n.agent_id
        where n.channel = 'whatsapp' and n.status = 'queued' and n.destination = any($1::text[])
+         and (n.agent_id <> all($3::uuid[])
+              or n.kind = 'email_code'
+              or starts_with(n.dedupe_key, 'digest_now:')
+              or (n.kind = 'reminder' and exists (select 1 from agent_schedules sc where sc.id = n.schedule_id and sc.agent_id = n.agent_id and sc.exact)))
        order by n.created_at, n.id
        limit $2
        for update of n skip locked`,
-      [phones, limit],
+      [phones, limit, quiet],
     );
     const claimed: ClaimedNotice[] = [];
     for (const row of rows) {
