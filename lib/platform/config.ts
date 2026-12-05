@@ -10,6 +10,7 @@ const DEFAULT_MODEL = "anthropic/claude-sonnet-5-5";
 const MIN_SECRET_BYTES = 32;
 const KEY_ID = /^[A-Za-z0-9._-]{1,64}$/;
 const EMAIL_ADDRESS = /^[^\s@<>]+@[^\s@<>]+\.[^\s@<>]+$/;
+const DOMAIN_NAME = /^(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
 
 /** The trimmed value of an environment variable, or undefined when it is unset or blank. */
 function optional(name: string): string | undefined {
@@ -66,6 +67,25 @@ export function agentEmailAddress(): string | undefined {
   if (address === undefined) return undefined;
   if (!EMAIL_ADDRESS.test(address)) throw new Error("AQD_AGENT_EMAIL_ADDRESS must be an email address.");
   return address.toLowerCase();
+}
+
+/**
+ * Domains of the list servers or mail relays (for example `googlegroups.com`) whose DKIM signature is trusted to cover the
+ * `List-Id` header, from AQD_TRUSTED_LIST_RELAY_DOMAINS (comma separated). Lowercased and de-duplicated; empty when unset,
+ * which offers no `list:` identity at all (docs/platform/ARCHITECTURE.md, "Source identity"). Throws, naming the variable
+ * and never its value, when an entry is not a domain name.
+ */
+export function trustedListRelayDomains(): string[] {
+  const configured = optional("AQD_TRUSTED_LIST_RELAY_DOMAINS");
+  if (configured === undefined) return [];
+  const domains: string[] = [];
+  for (const entry of configured.split(",")) {
+    const domain = entry.trim().toLowerCase().replace(/\.$/, "");
+    if (domain === "") continue;
+    if (!DOMAIN_NAME.test(domain)) throw new Error("AQD_TRUSTED_LIST_RELAY_DOMAINS must be a comma-separated list of domain names.");
+    if (!domains.includes(domain)) domains.push(domain);
+  }
+  return domains;
 }
 
 /** Composio key from COMPOSIO_API_KEY or its accepted alias COMPOSION_API_KEY. */

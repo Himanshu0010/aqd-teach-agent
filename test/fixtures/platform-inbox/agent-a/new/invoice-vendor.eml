@@ -1,0 +1,15 @@
+From: "Vendor Billing" <billing@vendor.example.com>
+To: finance-team@example.org
+Subject: Invoice INV-1008 for April services
+Date: Thu, 02 Apr 2026 09:15:00 +0000
+Message-ID: <inv-1008@vendor.example.com>
+MIME-Version: 1.0
+Content-Type: text/plain; charset=utf-8
+
+Hello,
+
+Please find our invoice INV-1008 for April services below.
+Amount due: EUR 1,250.00. Payment terms: 30 days.
+
+Kind regards,
+Vendor Billing

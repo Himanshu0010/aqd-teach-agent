@@ -1,0 +1,235 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import type pg from "pg";
+import * as v from "valibot";
+import { NormalizedMail } from "../lib/platform/contracts";
+import { importCsv } from "../lib/platform/sources/import";
+import { MAIL_RETENTION_DAYS, purgeExpiredEvidence } from "../lib/platform/retention";
+import { fixtures, normalizedMail } from "./fixtures/mail";
+import { ACTOR, invoiceCsv, seedOwner } from "./fixtures/research-data";
+import { testDatabaseUrl, withTestSchema } from "./helpers/platform-db";
+import { captureTestMessage, countRows, deliver, seedFeed, withIngressEnv } from "./helpers/platform-fixtures";
+
+const skip = !testDatabaseUrl();
+const DAY = 24 * 60 * 60 * 1000;
+const NOW = new Date("2026-06-15T12:00:00.000Z");
+const daysAgo = (days: number) => new Date(NOW.getTime() - days * DAY);
+
+/** An owner with imported examples, a research run reading them, and two replay items on the first two examples. */
+async function seedEvidence(pool: pg.Pool, count = 6) {
+  const owner = await seedOwner(pool);
+  const imported = await importCsv(pool, { agentId: owner.agent.id, skillId: owner.skill.id, csv: invoiceCsv(count), actor: ACTOR });
+  const run = await pool.query<{ id: string }>(
+    "insert into research_runs (agent_id, skill_id, status, source_id) values ($1, $2, 'ready_for_review', $3) returning id",
+    [owner.agent.id, owner.skill.id, imported.sourceId],
+  );
+  const runId = run.rows[0]!.id;
+  const ids = (await pool.query<{ id: string }>("select id from evidence_refs where source_id = $1 order by received_at", [imported.sourceId])).rows.map((row) => row.id);
+  for (const id of ids.slice(0, 2)) {
+    await pool.query(
+      `insert into replay_items (agent_id, skill_id, research_run_id, evidence_id, kind, predicted, expected, agrees)
+       values ($1, $2, $3, $4, 'policy', '{}'::jsonb, '{}'::jsonb, true)`,
+      [owner.agent.id, owner.skill.id, runId, id],
+    );
+  }
+  return { ...owner, runId, sourceId: imported.sourceId, ids };
+}
+
+const expire = (pool: pg.Pool, ids: readonly string[], at: Date) => pool.query("update evidence_refs set expires_at = $2 where id = any($1::uuid[])", [ids, at]);
+const remaining = async (pool: pg.Pool) => (await pool.query<{ id: string }>("select id from evidence_refs order by id")).rows.map((row) => row.id);
+
+// ---------------------------------------------------------------------------------------------------------------
+// Evidence
+
+test("expired evidence is deleted together with the replay items that point at it, and nothing else", { skip }, async () => {
+  await withTestSchema(async (pool) => {
+    const a = await seedEvidence(pool);
+    const b = await seedEvidence(pool);
+    // A's first two items (both with replay items) and its fifth (none) expire; its other items and all of B's stay.
+    await expire(pool, [a.ids[0]!, a.ids[1]!, a.ids[4]!], daysAgo(1));
+    await expire(pool, [a.ids[2]!, a.ids[3]!, a.ids[5]!, ...b.ids], new Date(NOW.getTime() + DAY));
+
+    const counts = await purgeExpiredEvidence(pool, NOW);
+    assert.deepEqual(counts, { evidenceRefs: 3, replayItems: 2, mailsCleared: 0 });
+    assert.deepEqual(await remaining(pool), [...a.ids.filter((_id, index) => ![0, 1, 4].includes(index)), ...b.ids].sort());
+    assert.equal(await countRows(pool, "select 1 from replay_items where agent_id = $1", [a.agent.id]), 0);
+    assert.equal(await countRows(pool, "select 1 from replay_items where agent_id = $1", [b.agent.id]), 2, "the other agent's replay items are untouched");
+  });
+});
+
+test("evidence expires at its time exactly, and a replay item whose evidence is kept is kept", { skip }, async () => {
+  await withTestSchema(async (pool) => {
+    const owner = await seedEvidence(pool, 4);
+    await expire(pool, [owner.ids[0]!], NOW);
+    await expire(pool, [owner.ids[1]!], new Date(NOW.getTime() + 1));
+    await expire(pool, [owner.ids[2]!, owner.ids[3]!], new Date(NOW.getTime() + DAY));
+
+    const counts = await purgeExpiredEvidence(pool, NOW);
+    assert.equal(counts.evidenceRefs, 1, "an item whose expires_at equals now is expired");
+    assert.equal(counts.replayItems, 1);
+    assert.equal(await countRows(pool, "select 1 from replay_items"), 1, "the replay item of the kept item stays");
+    assert.equal((await remaining(pool)).length, 3);
+  });
+});
+
+test("purging twice in a row changes nothing the second time", { skip }, async () => {
+  await withTestSchema(async (pool) => {
+    const owner = await seedEvidence(pool);
+    await expire(pool, owner.ids, daysAgo(2));
+    assert.equal((await purgeExpiredEvidence(pool, NOW)).evidenceRefs, 6);
+    assert.deepEqual(await purgeExpiredEvidence(pool, NOW), { evidenceRefs: 0, replayItems: 0, mailsCleared: 0 });
+  });
+});
+
+test("freshly stored evidence is not due, and is once its retention window has passed", { skip }, async () => {
+  await withTestSchema(async (pool) => {
+    const owner = await seedEvidence(pool, 4);
+    const stored = (await pool.query<{ expires_at: Date }>("select expires_at from evidence_refs where source_id = $1", [owner.sourceId])).rows;
+    assert.ok(stored.every((row) => row.expires_at.getTime() > Date.now()), "new evidence has not expired");
+    // Nothing is due yet, whatever the retention window is.
+    assert.equal((await purgeExpiredEvidence(pool, new Date())).evidenceRefs, 0);
+    // Far in the future, all of it is.
+    assert.equal((await purgeExpiredEvidence(pool, new Date(Date.now() + 400 * DAY))).evidenceRefs, 4);
+  });
+});
+
+// ---------------------------------------------------------------------------------------------------------------
+// Mail text
+
+async function storedMail(pool: pg.Pool, eventId: string) {
+  const row = (await pool.query<{ mail: unknown; status: string; received_at: Date }>("select mail, status, received_at from inbound_events where id = $1", [eventId])).rows[0]!;
+  return row;
+}
+
+const age = (pool: pg.Pool, eventId: string, days: number) => pool.query("update inbound_events set received_at = $2 where id = $1", [eventId, daysAgo(days)]);
+
+test("the text of mail older than seven days is cleared and its metadata kept, and newer mail is untouched", { skip }, async () => {
+  await withIngressEnv(() =>
+    withTestSchema(async (pool) => {
+      const feed = await seedFeed(pool, { sender: "billing@vendor.example.com", mode: "shadow" });
+      const old = await deliver(pool, { raw: fixtures.attachmentOnlyInvoice().raw, envelope: fixtures.attachmentOnlyInvoice().envelope, authResults: fixtures.attachmentOnlyInvoice().authResults });
+      const recent = await deliver(pool, feed.mail({ subject: "Invoice INV-3001", text: "Recent invoice text that stays for now. Amount due: EUR 10.00." }));
+      const boundary = await deliver(pool, feed.mail({ subject: "Invoice INV-3002", text: "Invoice text exactly at the retention boundary, amount EUR 11.00." }));
+      await age(pool, old.eventId, MAIL_RETENTION_DAYS + 1);
+      await age(pool, recent.eventId, MAIL_RETENTION_DAYS - 1);
+      await age(pool, boundary.eventId, MAIL_RETENTION_DAYS);
+      const before = v.parse(NormalizedMail, (await storedMail(pool, old.eventId)).mail);
+      assert.ok(before.text.length > 0);
+      assert.ok(before.attachments.some((attachment) => attachment.filename !== null), "the fixture carries a named attachment");
+      // The decision jobs would hold the messages back; they are done.
+      await pool.query("update jobs set status = 'done' where kind = 'mail.decide'");
+
+      const counts = await purgeExpiredEvidence(pool, NOW);
+      assert.deepEqual(counts, { evidenceRefs: 0, replayItems: 0, mailsCleared: 2 });
+
+      const after = v.parse(NormalizedMail, (await storedMail(pool, old.eventId)).mail);
+      assert.equal(after.text, "");
+      assert.deepEqual(after.attachments.map((attachment) => attachment.filename), after.attachments.map(() => null));
+      assert.deepEqual(
+        after.attachments.map(({ mimeType, size }) => [mimeType, size]),
+        before.attachments.map(({ mimeType, size }) => [mimeType, size]),
+        "attachment types and sizes are metadata and stay",
+      );
+      assert.deepEqual({ ...after, text: before.text, attachments: before.attachments }, before, "everything but the text and the file names is kept");
+      assert.equal((await storedMail(pool, old.eventId)).status, "admitted");
+
+      const kept = v.parse(NormalizedMail, (await storedMail(pool, recent.eventId)).mail);
+      assert.match(kept.text, /Recent invoice text/);
+      const edge = v.parse(NormalizedMail, (await storedMail(pool, boundary.eventId)).mail);
+      assert.equal(edge.text, "", "a message received exactly seven days ago is cleared");
+    }),
+  );
+});
+
+test("clearing mail is idempotent and picks up messages as they age", { skip }, async () => {
+  await withIngressEnv(() =>
+    withTestSchema(async (pool) => {
+      const feed = await seedFeed(pool, { mode: "shadow" });
+      const first = await deliver(pool, feed.mail({ text: "First message body that is long enough to count as text." }));
+      const second = await deliver(pool, feed.mail({ text: "Second message body that is long enough to count as text." }));
+      await pool.query("update jobs set status = 'done' where kind = 'mail.decide'");
+      await age(pool, first.eventId, 10);
+      await age(pool, second.eventId, 3);
+
+      assert.equal((await purgeExpiredEvidence(pool, NOW)).mailsCleared, 1);
+      assert.equal((await purgeExpiredEvidence(pool, NOW)).mailsCleared, 0);
+      const later = new Date(NOW.getTime() + 5 * DAY);
+      assert.equal((await purgeExpiredEvidence(pool, later)).mailsCleared, 1);
+      assert.equal((await purgeExpiredEvidence(pool, later)).mailsCleared, 0);
+    }),
+  );
+});
+
+test("a message that is still waiting for its decision keeps its text", { skip }, async () => {
+  await withIngressEnv(() =>
+    withTestSchema(async (pool) => {
+      const feed = await seedFeed(pool, { mode: "shadow" });
+      const waiting = await deliver(pool, feed.mail({ text: "A backlog message the worker has not reached yet, with enough words." }));
+      await age(pool, waiting.eventId, 30);
+
+      assert.equal((await purgeExpiredEvidence(pool, NOW)).mailsCleared, 0, "its mail.decide job is queued");
+      assert.match(v.parse(NormalizedMail, (await storedMail(pool, waiting.eventId)).mail).text, /backlog message/);
+
+      await pool.query("update jobs set status = 'leased', lease_owner = 'w', lease_until = now() + interval '1 minute' where kind = 'mail.decide'");
+      assert.equal((await purgeExpiredEvidence(pool, NOW)).mailsCleared, 0, "nor while it is being decided");
+
+      await pool.query("update jobs set status = 'done', lease_owner = null, lease_until = null where kind = 'mail.decide'");
+      assert.equal((await purgeExpiredEvidence(pool, NOW)).mailsCleared, 1);
+    }),
+  );
+});
+
+test("captured enrollment test messages and unassigned mail with no text are handled too", { skip }, async () => {
+  await withTestSchema(async (pool) => {
+    const owner = await seedOwner(pool);
+    const captured = await captureTestMessage(pool, owner, { message: { ...normalizedMail(), text: "A test message the owner sent through the feed." } });
+    const metadataOnly = await captureTestMessage(pool, owner, { mail: null, code: null });
+    await age(pool, captured, 9);
+    await age(pool, metadataOnly, 9);
+
+    assert.equal((await purgeExpiredEvidence(pool, NOW)).mailsCleared, 1, "only the event that has mail is touched");
+    assert.equal(v.parse(NormalizedMail, (await storedMail(pool, captured)).mail).text, "");
+    assert.equal((await storedMail(pool, metadataOnly)).mail, null);
+  });
+});
+
+test("a purge writes no audit event, whatever it removes", { skip }, async () => {
+  await withIngressEnv(() =>
+    withTestSchema(async (pool) => {
+      const owner = await seedEvidence(pool);
+      const feed = await seedFeed(pool, { mode: "shadow" });
+      const delivery = await deliver(pool, feed.mail({ text: "A message that will be cleared along with the evidence below." }));
+      await pool.query("update jobs set status = 'done' where kind = 'mail.decide'");
+      await age(pool, delivery.eventId, 20);
+      await expire(pool, owner.ids, daysAgo(1));
+
+      const auditBefore = await countRows(pool, "select 1 from audit_events");
+      const counts = await purgeExpiredEvidence(pool, NOW);
+      assert.deepEqual(counts, { evidenceRefs: 6, replayItems: 2, mailsCleared: 1 });
+      assert.equal(await countRows(pool, "select 1 from audit_events"), auditBefore);
+    }),
+  );
+});
+
+test("a purge rolls back as a whole when one statement fails", { skip }, async () => {
+  await withTestSchema(async (pool) => {
+    const owner = await seedEvidence(pool);
+    await expire(pool, owner.ids, daysAgo(1));
+    // A trigger that refuses the delete of evidence makes the second statement fail after the replay items were deleted.
+    await pool.query("create function refuse_evidence_delete() returns trigger language plpgsql as $$ begin raise exception 'refused'; end $$");
+    await pool.query("create trigger refuse_evidence_delete before delete on evidence_refs for each row execute function refuse_evidence_delete()");
+    await assert.rejects(() => purgeExpiredEvidence(pool, NOW), /refused/);
+    assert.equal(await countRows(pool, "select 1 from replay_items"), 2, "the replay items were not deleted without their evidence");
+    assert.equal((await remaining(pool)).length, 6);
+  });
+});
+
+test("an invalid date is refused", { skip }, async () => {
+  await withTestSchema(async (pool) => {
+    await assert.rejects(() => purgeExpiredEvidence(pool, new Date("not a date")), TypeError);
+  });
+});
+
+test("the retention window for mail is seven days", () => {
+  assert.equal(MAIL_RETENTION_DAYS, 7);
+});

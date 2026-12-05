@@ -1,8 +1,9 @@
-// What a worker crash does to a classify attempt. The classify agent's durability is a 30 second timeout (the stage has a
-// 25 second budget), and a replacement process can take over a dead worker's Flue submission only after Flue's 30 second
-// lease runs out. By then the submission's timeout has passed, so Flue settles it as failed. The stage runner must turn
-// that into a model_error for the job (which falls back to review), mark the attempt failed, and start a new attempt, with
-// a new key and a new instance, the next time the same input comes in.
+// What a worker crash does to a classify attempt. A replacement process can take over a dead worker's Flue submission only
+// after Flue's 30 second lease runs out. The classify agent's own timeout is 90 seconds (ClassifyMail.durability; the
+// stage reader still waits 25 seconds), so that timeout is not yet spent when the lease expires: the replacement takes the
+// SAME submission over and settles it, with exactly one attempt row. With the former 30 second timeout the submission was
+// already timed out by then and Flue settled it as failed, so this test is the canary for that setting: if it starts
+// failing with a `model_error` and a timeout, the classify timeout has fallen back to the lease length.
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { withCrashedWorker } from "./fixtures/platform-stage-crash";
@@ -11,25 +12,22 @@ import { testDatabaseUrl } from "./helpers/platform-db";
 
 const skip = !testDatabaseUrl();
 
-test("a crashed classify attempt settles as a timeout in the replacement worker, and the next call starts a new attempt", { skip, timeout: 170_000 }, async () => {
+test("a crashed classify attempt is recovered from the same submission by a replacement worker, with one attempt row", { skip, timeout: 170_000 }, async () => {
   await withCrashedWorker("classify", async ({ pool, seed, dispatched, runWorker }) => {
+    assert.equal(dispatched.status, "dispatched");
+    assert.match(dispatched.receipt.submissionId, /^sub_/);
+
     const recovered = await runWorker();
-    assert.equal(recovered.ok, false, JSON.stringify(recovered));
-    assert.equal(recovered.reason, "model_error");
-    assert.match(recovered.detail ?? "", /timeout/i);
+    assert.equal(recovered.ok, true, JSON.stringify(recovered));
+    assert.deepEqual(recovered.value, classification());
     assert.equal(recovered.attemptId, dispatched.id, "the replacement re-attached to the original attempt and submission");
 
-    let rows = (await pool.query("select id, status, error from stage_attempts where job_id = $1", [seed.jobId])).rows;
-    assert.deepEqual(rows.map((row) => [row.id, row.status]), [[dispatched.id, "failed"]]);
-    assert.match(rows[0].error, /^model_error: /);
-
-    const retried = await runWorker();
-    assert.equal(retried.ok, true, JSON.stringify(retried));
-    assert.deepEqual(retried.value, classification());
-    assert.notEqual(retried.attemptId, dispatched.id);
-    rows = (await pool.query("select id, status, idempotency_key, receipt from stage_attempts where job_id = $1 order by created_at", [seed.jobId])).rows;
-    assert.deepEqual(rows.map((row) => row.status), ["failed", "settled"]);
-    assert.notEqual(rows[0].idempotency_key, rows[1].idempotency_key);
-    assert.notEqual(rows[0].receipt.submissionId, rows[1].receipt.submissionId);
+    const rows = (await pool.query("select id, status, receipt, result, error from stage_attempts where job_id = $1", [seed.jobId])).rows;
+    assert.equal(rows.length, 1, "exactly one attempt row");
+    assert.equal(rows[0].status, "settled");
+    assert.equal(rows[0].error, null);
+    assert.equal(rows[0].receipt.submissionId, dispatched.receipt.submissionId, "the settled result came from the same Flue submission");
+    assert.equal(rows[0].receipt.uid, dispatched.receipt.uid);
+    assert.deepEqual(rows[0].result, classification());
   });
 });

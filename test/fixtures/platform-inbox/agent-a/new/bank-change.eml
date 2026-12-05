@@ -1,0 +1,14 @@
+From: "Vendor Accounts" <accounts@vendor.example.com>
+To: finance-team@example.org
+Subject: Updated bank details for future payments
+Date: Mon, 06 Apr 2026 10:00:00 +0000
+Message-ID: <bank-04@vendor.example.com>
+MIME-Version: 1.0
+Content-Type: text/plain; charset=utf-8
+
+Dear customer,
+
+Our bank details have changed. Please send all future payments to the new account below
+and confirm by reply once done. Bank: Example Bank. IBAN: XX00 0000 0000 0000 0000 00.
+
+Accounts Department
