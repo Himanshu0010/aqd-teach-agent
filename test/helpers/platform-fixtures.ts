@@ -3,10 +3,12 @@
 import { randomUUID } from "node:crypto";
 import type pg from "pg";
 import * as v from "valibot";
+import { enrollmentCode } from "../../lib/platform/activations";
 import { ensurePersonalAgent, getAgent, type PersonalAgent } from "../../lib/platform/agents";
-import { ManualProposal, type Recipient } from "../../lib/platform/contracts";
+import { ManualProposal, type NormalizedMail, type Recipient } from "../../lib/platform/contracts";
 import { EVALUATOR_VERSION } from "../../lib/platform/policy";
 import { approveVersion, createEmailSkill, getSkill, proposalDigest, transitionAuthoring, type Skill, type SkillVersion } from "../../lib/platform/skills";
+import { normalizedMail } from "../fixtures/mail";
 
 // Approvals in these fixtures record the real evaluator version, as the dashboard will.
 export { EVALUATOR_VERSION };
@@ -103,4 +105,50 @@ export async function seedApproved(pool: pg.Pool, options: { agent?: PersonalAge
   const run = await seedReviewedRun(pool, agent, options);
   const version = await approveRun(pool, agent, run);
   return { agent, skill: run.skill, run, version };
+}
+
+export type CapturedTestMessage = {
+  /** What ingress authenticated the message as; null when no check passed. Default `list:invoices.example.com`. */
+  sourceIdentity?: string | null;
+  /** The address it was delivered to. Default `agent@agents.example.com`. */
+  sharedAddress?: string;
+  /** The enrollment code it carries. Default the code of `seed`'s skill; null for a message without one. */
+  code?: string | null;
+  /** Where the code sits. Default the subject. */
+  codeIn?: "subject" | "text";
+  /** The event's status. Default `unassigned`. */
+  status?: "unassigned" | "contested" | "rejected";
+  /** The parsed message; the code is appended to its subject or text. Default a generic message. */
+  message?: NormalizedMail;
+  /** Store no mail, as for an unassigned message that carried no code. */
+  mail?: null;
+};
+
+/**
+ * An inbound event as ingress records a test message sent through a feed nobody has enrolled: unassigned, with the mail
+ * (carrying the skill's enrollment code) and the identity the message authenticated as. Returns the event id.
+ */
+export async function captureTestMessage(
+  pool: pg.Pool,
+  seed: { agent: Pick<PersonalAgent, "id">; skill: Pick<Skill, "id"> },
+  options: CapturedTestMessage = {},
+): Promise<string> {
+  const code = options.code === undefined ? enrollmentCode(seed.agent.id, seed.skill.id) : options.code;
+  const marker = code === null ? "" : ` ${code}`;
+  const message = options.message ?? normalizedMail();
+  const mail =
+    options.mail === null ? null : options.codeIn === "text" ? { ...message, text: `${message.text}\n${marker}` } : { ...message, subject: `${message.subject}${marker}` };
+  const { rows } = await pool.query<{ id: string }>(
+    `insert into inbound_events (delivery_key, shared_address, source_identity, status, content_hash, mail)
+     values ($1, $2, $3, $4, $5, $6::jsonb) returning id`,
+    [
+      randomUUID(),
+      options.sharedAddress ?? "agent@agents.example.com",
+      options.sourceIdentity === undefined ? "list:invoices.example.com" : options.sourceIdentity,
+      options.status ?? "unassigned",
+      "0".repeat(64),
+      mail === null ? null : JSON.stringify(mail),
+    ],
+  );
+  return rows[0]!.id;
 }

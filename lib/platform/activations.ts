@@ -1,10 +1,11 @@
 // Activations (paused, shadow, or live, pinned to one approved version) and the trigger bindings that route an
 // enrolled mail source to a skill. Every owner-facing query is constrained by agent_id.
 import * as v from "valibot";
-import { audit, redact } from "./audit";
-import { ActivationMode, EmailAddress, isUuid, SourceIdentity, SourceKind } from "./contracts";
+import { audit } from "./audit";
+import { ActivationMode, EmailAddress, isUuid, NormalizedMail, SourceIdentity, SourceKind } from "./contracts";
 import { agentEmailAddress } from "./config";
 import { inTransaction, type Queryable } from "./db";
+import { sha256Hex } from "./digest";
 import { SkillNotFoundError } from "./skills";
 
 export class ActivationError extends Error {
@@ -17,6 +18,11 @@ export class FeedAlreadyEnrolledError extends Error {
   constructor() {
     super("This feed is already enrolled.");
   }
+}
+
+/** The captured test message that a feed is enrolled from is missing, is not this skill's, or names no feed. */
+export class EnrollmentProofError extends Error {
+  override name = "EnrollmentProofError";
 }
 
 export class BindingNotFoundError extends Error {
@@ -212,7 +218,7 @@ export type TriggerBinding = {
   sharedAddress: string;
   sourceIdentity: string;
   sourceKind: SourceKind;
-  /** How the owner proved the feed: for example the captured message it was enrolled from. No mail content. */
+  /** Written by the platform when it enrolled the feed: the captured message that proved it. No mail content. */
   verification: Record<string, unknown>;
   enabled: boolean;
   createdAt: Date;
@@ -247,38 +253,58 @@ function toBinding(row: BindingRow): TriggerBinding {
   };
 }
 
+/**
+ * The code that marks a message as this skill's enrollment test message: `aqd-enroll-` and 24 hex characters derived
+ * from the agent and skill ids. The owner puts it in the subject or text of a message that reaches the shared address
+ * through the feed to enroll, and the dashboard shows it to them. Ingress keeps the mail of an unassigned message that
+ * carries a code of this form, so that it can be enrolled from.
+ */
+export function enrollmentCode(agentId: string, skillId: string): string {
+  return `aqd-enroll-${sha256Hex(`aqd-enroll\n${agentId}\n${skillId}`).slice(0, 24)}`;
+}
+
 export type EnrollBindingInput = {
   agentId: string;
   skillId: string;
-  /** The shared agent address the feed delivers to. */
-  sharedAddress: string;
-  /** `list:<list-id>` or `sender:<address>`. */
-  sourceIdentity: string;
-  sourceKind: SourceKind;
-  verification: Record<string, unknown>;
+  /** The captured test message to enroll from: an unassigned inbound event that carries the skill's enrollment code. */
+  eventId: string;
 };
 
+type CapturedMessageRow = { id: string; shared_address: string; source_identity: string | null; mail: unknown; received_at: Date };
+
 /**
- * Enrolls a mail source for a skill. Enrolling the same source for the same skill again returns the existing
- * binding. A source that any other enabled binding holds is rejected with FeedAlreadyEnrolledError.
+ * Enrolls the feed a captured test message arrived through. The owner never names a feed: the platform enrolls the
+ * identity that ingress authenticated for the message, at the address it was delivered to, so owning a feed means being
+ * able to get a message with the skill's enrollment code through it. The message must be an unassigned event (nobody
+ * has enrolled that feed yet) whose subject or text carries `enrollmentCode(agentId, skillId)`; otherwise
+ * EnrollmentProofError, with one answer for a missing, foreign, or unmarked message. Enrolling the same feed for the
+ * same skill again returns the existing binding. A feed that any other enabled binding holds is rejected with
+ * FeedAlreadyEnrolledError.
  */
 export async function enrollBinding(db: Queryable, input: EnrollBindingInput, actor: string): Promise<TriggerBinding> {
-  const sharedAddress = v.parse(EmailAddress, input.sharedAddress);
-  const sourceIdentity = v.parse(SourceIdentity, input.sourceIdentity);
-  const sourceKind = v.parse(SourceKind, input.sourceKind);
-  if (!sourceIdentity.startsWith(`${sourceKind}:`)) throw new ActivationError(`A ${sourceKind} feed identity must start with "${sourceKind}:".`);
-  const { agentId, skillId } = input;
+  const { agentId, skillId, eventId } = input;
   if (!isUuid(skillId)) throw new SkillNotFoundError();
 
   return inTransaction(db, async (tx) => {
     const skill = await tx.query("select 1 from skills where id = $1 and agent_id = $2 and kind = 'email_triage' for no key update", [skillId, agentId]);
     if (skill.rowCount !== 1) throw new SkillNotFoundError();
+
+    const captured = await capturedTestMessage(tx, agentId, skillId, eventId);
+    const sharedAddress = v.parse(EmailAddress, captured.shared_address);
+    const identity = v.safeParse(SourceIdentity, captured.source_identity);
+    if (!identity.success) {
+      throw new EnrollmentProofError("The test message did not authenticate as a list or a sender, so it does not identify a feed. Check how it was sent and try again.");
+    }
+    const sourceIdentity = identity.output;
+    const sourceKind = sourceIdentity.startsWith("list:") ? "list" : "sender";
+    const verification = { method: "captured_message", eventId: captured.id, receivedAt: captured.received_at.toISOString() };
+
     const { rows } = await tx.query<BindingRow>(
       `insert into trigger_bindings (agent_id, skill_id, shared_address, source_identity, source_kind, verification)
        values ($1, $2, $3, $4, $5, $6::jsonb)
        on conflict (shared_address, source_identity) where enabled do nothing
        returning *`,
-      [agentId, skillId, sharedAddress, sourceIdentity, sourceKind, JSON.stringify(redact(input.verification))],
+      [agentId, skillId, sharedAddress, sourceIdentity, sourceKind, JSON.stringify(verification)],
     );
     if (!rows[0]) {
       const mine = await tx.query<BindingRow>(
@@ -289,9 +315,26 @@ export async function enrollBinding(db: Queryable, input: EnrollBindingInput, ac
       throw new FeedAlreadyEnrolledError();
     }
     const binding = toBinding(rows[0]);
-    await audit(tx, { agentId, actor, operation: "binding.enroll", target: binding.id, detail: { skillId, sourceIdentity, sharedAddress } });
+    await audit(tx, { agentId, actor, operation: "binding.enroll", target: binding.id, detail: { skillId, sourceIdentity, sharedAddress, eventId: captured.id } });
     return binding;
   });
+}
+
+/** The unassigned event `eventId`, provided it carries this skill's enrollment code in its subject or text. */
+async function capturedTestMessage(db: Queryable, agentId: string, skillId: string, eventId: string): Promise<CapturedMessageRow> {
+  const found = isUuid(eventId)
+    ? await db.query<CapturedMessageRow>(
+        "select id, shared_address, source_identity, mail, received_at from inbound_events where id = $1 and status = 'unassigned' and agent_id is null",
+        [eventId],
+      )
+    : undefined;
+  const row = found?.rows[0];
+  const mail = row ? v.safeParse(NormalizedMail, row.mail) : undefined;
+  const code = enrollmentCode(agentId, skillId);
+  if (!row || !mail?.success || !`${mail.output.subject}\n${mail.output.text}`.toLowerCase().includes(code)) {
+    throw new EnrollmentProofError(`No captured test message carries this skill's enrollment code (${code}). Send one through the feed and try again.`);
+  }
+  return row;
 }
 
 /** The skill's bindings, newest first. Disabled ones are history and are listed only on request. */

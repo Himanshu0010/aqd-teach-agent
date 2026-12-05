@@ -669,18 +669,17 @@ test("ActivationInput requires confirmed recipients to go live and bounds the da
   reject(ActivationInput, { mode: "shadow", versionId: uuid1, generation: 5 });
 });
 
-test("SourceIdentity and BindingInput accept list and sender identities or a captured event", () => {
+test("SourceIdentity accepts list and sender identities, and BindingInput only a captured event", () => {
   assert.equal(parse(SourceIdentity, "list:finance.example.com"), "list:finance.example.com");
   assert.equal(parse(SourceIdentity, " Sender:Vendor@Example.com "), "sender:vendor@example.com");
   for (const identity of ["finance.example.com", "list:", "list:has space", "sender:not-an-address", "group:finance", "sender:a@b", `list:${"a".repeat(251)}`]) {
     reject(SourceIdentity, identity);
   }
-  assert.deepEqual(parse(BindingInput, { sourceIdentity: "list:finance.example.com" }), { sourceIdentity: "list:finance.example.com" });
   assert.deepEqual(parse(BindingInput, { eventId: uuid1 }), { eventId: uuid1 });
   reject(BindingInput, {});
+  reject(BindingInput, { sourceIdentity: "list:finance.example.com" }); // An owner cannot name a feed.
   reject(BindingInput, { sourceIdentity: "list:a.example.com", eventId: uuid1 });
   reject(BindingInput, { eventId: "evt" });
-  reject(BindingInput, { sourceIdentity: "nonsense" });
 });
 
 test("AttachSubagentInput requires distinct stages and defaults to every skill", () => {

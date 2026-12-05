@@ -7,6 +7,8 @@ import {
   BindingNotFoundError,
   disableBinding,
   enrollBinding,
+  enrollmentCode,
+  EnrollmentProofError,
   FeedAlreadyEnrolledError,
   getActivation,
   listBindings,
@@ -18,7 +20,7 @@ import {
 import { syncLegacySkills } from "../lib/platform/agents";
 import { SkillNotFoundError } from "../lib/platform/skills";
 import { testDatabaseUrl, withTestSchema } from "./helpers/platform-db";
-import { approveRun, AUDIT, FINANCE, seedApproved, seedReviewedRun } from "./helpers/platform-fixtures";
+import { approveRun, AUDIT, captureTestMessage, FINANCE, seedApproved, seedReviewedRun, type CapturedTestMessage } from "./helpers/platform-fixtures";
 
 const skip = !testDatabaseUrl();
 const SHARED = "agent@agents.example.com";
@@ -46,16 +48,12 @@ const activate = (seed: Pick<Seed, "agent" | "skill" | "version">, overrides: Pa
   ...overrides,
 });
 
-const enroll = (seed: Pick<Seed, "agent" | "skill">, identity = "list:invoices.example.com", extra: Record<string, unknown> = {}) =>
-  ({
-    agentId: seed.agent.id,
-    skillId: seed.skill.id,
-    sharedAddress: SHARED,
-    sourceIdentity: identity,
-    sourceKind: identity.startsWith("sender:") ? "sender" : "list",
-    verification: { method: "identity" },
-    ...extra,
-  }) as never;
+/** Enrollment input for a test message that arrived through `identity`, carrying the skill's enrollment code. */
+const enroll = async (pool: pg.Pool, seed: Pick<Seed, "agent" | "skill">, identity = "list:invoices.example.com", options: CapturedTestMessage = {}) => ({
+  agentId: seed.agent.id,
+  skillId: seed.skill.id,
+  eventId: await captureTestMessage(pool, seed, { sourceIdentity: identity, sharedAddress: SHARED, ...options }),
+});
 
 const auditCount = async (pool: pg.Pool, operation: string) =>
   (await pool.query("select count(*)::int as n from audit_events where operation = $1", [operation])).rows[0].n as number;
@@ -197,7 +195,7 @@ test("a live activation never targets the shared agent address", { skip }, async
     });
     await withSharedAddress(undefined, async () => {
       await setActivation(pool, activate(seed, { mode: "paused" }));
-      await enrollBinding(pool, enroll(seed), "owner:test");
+      await enrollBinding(pool, await enroll(pool, seed), "owner:test");
       await assert.rejects(
         setActivation(pool, activate(seed, { mode: "live", allowedRecipients: [SHARED] })),
         (error) => error instanceof ActivationError && /shared agent address/.test(error.message),
@@ -279,46 +277,126 @@ test("a browser skill cannot be activated", { skip }, async () => {
 // ---------------------------------------------------------------------------------------------------------------
 // Bindings
 
-test("enrollBinding enrolls a feed, normalizes it, redacts the proof, and audits", { skip }, async () => {
+test("enrollmentCode is stable, opaque, and specific to one agent and skill", async () => {
   await withTestSchema(async (pool) => {
-    const seed = await seedApproved(pool);
-    const binding = await enrollBinding(
-      pool,
-      enroll(seed, "  LIST:Invoices.Example.com ", {
-        sharedAddress: " Agent@Agents.Example.com ", verification: { method: "captured_message", eventId: "e1", text: "message text", nested: { body: "x", subject: "Hi" } },
-      }),
-      "owner:test",
-    );
-    assert.equal(binding.agentId, seed.agent.id);
-    assert.equal(binding.skillId, seed.skill.id);
-    assert.equal(binding.sharedAddress, SHARED);
-    assert.equal(binding.sourceIdentity, "list:invoices.example.com");
-    assert.equal(binding.sourceKind, "list");
-    assert.equal(binding.enabled, true);
-    assert.deepEqual(binding.verification, { method: "captured_message", eventId: "e1", nested: { subject: "Hi" } });
-
-    const sender = await enrollBinding(pool, enroll(seed, "sender:Boss@Example.com"), "owner:test");
-    assert.deepEqual([sender.sourceKind, sender.sourceIdentity], ["sender", "sender:boss@example.com"]);
-
-    const events = await pool.query("select target, detail from audit_events where operation = 'binding.enroll' order by created_at");
-    assert.equal(events.rows.length, 2);
-    assert.deepEqual(events.rows[0].detail, { skillId: seed.skill.id, sourceIdentity: "list:invoices.example.com", sharedAddress: SHARED });
+    const first = await seedApproved(pool);
+    const second = await seedApproved(pool, { agent: first.agent, title: "Another skill" });
+    const other = await seedApproved(pool);
+    const code = enrollmentCode(first.agent.id, first.skill.id);
+    assert.match(code, /^aqd-enroll-[0-9a-f]{24}$/);
+    assert.equal(enrollmentCode(first.agent.id, first.skill.id), code);
+    assert.notEqual(enrollmentCode(second.agent.id, second.skill.id), code, "another skill of the same agent");
+    assert.notEqual(enrollmentCode(other.agent.id, other.skill.id), code, "another agent");
+    assert.doesNotMatch(code, new RegExp(first.skill.id.slice(0, 8)), "the ids themselves are not in it");
   });
 });
 
-test("enrollBinding validates the feed and the skill", { skip }, async () => {
+test("enrollBinding enrolls the identity the captured message authenticated as and writes the proof itself", { skip }, async () => {
   await withTestSchema(async (pool) => {
     const seed = await seedApproved(pool);
+    const input = await enroll(pool, seed, "list:invoices.example.com", { sharedAddress: " Agent@Agents.Example.com " });
+    const binding = await enrollBinding(pool, input, "owner:test");
+    assert.equal(binding.agentId, seed.agent.id);
+    assert.equal(binding.skillId, seed.skill.id);
+    assert.equal(binding.sharedAddress, SHARED, "the address the message was delivered to, normalized");
+    assert.equal(binding.sourceIdentity, "list:invoices.example.com");
+    assert.equal(binding.sourceKind, "list");
+    assert.equal(binding.enabled, true);
+    const received = (await pool.query("select received_at from inbound_events where id = $1", [input.eventId])).rows[0].received_at as Date;
+    assert.deepEqual(binding.verification, { method: "captured_message", eventId: input.eventId, receivedAt: received.toISOString() });
+
+    const sender = await enrollBinding(pool, await enroll(pool, seed, "sender:boss@example.com", { codeIn: "text" }), "owner:test");
+    assert.deepEqual([sender.sourceKind, sender.sourceIdentity], ["sender", "sender:boss@example.com"], "the code may be in the text instead of the subject");
+
+    const events = await pool.query("select target, detail from audit_events where operation = 'binding.enroll' order by created_at");
+    assert.equal(events.rows.length, 2);
+    assert.deepEqual(events.rows[0].detail, { skillId: seed.skill.id, sourceIdentity: "list:invoices.example.com", sharedAddress: SHARED, eventId: input.eventId });
+  });
+});
+
+test("an owner cannot claim a feed they cannot get a marked message through", { skip }, async () => {
+  await withTestSchema(async (pool) => {
+    const alice = await seedApproved(pool);
+    const mallory = await seedApproved(pool);
+    const victim = "list:finance.alice-corp.example.com";
+    const unproven = (seed: Pick<Seed, "agent" | "skill">, eventId: string) => ({ agentId: seed.agent.id, skillId: seed.skill.id, eventId });
+
+    // Mallory has no captured message through Alice's feed carrying her code. Nothing she sends names an identity, and
+    // a message that carries somebody else's code, or none, proves nothing.
+    const aliceCapture = await captureTestMessage(pool, alice, { sourceIdentity: victim });
+    const unmarked = await captureTestMessage(pool, mallory, { sourceIdentity: victim, code: null });
+    const malloryMessages: [string, string][] = [
+      ["an event id nobody has", randomUUID()],
+      ["a malformed event id", "not-a-uuid"],
+      ["Alice's captured message", aliceCapture],
+      ["a message without a code", unmarked],
+    ];
+    const answers = new Set<string>();
+    for (const [label, eventId] of malloryMessages) {
+      await assert.rejects(
+        enrollBinding(pool, unproven(mallory, eventId), "owner:mallory"),
+        (error) => {
+          assert.ok(error instanceof EnrollmentProofError, label);
+          assert.doesNotMatch(error.message, new RegExp(alice.agent.id), label);
+          answers.add(error.message);
+          return true;
+        },
+        label,
+      );
+    }
+    assert.equal(answers.size, 1, "a missing, a foreign, and an unmarked message get the same answer");
+    assert.match([...answers][0]!, new RegExp(enrollmentCode(mallory.agent.id, mallory.skill.id)), "the answer tells the owner which code to send");
+    assert.equal((await pool.query("select count(*)::int as n from trigger_bindings")).rows[0].n, 0);
+
+    // Alice proves the feed with her own message, and it is hers: Mallory's later attempt finds it taken, and mail
+    // from the feed resolves to Alice's skill.
+    const binding = await enrollBinding(pool, unproven(alice, aliceCapture), "owner:alice");
+    assert.equal(binding.sourceIdentity, victim);
+    assert.deepEqual(await resolveBinding(pool, SHARED, [victim]), { status: "matched", binding });
+    const lateProof = await captureTestMessage(pool, mallory, { sourceIdentity: victim });
+    await assert.rejects(enrollBinding(pool, unproven(mallory, lateProof), "owner:mallory"), FeedAlreadyEnrolledError);
+
+    // What Mallory can prove is her own feed.
+    const hers = await enrollBinding(pool, await enroll(pool, mallory, "sender:mallory@example.net"), "owner:mallory");
+    assert.equal(hers.sourceIdentity, "sender:mallory@example.net");
+  });
+});
+
+test("enrollBinding accepts only an unassigned message that carries the skill's code and names a feed", { skip }, async () => {
+  await withTestSchema(async (pool) => {
+    const seed = await seedApproved(pool);
+    const sibling = await seedApproved(pool, { agent: seed.agent, title: "Another skill" });
+    const attempt = async (options: CapturedTestMessage, expected: RegExp | typeof EnrollmentProofError) =>
+      assert.rejects(enrollBinding(pool, { agentId: seed.agent.id, skillId: seed.skill.id, eventId: await captureTestMessage(pool, seed, options) }, "owner:test"), expected);
+
+    await attempt({ code: enrollmentCode(sibling.agent.id, sibling.skill.id) }, EnrollmentProofError);
+    await attempt({ status: "contested" }, EnrollmentProofError);
+    await attempt({ status: "rejected" }, EnrollmentProofError);
+    await attempt({ mail: null }, EnrollmentProofError);
+    await attempt({ code: enrollmentCode(seed.agent.id, seed.skill.id).slice(0, -1) }, EnrollmentProofError);
+    await attempt({ sourceIdentity: null }, /did not authenticate as a list or a sender/);
+    await attempt({ sourceIdentity: "not an identity" }, /did not authenticate as a list or a sender/);
+    assert.equal((await pool.query("select count(*)::int as n from trigger_bindings")).rows[0].n, 0);
+
+    const mixedCase = await enrollBinding(pool, { agentId: seed.agent.id, skillId: seed.skill.id, eventId: await captureTestMessage(pool, seed, { code: enrollmentCode(seed.agent.id, seed.skill.id).toUpperCase() }) }, "owner:test");
+    assert.equal(mixedCase.sourceIdentity, "list:invoices.example.com", "a mail client that changes the case of the code does not matter");
+
+    const garbled = await captureTestMessage(pool, seed);
+    await pool.query("update inbound_events set mail = '{\"subject\": 1}'::jsonb where id = $1", [garbled]);
+    await assert.rejects(enrollBinding(pool, { agentId: seed.agent.id, skillId: seed.skill.id, eventId: garbled }, "owner:test"), EnrollmentProofError, "a stored mail that is not a valid mail proves nothing");
+  });
+});
+
+test("enrollBinding requires an email skill of the agent", { skip }, async () => {
+  await withTestSchema(async (pool) => {
+    const seed = await seedApproved(pool);
+    const other = await seedApproved(pool);
     const [legacy] = await syncLegacySkills(pool, seed.agent.id, [{ id: "proc-1", title: "Browser task", goal: "Do it." }]);
-    const bad = (extra: Record<string, unknown>, expected: Parameters<typeof assert.rejects>[1]) => assert.rejects(enrollBinding(pool, enroll(seed, undefined, extra), "owner:test"), expected);
-    await bad({ sourceIdentity: "invoices.example.com" }, /Invalid format/);
-    await bad({ sourceIdentity: "list:" }, /Invalid format/);
-    await bad({ sourceKind: "sender" }, (error) => error instanceof ActivationError && /sender feed identity must start with "sender:"/.test(error.message));
-    await bad({ sourceKind: "mailbox" }, /Invalid type/);
-    await bad({ sharedAddress: "not an address" }, /Invalid email/);
-    await bad({ skillId: legacy!.id }, SkillNotFoundError);
-    await bad({ skillId: "not-a-uuid" }, SkillNotFoundError);
-    await bad({ skillId: randomUUID() }, SkillNotFoundError);
+    const eventId = await captureTestMessage(pool, seed);
+    await assert.rejects(enrollBinding(pool, { agentId: seed.agent.id, skillId: legacy!.id, eventId }, "owner:test"), SkillNotFoundError);
+    await assert.rejects(enrollBinding(pool, { agentId: seed.agent.id, skillId: "not-a-uuid", eventId }, "owner:test"), SkillNotFoundError);
+    await assert.rejects(enrollBinding(pool, { agentId: seed.agent.id, skillId: randomUUID(), eventId }, "owner:test"), SkillNotFoundError);
+    await assert.rejects(enrollBinding(pool, { agentId: other.agent.id, skillId: seed.skill.id, eventId }, "owner:test"), SkillNotFoundError, "another agent's skill");
     assert.equal((await pool.query("select count(*)::int as n from trigger_bindings")).rows[0].n, 0);
   });
 });
@@ -326,8 +404,8 @@ test("enrollBinding validates the feed and the skill", { skip }, async () => {
 test("enrolling the same feed for the same skill again returns the existing binding", { skip }, async () => {
   await withTestSchema(async (pool) => {
     const seed = await seedApproved(pool);
-    const first = await enrollBinding(pool, enroll(seed), "owner:test");
-    const again = await enrollBinding(pool, enroll(seed, "LIST:invoices.example.com"), "owner:test");
+    const first = await enrollBinding(pool, await enroll(pool, seed), "owner:test");
+    const again = await enrollBinding(pool, await enroll(pool, seed, "LIST:invoices.example.com"), "owner:test");
     assert.deepEqual(again, first);
     assert.equal((await pool.query("select count(*)::int as n from trigger_bindings")).rows[0].n, 1);
     assert.equal(await auditCount(pool, "binding.enroll"), 1);
@@ -339,11 +417,11 @@ test("a feed enrolled by anyone else is rejected without saying who has it", { s
     const alice = await seedApproved(pool);
     const bob = await seedApproved(pool);
     const second = await seedApproved(pool, { agent: alice.agent, title: "Another skill" });
-    await enrollBinding(pool, enroll(alice), "owner:alice");
+    await enrollBinding(pool, await enroll(pool, alice), "owner:alice");
 
     for (const [claimant, label] of [[bob, "another agent"], [second, "another skill of the same agent"]] as const) {
       await assert.rejects(
-        enrollBinding(pool, enroll(claimant), "owner:claimant"),
+        enrollBinding(pool, await enroll(pool, claimant), "owner:claimant"),
         (error) => error instanceof FeedAlreadyEnrolledError && error.message === "This feed is already enrolled." && !JSON.stringify(error).includes(alice.agent.id),
         label,
       );
@@ -357,9 +435,9 @@ test("a retired feed can be enrolled again, by anyone", { skip }, async () => {
   await withTestSchema(async (pool) => {
     const alice = await seedApproved(pool);
     const bob = await seedApproved(pool);
-    const original = await enrollBinding(pool, enroll(alice), "owner:alice");
+    const original = await enrollBinding(pool, await enroll(pool, alice), "owner:alice");
     await disableBinding(pool, alice.agent.id, original.id, "owner:alice");
-    const claimed = await enrollBinding(pool, enroll(bob), "owner:bob");
+    const claimed = await enrollBinding(pool, await enroll(pool, bob), "owner:bob");
     assert.equal(claimed.agentId, bob.agent.id);
     assert.notEqual(claimed.id, original.id);
   });
@@ -369,10 +447,10 @@ test("listBindings shows the skill's enabled bindings, history on request, and n
   await withTestSchema(async (pool) => {
     const alice = await seedApproved(pool);
     const bob = await seedApproved(pool);
-    const kept = await enrollBinding(pool, enroll(alice, "list:a.example.com"), "owner:alice");
-    const retired = await enrollBinding(pool, enroll(alice, "list:b.example.com"), "owner:alice");
+    const kept = await enrollBinding(pool, await enroll(pool, alice, "list:a.example.com"), "owner:alice");
+    const retired = await enrollBinding(pool, await enroll(pool, alice, "list:b.example.com"), "owner:alice");
     await disableBinding(pool, alice.agent.id, retired.id, "owner:alice");
-    await enrollBinding(pool, enroll(bob, "list:c.example.com"), "owner:bob");
+    await enrollBinding(pool, await enroll(pool, bob, "list:c.example.com"), "owner:bob");
 
     assert.deepEqual((await listBindings(pool, alice.agent.id, alice.skill.id)).map((binding) => binding.id), [kept.id]);
     assert.deepEqual((await listBindings(pool, alice.agent.id, alice.skill.id, { includeDisabled: true })).map((binding) => binding.id).sort(), [kept.id, retired.id].sort());
@@ -388,7 +466,7 @@ test("retiring a binding pauses a live activation at once and increments its gen
   await withTestSchema(async (pool) => {
     await withSharedAddress(undefined, async () => {
       const seed = await seedApproved(pool);
-      const binding = await enrollBinding(pool, enroll(seed), "owner:test");
+      const binding = await enrollBinding(pool, await enroll(pool, seed), "owner:test");
       const live = await setActivation(pool, activate(seed, { mode: "live", allowedRecipients: ["finance@example.com"] }));
 
       const disabled = await disableBinding(pool, seed.agent.id, binding.id, "owner:ana");
@@ -411,8 +489,8 @@ test("retiring a binding pauses a shadow activation, and leaves a paused or miss
   await withTestSchema(async (pool) => {
     await withSharedAddress(undefined, async () => {
       const seed = await seedApproved(pool);
-      const first = await enrollBinding(pool, enroll(seed, "list:a.example.com"), "owner:test");
-      const second = await enrollBinding(pool, enroll(seed, "list:b.example.com"), "owner:test");
+      const first = await enrollBinding(pool, await enroll(pool, seed, "list:a.example.com"), "owner:test");
+      const second = await enrollBinding(pool, await enroll(pool, seed, "list:b.example.com"), "owner:test");
 
       await disableBinding(pool, seed.agent.id, first.id, "owner:test");
       assert.equal(await getActivation(pool, seed.agent.id, seed.skill.id), null, "no activation is created");
@@ -421,7 +499,7 @@ test("retiring a binding pauses a shadow activation, and leaves a paused or miss
       await disableBinding(pool, seed.agent.id, second.id, "owner:test");
       assert.equal((await getActivation(pool, seed.agent.id, seed.skill.id))!.mode, "paused");
 
-      const third = await enrollBinding(pool, enroll(seed, "list:c.example.com"), "owner:test");
+      const third = await enrollBinding(pool, await enroll(pool, seed, "list:c.example.com"), "owner:test");
       const before = (await getActivation(pool, seed.agent.id, seed.skill.id))!;
       await disableBinding(pool, seed.agent.id, third.id, "owner:test");
       assert.equal((await getActivation(pool, seed.agent.id, seed.skill.id))!.generation, before.generation, "an already paused activation keeps its generation");
@@ -433,7 +511,7 @@ test("disabling a disabled binding changes nothing", { skip }, async () => {
   await withTestSchema(async (pool) => {
     await withSharedAddress(undefined, async () => {
       const seed = await seedApproved(pool);
-      const binding = await enrollBinding(pool, enroll(seed), "owner:test");
+      const binding = await enrollBinding(pool, await enroll(pool, seed), "owner:test");
       await setActivation(pool, activate(seed));
       const first = await disableBinding(pool, seed.agent.id, binding.id, "owner:test");
       await setActivation(pool, activate(seed, { mode: "shadow" }));
@@ -450,7 +528,7 @@ test("one agent cannot disable another agent's binding", { skip }, async () => {
     await withSharedAddress(undefined, async () => {
       const alice = await seedApproved(pool);
       const bob = await seedApproved(pool);
-      const binding = await enrollBinding(pool, enroll(alice), "owner:alice");
+      const binding = await enrollBinding(pool, await enroll(pool, alice), "owner:alice");
       await setActivation(pool, activate(alice, { mode: "live", allowedRecipients: ["finance@example.com"] }));
 
       for (const id of [binding.id, randomUUID(), "not-a-uuid"]) {
@@ -468,7 +546,7 @@ test("one agent cannot disable another agent's binding", { skip }, async () => {
 test("resolveBinding finds the one enabled binding among the verified candidates", { skip }, async () => {
   await withTestSchema(async (pool) => {
     const seed = await seedApproved(pool);
-    const list = await enrollBinding(pool, enroll(seed, "list:invoices.example.com"), "owner:test");
+    const list = await enrollBinding(pool, await enroll(pool, seed, "list:invoices.example.com"), "owner:test");
     assert.deepEqual(await resolveBinding(pool, SHARED, ["list:invoices.example.com"]), { status: "matched", binding: list });
     assert.deepEqual(await resolveBinding(pool, "  AGENT@agents.example.com ", ["sender:someone@example.com", " LIST:Invoices.Example.com "]), { status: "matched", binding: list }, "case and spacing are normalized");
     assert.deepEqual(await resolveBinding(pool, SHARED, ["list:invoices.example.com", "list:invoices.example.com"]), { status: "matched", binding: list }, "a repeated candidate is one candidate");
@@ -478,7 +556,7 @@ test("resolveBinding finds the one enabled binding among the verified candidates
 test("resolveBinding reports none for unknown, wrong-address, empty, and retired feeds", { skip }, async () => {
   await withTestSchema(async (pool) => {
     const seed = await seedApproved(pool);
-    const binding = await enrollBinding(pool, enroll(seed, "list:invoices.example.com"), "owner:test");
+    const binding = await enrollBinding(pool, await enroll(pool, seed, "list:invoices.example.com"), "owner:test");
     assert.deepEqual(await resolveBinding(pool, SHARED, ["list:other.example.com"]), { status: "none" });
     assert.deepEqual(await resolveBinding(pool, "other@agents.example.com", ["list:invoices.example.com"]), { status: "none" });
     assert.deepEqual(await resolveBinding(pool, SHARED, []), { status: "none" });
@@ -491,13 +569,13 @@ test("resolveBinding reports a contest when more than one candidate is enrolled"
   await withTestSchema(async (pool) => {
     const alice = await seedApproved(pool);
     const bob = await seedApproved(pool);
-    await enrollBinding(pool, enroll(alice, "list:invoices.example.com"), "owner:alice");
-    await enrollBinding(pool, enroll(bob, "sender:boss@example.com"), "owner:bob");
+    await enrollBinding(pool, await enroll(pool, alice, "list:invoices.example.com"), "owner:alice");
+    await enrollBinding(pool, await enroll(pool, bob, "sender:boss@example.com"), "owner:bob");
     assert.deepEqual(await resolveBinding(pool, SHARED, ["list:invoices.example.com", "sender:boss@example.com"]), { status: "contested", count: 2 });
 
     const sameSkill = await seedApproved(pool);
-    await enrollBinding(pool, enroll(sameSkill, "list:team.example.com"), "owner:test");
-    await enrollBinding(pool, enroll(sameSkill, "sender:lead@example.com"), "owner:test");
+    await enrollBinding(pool, await enroll(pool, sameSkill, "list:team.example.com"), "owner:test");
+    await enrollBinding(pool, await enroll(pool, sameSkill, "sender:lead@example.com"), "owner:test");
     assert.deepEqual(await resolveBinding(pool, SHARED, ["list:team.example.com", "sender:lead@example.com"]), { status: "contested", count: 2 }, "two bindings, even of one skill, are not exactly one");
   });
 });

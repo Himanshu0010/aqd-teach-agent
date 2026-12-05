@@ -16,7 +16,7 @@ import { evaluate, needsClassification, type PolicyVersion } from "../lib/platfo
 import { getVersion } from "../lib/platform/skills";
 import { fixtures, SHARED_ADDRESS, type MailFixture } from "./fixtures/mail";
 import { testDatabaseUrl, withTestSchema } from "./helpers/platform-db";
-import { FINANCE, seedApproved } from "./helpers/platform-fixtures";
+import { captureTestMessage, FINANCE, seedApproved } from "./helpers/platform-fixtures";
 
 const skip = !testDatabaseUrl();
 const SECRET = "aqd-test-vector-secret-0123456789abcdef";
@@ -128,13 +128,16 @@ test("an admitted message flows from binding resolution through decision and eff
       const { agent, skill, version } = await seedApproved(pool);
       const stranger = await seedApproved(pool);
 
-      // Enroll the senders from captured messages, then activate the approved version live toward Finance.
+      // Enroll the senders from captured test messages (unassigned events carrying the skill's code), then activate the
+      // approved version live toward Finance.
       const sourceIdentities: string[] = [];
       for (const captured of [fixtures.vendorInvoice(), fixtures.bankDetailsChange()]) {
-        const capturedMail = await parseMime(captured.raw, { cfAuthenticationResults: captured.authResults });
-        const sourceIdentity = sourceCandidates(capturedMail, captured.envelope)[0]!;
+        const message = await parseMime(captured.raw, { cfAuthenticationResults: captured.authResults });
+        const sourceIdentity = sourceCandidates(message, captured.envelope)[0]!;
         sourceIdentities.push(sourceIdentity);
-        await enrollBinding(pool, { agentId: agent.id, skillId: skill.id, sharedAddress, sourceIdentity, sourceKind: "sender", verification: { enrolledFrom: "captured" } }, ACTOR);
+        const eventId = await captureTestMessage(pool, { agent, skill }, { message, sourceIdentity, sharedAddress });
+        const binding = await enrollBinding(pool, { agentId: agent.id, skillId: skill.id, eventId }, ACTOR);
+        assert.equal(binding.sourceIdentity, sourceIdentity);
       }
       const activation = await setActivation(pool, { agentId: agent.id, skillId: skill.id, mode: "live", versionId: version.id, allowedRecipients: [FINANCE.address], actor: ACTOR });
 

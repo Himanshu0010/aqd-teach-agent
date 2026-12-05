@@ -522,11 +522,11 @@ export const SourceIdentity = v.pipe(
   v.regex(/^(?:list:[a-z0-9._+@-]{1,250}|sender:[^\s@<>:]+@[^\s@<>:]+\.[^\s@<>:]+)$/),
 );
 
-/** Enroll a feed by identity, or from a captured test message. */
-export const BindingInput = v.union([
-  v.strictObject({ sourceIdentity: SourceIdentity }),
-  v.strictObject({ eventId: Uuid }),
-]);
+/**
+ * Enroll a feed from a captured test message. The owner never names a feed: the platform enrolls the identity that
+ * ingress authenticated for that message, so enrolling needs proof of being able to reach the feed.
+ */
+export const BindingInput = v.strictObject({ eventId: Uuid });
 export type BindingInput = v.InferOutput<typeof BindingInput>;
 
 const SubagentStages = uniqueList(StageName, 4, 1);
