@@ -1,5 +1,6 @@
 // The durable job queue in PostgreSQL. Workers lease jobs with FOR UPDATE SKIP LOCKED, keep a lease alive with a
-// heartbeat, and settle each job exactly once while they still hold the lease.
+// heartbeat, and settle each job exactly once while they still hold the lease. A lease is identified by the job id, the
+// owner, and the attempt number, so a handler left over from an earlier attempt can never act for a later one.
 import { JobKind, parseJobPayload, type JobPayloads, type JobStatus } from "./contracts";
 import type { Queryable } from "./db";
 
@@ -102,8 +103,14 @@ export async function enqueueJob<K extends JobKind>(db: Queryable, input: Enqueu
   return toJob(existing.rows[0]);
 }
 
+/**
+ * Identifies one lease: the job exactly as leaseJobs returned it. Each lease increments `attempts`, so an attempt number
+ * that is no longer the job's current one means the lease was lost, even when the same owner has leased the job again.
+ */
+export type JobLease = Pick<Job, "id" | "leaseOwner" | "attempts">;
+
 export type LeaseJobsInput = {
-  /** Identifies the leasing worker; later heartbeat, complete, and fail calls must present it. */
+  /** Identifies the leasing worker; it is recorded on every job it leases. */
   owner: string;
   /** Only these kinds. Omit for every kind; an empty list leases nothing. */
   kinds?: readonly JobKind[];
@@ -113,8 +120,8 @@ export type LeaseJobsInput = {
 
 /**
  * Leases up to `limit` due jobs: queued jobs whose run_after has passed, and leased jobs whose lease expired (their
- * worker is presumed dead). Concurrent leasers never receive the same job. Each lease increments `attempts`.
- * A job that expired on its final attempt is failed instead of leased again. Handlers of work that is not safe to
+ * worker is presumed dead). Concurrent leasers never receive the same job. Each lease increments `attempts`, and the
+ * returned job is the token heartbeat, completeJob, and failJob require. A job that expired on its final attempt is failed instead of leased again. Handlers of work that is not safe to
  * repeat, such as sends, must reconcile their own state when they receive a job whose earlier lease expired.
  */
 export async function leaseJobs(db: Queryable, input: LeaseJobsInput): Promise<Job[]> {
@@ -154,23 +161,23 @@ export async function leaseJobs(db: Queryable, input: LeaseJobsInput): Promise<J
   return rows.map(toJob);
 }
 
-/** Extends a held lease. False when the lease was lost (the job was cancelled, or leased by another worker). */
-export async function heartbeat(db: Queryable, jobId: string, owner: string, leaseMs: number): Promise<boolean> {
+/** Extends a held lease. False when the lease was lost (the job was cancelled, or leased again, even by the same worker). */
+export async function heartbeat(db: Queryable, lease: JobLease, leaseMs: number): Promise<boolean> {
   assertPositiveInteger("leaseMs", leaseMs);
   const { rowCount } = await db.query(
-    `update jobs set lease_until = now() + $3 * interval '1 millisecond', updated_at = now()
-     where id = $1 and status = 'leased' and lease_owner = $2`,
-    [jobId, owner, leaseMs],
+    `update jobs set lease_until = now() + $4 * interval '1 millisecond', updated_at = now()
+     where id = $1 and status = 'leased' and lease_owner = $2 and attempts = $3`,
+    [lease.id, lease.leaseOwner, lease.attempts, leaseMs],
   );
   return rowCount === 1;
 }
 
 /** Marks a leased job done. False when the lease was lost; the caller must not treat the work as committed then. */
-export async function completeJob(db: Queryable, jobId: string, owner: string): Promise<boolean> {
+export async function completeJob(db: Queryable, lease: JobLease): Promise<boolean> {
   const { rowCount } = await db.query(
     `update jobs set status = 'done', lease_owner = null, lease_until = null, updated_at = now()
-     where id = $1 and status = 'leased' and lease_owner = $2`,
-    [jobId, owner],
+     where id = $1 and status = 'leased' and lease_owner = $2 and attempts = $3`,
+    [lease.id, lease.leaseOwner, lease.attempts],
   );
   return rowCount === 1;
 }
@@ -187,16 +194,16 @@ export type FailJobInput = {
  * Settles a leased job as failed. A retryable failure with attempts left requeues it after the backoff; anything else
  * fails it permanently. Returns the resulting status, or null when the lease was lost.
  */
-export async function failJob(db: Queryable, jobId: string, owner: string, input: FailJobInput): Promise<"queued" | "failed" | null> {
+export async function failJob(db: Queryable, lease: JobLease, input: FailJobInput): Promise<"queued" | "failed" | null> {
   if (!Number.isInteger(input.backoffMs) || input.backoffMs < 0) throw new RangeError("backoffMs must be a non-negative integer.");
   const { rows } = await db.query<{ status: "queued" | "failed" }>(
     `update jobs set
        status = case when $3 and attempts < max_attempts then 'queued' else 'failed' end,
        run_after = case when $3 and attempts < max_attempts then now() + $4 * interval '1 millisecond' else run_after end,
        last_error = $5, lease_owner = null, lease_until = null, updated_at = now()
-     where id = $1 and status = 'leased' and lease_owner = $2
+     where id = $1 and status = 'leased' and lease_owner = $2 and attempts = $6
      returning status`,
-    [jobId, owner, input.retryable, input.backoffMs, input.error.slice(0, MAX_ERROR_LENGTH)],
+    [lease.id, lease.leaseOwner, input.retryable, input.backoffMs, input.error.slice(0, MAX_ERROR_LENGTH), lease.attempts],
   );
   return rows[0]?.status ?? null;
 }

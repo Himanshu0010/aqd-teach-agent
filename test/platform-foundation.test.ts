@@ -186,7 +186,7 @@ test("an admitted message flows from binding resolution through decision and eff
             [effectKey, event.agent_id, event.skill_id, recorded.rows[0]!.id, event.version_id, event.generation, decision.recipient, JSON.stringify(payload), digestOf(payload)],
           );
         }
-        assert.equal(await completeJob(pool, job.id, "foundation-worker"), true);
+        assert.equal(await completeJob(pool, job), true);
         return decision;
       };
 

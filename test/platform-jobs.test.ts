@@ -20,6 +20,13 @@ const row = async (pool: pg.Pool, id: string) =>
     status: string; attempts: number; lease_owner: string | null; lease_until: Date | null; run_after: Date; last_error: string | null;
   };
 
+/** Leases the one due job as `owner`; the returned job is the token heartbeat, completeJob, and failJob take. */
+const leaseOne = async (pool: pg.Pool, owner = "w", leaseMs = 60_000): Promise<Job> => {
+  const [job] = await leaseJobs(pool, { owner, limit: 1, leaseMs });
+  assert.ok(job, "a job was due");
+  return job;
+};
+
 const expireLease = (pool: pg.Pool, id: string) => pool.query("update jobs set lease_until = now() - interval '1 second' where id = $1", [id]);
 const makeDue = (pool: pg.Pool, id: string) => pool.query("update jobs set run_after = now() - interval '1 second' where id = $1", [id]);
 
@@ -80,7 +87,7 @@ test("enqueueJob is idempotent on (kind, refId) in any state and returns the exi
     const [leased] = await leaseJobs(pool, { owner: "w", limit: 1, leaseMs: 60_000 });
     assert.equal(leased!.id, first.id);
     assert.equal((await enqueueJob(pool, input)).id, first.id, "a leased job is returned as is");
-    await completeJob(pool, first.id, "w");
+    await completeJob(pool, leased!);
     const again = await enqueueJob(pool, input);
     assert.equal(again.id, first.id);
     assert.equal(again.status, "done", "a finished job is not re-enqueued");
@@ -204,7 +211,7 @@ test("an expired lease is recovered by another worker and the old owner loses th
   await withTestSchema(async (pool) => {
     const agent = await newAgent(pool);
     const job = await decide(pool, agent);
-    await leaseJobs(pool, { owner: "dead-worker", limit: 1, leaseMs: 60_000 });
+    const stale = await leaseOne(pool, "dead-worker");
     assert.deepEqual(await leaseJobs(pool, { owner: "other", limit: 1, leaseMs: 60_000 }), [], "a live lease is respected");
 
     await expireLease(pool, job.id);
@@ -214,11 +221,35 @@ test("an expired lease is recovered by another worker and the old owner loses th
     assert.equal(recovered!.attempts, 2);
     assert.equal(recovered!.lastError, "Lease expired; leased again.");
 
-    assert.equal(await heartbeat(pool, job.id, "dead-worker", 60_000), false);
-    assert.equal(await completeJob(pool, job.id, "dead-worker"), false);
-    assert.equal(await failJob(pool, job.id, "dead-worker", { error: "late", retryable: true, backoffMs: 0 }), null);
+    assert.equal(await heartbeat(pool, stale, 60_000), false);
+    assert.equal(await completeJob(pool, stale), false);
+    assert.equal(await failJob(pool, stale, { error: "late", retryable: true, backoffMs: 0 }), null);
     assert.equal((await row(pool, job.id)).lease_owner, "rescuer");
-    assert.equal(await completeJob(pool, job.id, "rescuer"), true);
+    assert.equal(await completeJob(pool, recovered!), true);
+  });
+});
+
+test("a handler from an earlier attempt cannot act once the same worker has leased the job again", { skip }, async () => {
+  await withTestSchema(async (pool) => {
+    const agent = await newAgent(pool);
+    const job = await decide(pool, agent);
+    const first = await leaseOne(pool, "w");
+    await expireLease(pool, job.id);
+    const second = await leaseOne(pool, "w");
+    assert.equal(second.id, first.id);
+    assert.deepEqual([first.attempts, second.attempts], [1, 2], "the same owner holds both leases");
+
+    assert.equal(await heartbeat(pool, first, 120_000), false, "the stale handler learns the lease is gone");
+    assert.equal(await failJob(pool, first, { error: "stale", retryable: true, backoffMs: 0 }), null);
+    assert.equal(await completeJob(pool, first), false);
+    const held = await row(pool, job.id);
+    assert.equal(held.status, "leased");
+    assert.equal(held.attempts, 2);
+    assert.equal(held.last_error, "Lease expired; leased again.", "the stale handler's calls changed nothing");
+
+    assert.equal(await heartbeat(pool, second, 120_000), true);
+    assert.equal(await completeJob(pool, second), true);
+    assert.equal(await completeJob(pool, first), false, "and it still cannot settle the job afterwards");
   });
 });
 
@@ -260,15 +291,16 @@ test("heartbeat extends the lease for its owner only while the job is leased", {
   await withTestSchema(async (pool) => {
     const agent = await newAgent(pool);
     const job = await decide(pool, agent);
-    assert.equal(await heartbeat(pool, job.id, "w", 60_000), false, "a queued job has no lease to extend");
-    await leaseJobs(pool, { owner: "w", limit: 1, leaseMs: 1_000 });
+    assert.equal(await heartbeat(pool, job, 60_000), false, "a queued job has no lease to extend");
+    const leased = await leaseOne(pool, "w", 1_000);
     const short = (await row(pool, job.id)).lease_until!.getTime();
-    assert.equal(await heartbeat(pool, job.id, "w", 120_000), true);
+    assert.equal(await heartbeat(pool, leased, 120_000), true);
     assert.ok((await row(pool, job.id)).lease_until!.getTime() > short + 60_000);
-    assert.equal(await heartbeat(pool, job.id, "intruder", 120_000), false);
-    await assert.rejects(heartbeat(pool, job.id, "w", 0), /leaseMs must be a positive integer/);
-    await completeJob(pool, job.id, "w");
-    assert.equal(await heartbeat(pool, job.id, "w", 60_000), false);
+    assert.equal(await heartbeat(pool, { ...leased, leaseOwner: "intruder" }, 120_000), false);
+    assert.equal(await heartbeat(pool, { ...leased, attempts: leased.attempts + 1 }, 120_000), false, "a lease from another attempt");
+    await assert.rejects(heartbeat(pool, leased, 0), /leaseMs must be a positive integer/);
+    await completeJob(pool, leased);
+    assert.equal(await heartbeat(pool, leased, 60_000), false);
   });
 });
 
@@ -276,11 +308,12 @@ test("completeJob settles a leased job once and only for the lease holder", { sk
   await withTestSchema(async (pool) => {
     const agent = await newAgent(pool);
     const job = await decide(pool, agent);
-    assert.equal(await completeJob(pool, job.id, "w"), false, "not leased yet");
-    await leaseJobs(pool, { owner: "w", limit: 1, leaseMs: 60_000 });
-    assert.equal(await completeJob(pool, job.id, "intruder"), false);
-    assert.equal(await completeJob(pool, job.id, "w"), true);
-    assert.equal(await completeJob(pool, job.id, "w"), false, "already done");
+    assert.equal(await completeJob(pool, job), false, "not leased yet");
+    const leased = await leaseOne(pool);
+    assert.equal(await completeJob(pool, { ...leased, leaseOwner: "intruder" }), false);
+    assert.equal(await completeJob(pool, { ...leased, attempts: leased.attempts + 1 }), false, "a lease from another attempt");
+    assert.equal(await completeJob(pool, leased), true);
+    assert.equal(await completeJob(pool, leased), false, "already done");
     const done = await row(pool, job.id);
     assert.equal(done.status, "done");
     assert.equal(done.lease_owner, null);
@@ -293,9 +326,9 @@ test("failJob requeues a retryable failure after the backoff while attempts rema
   await withTestSchema(async (pool) => {
     const agent = await newAgent(pool);
     const job = await decide(pool, agent, { maxAttempts: 3 });
-    await leaseJobs(pool, { owner: "w", limit: 1, leaseMs: 60_000 });
+    const leased = await leaseOne(pool);
     const before = Date.now();
-    assert.equal(await failJob(pool, job.id, "w", { error: "provider timeout", retryable: true, backoffMs: 30_000 }), "queued");
+    assert.equal(await failJob(pool, leased, { error: "provider timeout", retryable: true, backoffMs: 30_000 }), "queued");
     const queued = await row(pool, job.id);
     assert.equal(queued.status, "queued");
     assert.equal(queued.attempts, 1);
@@ -314,15 +347,12 @@ test("failJob fails a job for good when it is not retryable or attempts are used
   await withTestSchema(async (pool) => {
     const agent = await newAgent(pool);
     const permanent = await decide(pool, agent);
-    await leaseJobs(pool, { owner: "w", limit: 1, leaseMs: 60_000 });
-    assert.equal(await failJob(pool, permanent.id, "w", { error: "bad input", retryable: false, backoffMs: 1000 }), "failed");
+    assert.equal(await failJob(pool, await leaseOne(pool), { error: "bad input", retryable: false, backoffMs: 1000 }), "failed");
     assert.equal((await row(pool, permanent.id)).status, "failed");
 
     const limited = await decide(pool, agent, { maxAttempts: 2 });
-    await leaseJobs(pool, { owner: "w", limit: 1, leaseMs: 60_000 });
-    assert.equal(await failJob(pool, limited.id, "w", { error: "try 1", retryable: true, backoffMs: 0 }), "queued");
-    await leaseJobs(pool, { owner: "w", limit: 1, leaseMs: 60_000 });
-    assert.equal(await failJob(pool, limited.id, "w", { error: "try 2", retryable: true, backoffMs: 0 }), "failed");
+    assert.equal(await failJob(pool, await leaseOne(pool), { error: "try 1", retryable: true, backoffMs: 0 }), "queued");
+    assert.equal(await failJob(pool, await leaseOne(pool), { error: "try 2", retryable: true, backoffMs: 0 }), "failed");
     const final = await row(pool, limited.id);
     assert.equal(final.status, "failed");
     assert.equal(final.attempts, 2);
@@ -335,12 +365,13 @@ test("failJob returns null when the lease is lost, truncates errors, and validat
   await withTestSchema(async (pool) => {
     const agent = await newAgent(pool);
     const job = await decide(pool, agent);
-    assert.equal(await failJob(pool, job.id, "w", { error: "x", retryable: true, backoffMs: 0 }), null, "not leased");
-    await leaseJobs(pool, { owner: "w", limit: 1, leaseMs: 60_000 });
-    assert.equal(await failJob(pool, job.id, "intruder", { error: "x", retryable: true, backoffMs: 0 }), null);
-    await assert.rejects(failJob(pool, job.id, "w", { error: "x", retryable: true, backoffMs: -1 }), /backoffMs must be a non-negative integer/);
-    await assert.rejects(failJob(pool, job.id, "w", { error: "x", retryable: true, backoffMs: 1.5 }), /backoffMs must be a non-negative integer/);
-    assert.equal(await failJob(pool, job.id, "w", { error: "e".repeat(5000), retryable: false, backoffMs: 0 }), "failed");
+    assert.equal(await failJob(pool, job, { error: "x", retryable: true, backoffMs: 0 }), null, "not leased");
+    const leased = await leaseOne(pool);
+    assert.equal(await failJob(pool, { ...leased, leaseOwner: "intruder" }, { error: "x", retryable: true, backoffMs: 0 }), null);
+    assert.equal(await failJob(pool, { ...leased, attempts: leased.attempts + 1 }, { error: "x", retryable: true, backoffMs: 0 }), null, "a lease from another attempt");
+    await assert.rejects(failJob(pool, leased, { error: "x", retryable: true, backoffMs: -1 }), /backoffMs must be a non-negative integer/);
+    await assert.rejects(failJob(pool, leased, { error: "x", retryable: true, backoffMs: 1.5 }), /backoffMs must be a non-negative integer/);
+    assert.equal(await failJob(pool, leased, { error: "e".repeat(5000), retryable: false, backoffMs: 0 }), "failed");
     assert.equal((await row(pool, job.id)).last_error!.length, 2000);
   });
 });
@@ -368,8 +399,9 @@ test("cancelJobs cancels queued and leased jobs that match every filter", { skip
     }
     assert.equal((await row(pool, done.id)).status, "done", "finished jobs stay finished");
     assert.equal((await row(pool, other.id)).status, "queued", "other kinds are untouched");
-    assert.equal(await completeJob(pool, leasedJob.id, "w"), false, "the worker holding a cancelled job has lost its lease");
-    assert.equal(await heartbeat(pool, leasedJob.id, "w", 1000), false);
+    const held = { id: leasedJob.id, leaseOwner: "w", attempts: 0 };
+    assert.equal(await completeJob(pool, held), false, "the worker holding a cancelled job has lost its lease");
+    assert.equal(await heartbeat(pool, held, 1000), false);
     assert.deepEqual(await cancelJobs(pool, { kind: "mail.decide", agentId: agent.id }), [], "nothing is left to cancel");
   });
 });

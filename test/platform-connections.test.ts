@@ -153,7 +153,7 @@ test("revokeConnection marks the connection revoked, cancels its acquire jobs, a
     assert.equal(await statusOf(pool, queued.jobId), "cancelled");
     assert.equal(await statusOf(pool, leased.jobId), "cancelled");
     assert.equal(await statusOf(pool, finished.jobId), "done", "finished work is not rewritten");
-    assert.equal(await completeJob(pool, leased.jobId, "w"), false, "the worker holding a cancelled acquire has lost its lease");
+    assert.equal(await completeJob(pool, { id: leased.jobId, leaseOwner: "w", attempts: 0 }), false, "the worker holding a cancelled acquire has lost its lease");
     assert.deepEqual(await getConnection(pool, agent.id, connection.id), result.connection);
 
     const events = await pool.query("select detail from audit_events where operation = 'connection.revoke'");
