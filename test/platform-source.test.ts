@@ -14,7 +14,7 @@ import {
   normalizeMessageId,
   sourceCandidates,
 } from "../lib/platform/mail/source";
-import { buildMessage, fixtures, normalizedMail, SHARED_ADDRESS, type MailFixture } from "./fixtures/mail";
+import { buildMessage, cloudflareAuthResults, fixtures, normalizedMail, SHARED_ADDRESS, type MailFixture } from "./fixtures/mail";
 
 const ENVELOPE = { from: "billing@vendor.example.com", to: SHARED_ADDRESS };
 /** A sender no authentication result in these tests covers, so only list candidates can appear. */
@@ -30,6 +30,8 @@ const auth = (overrides: Partial<AuthResults> = {}): AuthResults => ({
 const pass = (domain: string | null) => ({ result: "pass", domain });
 
 const baseMail = normalizedMail;
+/** A relay whose signature the operator says covers List-Id; list identities need one. */
+const TRUSTED_RELAY = { trustedRelayDomains: ["example.org"] };
 
 const parseFixture = (fixture: MailFixture) => parseMime(fixture.raw, { cfAuthenticationResults: fixture.authResults });
 
@@ -60,9 +62,11 @@ test("an authenticated vendor invoice offers the sender's address once", async (
   assert.deepEqual(sourceCandidates(await parseFixture(fixture), fixture.envelope), ["sender:billing@vendor.example.com"]);
 });
 
-test("a Google Group delivery offers the list first, then the senders its authentication supports", async () => {
+test("a Google Group delivery offers the group's senders, and its list too once its domain is a trusted relay", async () => {
   const fixture = fixtures.googleGroupDelivery();
-  assert.deepEqual(sourceCandidates(await parseFixture(fixture), fixture.envelope), [
+  const mail = await parseFixture(fixture);
+  assert.deepEqual(sourceCandidates(mail, fixture.envelope), ["sender:finance-team@example.org", "sender:finance-team+bncbcexample@example.org"]);
+  assert.deepEqual(sourceCandidates(mail, fixture.envelope, { trustedRelayDomains: ["example.org"] }), [
     "list:finance-team.example.org",
     "sender:finance-team@example.org",
     "sender:finance-team+bncbcexample@example.org",
@@ -76,20 +80,51 @@ test("the shared address is never offered as a source, so the agent's own mail i
   assert.deepEqual(sourceCandidates(mail, { from: SHARED_ADDRESS, to: SHARED_ADDRESS }), []);
 });
 
-test("a list is offered only when a DKIM pass covers the list's own domain", () => {
-  const listed = (dkim: AuthResults["dkim"], listId = "<finance-team.example.org>") =>
-    sourceCandidates(baseMail({ headers: { "list-id": listId }, from: { address: STRANGER, name: "" }, authResults: auth({ dkim }) }), { from: "", to: SHARED_ADDRESS });
+test("a DKIM pass for the list's own domain offers no list, since that signature need not cover List-Id", () => {
+  const listed = (dkim: AuthResults["dkim"], options?: Parameters<typeof sourceCandidates>[2]) =>
+    sourceCandidates(
+      baseMail({ headers: { "list-id": "<finance-team.example.org>" }, from: { address: STRANGER, name: "" }, authResults: auth({ dkim }) }),
+      { from: "", to: SHARED_ADDRESS },
+      options,
+    );
+  for (const dkim of [[pass("finance-team.example.org")], [pass("example.org")], [pass("example.net"), pass("example.org")]]) {
+    assert.deepEqual(listed(dkim), [], JSON.stringify(dkim));
+  }
+  // Only a domain the operator named as covering List-Id counts, and only on a passing signature from it.
+  const relay = { trustedRelayDomains: ["example.org"] };
+  assert.deepEqual(listed([pass("example.org")], relay), ["list:finance-team.example.org"]);
+  assert.deepEqual(listed([pass("example.net"), pass("example.org")], relay), ["list:finance-team.example.org"]);
+  assert.deepEqual(listed([pass("evilexample.org")], relay), [], "a lookalike suffix is not the relay");
+  assert.deepEqual(listed([pass("org")], relay), [], "a parent of the relay is not the relay");
+  assert.deepEqual(listed([{ result: "fail", domain: "example.org" }], relay), []);
+  assert.deepEqual(listed([{ result: "neutral", domain: "example.org" }], relay), []);
+  assert.deepEqual(listed([pass(null)], relay), []);
+  assert.deepEqual(listed([], relay), []);
+});
 
-  assert.deepEqual(listed([pass("finance-team.example.org")]), ["list:finance-team.example.org"]);
-  assert.deepEqual(listed([pass("example.org")]), ["list:finance-team.example.org"]);
-  assert.deepEqual(listed([pass("example.net"), pass("example.org")]), ["list:finance-team.example.org"]);
-  assert.deepEqual(listed([pass("sub.finance-team.example.org")]), [], "a child domain cannot vouch for its parent's list");
-  assert.deepEqual(listed([pass("evilexample.org")]), [], "a lookalike suffix is not a parent");
-  assert.deepEqual(listed([pass("example.net")]), []);
-  assert.deepEqual(listed([{ result: "fail", domain: "example.org" }]), []);
-  assert.deepEqual(listed([{ result: "neutral", domain: "example.org" }]), []);
-  assert.deepEqual(listed([pass(null)]), []);
-  assert.deepEqual(listed([]), []);
+test("a replayed signed message cannot be given a list identity by adding a List-Id", async () => {
+  // The attacker re-sends a message the victim domain signed, with a List-Id added; the signature still verifies.
+  const raw = buildMessage({
+    headers: [
+      ["List-Id", "Finance <finance.victim.example.com>"],
+      ["From", "Newsletter <newsletter@victim.example.com>"],
+      ["Subject", "Our monthly newsletter"],
+      ["Message-ID", "<news-1@victim.example.com>"],
+    ],
+    body: "Read all about it, a perfectly ordinary newsletter body.",
+  });
+  const verdicts = cloudflareAuthResults({
+    dkim: [{ domain: "victim.example.com" }],
+    spf: { domain: "attacker.example.net", result: "fail" },
+    dmarc: { domain: "victim.example.com" },
+  });
+  const mail = await parseMime(raw, { cfAuthenticationResults: verdicts });
+  assert.equal(mail.headers["list-id"], "Finance <finance.victim.example.com>");
+  assert.deepEqual(sourceCandidates(mail, { from: "bounce@attacker.example.net", to: SHARED_ADDRESS }), ["sender:newsletter@victim.example.com"]);
+  assert.deepEqual(
+    sourceCandidates(mail, { from: "bounce@attacker.example.net", to: SHARED_ADDRESS }, { trustedRelayDomains: ["relay.example.net"] }),
+    ["sender:newsletter@victim.example.com"],
+  );
 });
 
 test("a trusted relay domain vouches for a list it does not own, and only that relay and its subdomains", () => {
@@ -115,6 +150,7 @@ test("a List-Id is read from the forms real lists use", () => {
         authResults: auth({ dkim: [pass("example.org")] }),
       }),
       { from: "", to: SHARED_ADDRESS },
+      TRUSTED_RELAY,
     );
   const offered = ["list:finance-team.example.org"];
   assert.deepEqual(listFor("<finance-team.example.org>"), offered);
@@ -133,6 +169,7 @@ test("a List-Id that is absent, ambiguous, or not a dotted name offers no list",
     sourceCandidates(
       baseMail({ headers: { "list-id": header }, from: { address: STRANGER, name: "" }, authResults: auth({ dkim: [pass("example.org")] }) }),
       { from: "", to: SHARED_ADDRESS },
+      TRUSTED_RELAY,
     );
   for (const header of [
     "<finance-team.example.org>, <other.example.org>",
@@ -152,11 +189,12 @@ test("a List-Id that is absent, ambiguous, or not a dotted name offers no list",
   ]) {
     assert.deepEqual(listFor(header), [], JSON.stringify(header));
   }
-  assert.deepEqual(sourceCandidates(baseMail({ authResults: auth({ dkim: [pass("example.org")] }), from: { address: STRANGER, name: "" } }), { from: "", to: SHARED_ADDRESS }), []);
+  assert.deepEqual(sourceCandidates(baseMail({ authResults: auth({ dkim: [pass("example.org")] }), from: { address: STRANGER, name: "" } }), { from: "", to: SHARED_ADDRESS }, TRUSTED_RELAY), []);
 });
 
 test("a sender is offered only for a DKIM pass aligned with the From domain", () => {
-  const sender = (from: string, dkim: AuthResults["dkim"]) => sourceCandidates(baseMail({ from: { address: from, name: "" }, authResults: auth({ dkim }) }), { from: "", to: SHARED_ADDRESS });
+  const sender = (from: string, dkim: AuthResults["dkim"]) =>
+    sourceCandidates(baseMail({ from: { address: from, name: "" }, authResults: auth({ dkim, dmarc: pass(domainOf(from.toLowerCase())) }) }), { from: "", to: SHARED_ADDRESS });
   assert.deepEqual(sender("bob@vendor.example.com", [pass("vendor.example.com")]), ["sender:bob@vendor.example.com"]);
   assert.deepEqual(sender("Bob@Vendor.Example.COM", [pass("vendor.example.com")]), ["sender:bob@vendor.example.com"]);
   assert.deepEqual(sender("bob@mail.vendor.example.com", [pass("vendor.example.com")]), ["sender:bob@mail.vendor.example.com"], "signing domain is a parent of the From domain");
@@ -166,6 +204,37 @@ test("a sender is offered only for a DKIM pass aligned with the From domain", ()
   assert.deepEqual(sender("bob@vendor.example.com", [{ result: "fail", domain: "vendor.example.com" }]), []);
   assert.deepEqual(sender("", [pass("vendor.example.com")]), []);
   assert.deepEqual(sender("bob@vendor.example.com", []), []);
+});
+
+test("a sender is offered only when DMARC passed for the From domain the message carries", () => {
+  const sender = (dmarc: AuthResults["dmarc"], from = "bob@vendor.example.com") =>
+    sourceCandidates(baseMail({ from: { address: from, name: "" }, authResults: auth({ dkim: [pass("vendor.example.com")], dmarc }) }), { from: "", to: SHARED_ADDRESS });
+  assert.deepEqual(sender(pass("vendor.example.com")), ["sender:bob@vendor.example.com"]);
+  assert.deepEqual(sender(pass("mail.vendor.example.com"), "bob@mail.vendor.example.com"), ["sender:bob@mail.vendor.example.com"]);
+  assert.deepEqual(sender({ result: "fail", domain: "vendor.example.com" }), [], "a failing DMARC verdict outweighs a DKIM pass");
+  assert.deepEqual(sender({ result: "none", domain: "vendor.example.com" }), []);
+  assert.deepEqual(sender({ result: "temperror", domain: "vendor.example.com" }), []);
+  assert.deepEqual(sender(null), [], "no DMARC verdict, no sender identity");
+  assert.deepEqual(sender(pass(null)), [], "a verdict that names no domain cannot be tied to the From header");
+  assert.deepEqual(sender(pass("other.example.net")), [], "a verdict for another From domain says nothing about this one");
+  assert.deepEqual(sender(pass("vendor.example.com"), "bob@mail.vendor.example.com"), [], "a verdict for the parent domain is not the From domain");
+});
+
+test("a message with an ambiguous From gets no sender identity, even when every check passed", async () => {
+  // A signature covers the bottom-most From header, so a replayer can add another above it; DKIM still verifies.
+  const verdicts = cloudflareAuthResults({ dkim: [{ domain: "victim.example.com" }], dmarc: { domain: "victim.example.com" } });
+  for (const headers of [
+    [["From", "CEO <ceo@victim.example.com>"], ["From", "Notify <notify@victim.example.com>"]],
+    [["From", "ceo@victim.example.com, notify@victim.example.com"]],
+  ] as [string, string][][]) {
+    const raw = buildMessage({ headers: [...headers, ["Subject", "Urgent"], ["Message-ID", "<m1@victim.example.com>"]], body: "Please wire the funds today, this is urgent." });
+    const mail = await parseMime(raw, { cfAuthenticationResults: verdicts });
+    assert.equal(mail.malformed, true);
+    assert.deepEqual(sourceCandidates(mail, { from: "bounce@attacker.example.net", to: SHARED_ADDRESS }), []);
+  }
+  // The same message with one From header is attributed.
+  const single = buildMessage({ headers: [["From", "CEO <ceo@victim.example.com>"], ["Subject", "Urgent"], ["Message-ID", "<m1@victim.example.com>"]], body: "Please wire the funds today, this is urgent." });
+  assert.deepEqual(sourceCandidates(await parseMime(single, { cfAuthenticationResults: verdicts }), { from: "", to: SHARED_ADDRESS }), ["sender:ceo@victim.example.com"]);
 });
 
 test("a sender is offered for an SPF pass on the envelope sender's domain, under the envelope address", () => {
@@ -184,14 +253,17 @@ test("a sender is offered for an SPF pass on the envelope sender's domain, under
 test("DKIM and SPF can offer different senders, From first, and the same sender only once", () => {
   const mail = baseMail({
     from: { address: "alice@vendor.example.com", name: "" },
-    authResults: auth({ dkim: [pass("vendor.example.com")], spf: pass("bounce.example.net") }),
+    authResults: auth({ dkim: [pass("vendor.example.com")], spf: pass("bounce.example.net"), dmarc: pass("vendor.example.com") }),
   });
   assert.deepEqual(sourceCandidates(mail, { from: "bounce@bounce.example.net", to: SHARED_ADDRESS }), [
     "sender:alice@vendor.example.com",
     "sender:bounce@bounce.example.net",
   ]);
   assert.deepEqual(
-    sourceCandidates({ ...mail, authResults: auth({ dkim: [pass("vendor.example.com")], spf: pass("vendor.example.com") }) }, { from: "alice@vendor.example.com", to: SHARED_ADDRESS }),
+    sourceCandidates(
+      { ...mail, authResults: auth({ dkim: [pass("vendor.example.com")], spf: pass("vendor.example.com"), dmarc: pass("vendor.example.com") }) },
+      { from: "alice@vendor.example.com", to: SHARED_ADDRESS },
+    ),
     ["sender:alice@vendor.example.com"],
   );
 });
@@ -209,7 +281,7 @@ test("failing authentication never yields an identity", () => {
 });
 
 test("only authentication results from a trusted issuer are believed", () => {
-  const mail = (issuer: string | null) => baseMail({ authResults: auth({ dkim: [pass("vendor.example.com")], issuer }) });
+  const mail = (issuer: string | null) => baseMail({ authResults: auth({ dkim: [pass("vendor.example.com")], dmarc: pass("vendor.example.com"), issuer }) });
   assert.deepEqual(sourceCandidates(mail("mx.cloudflare.net"), ENVELOPE), ["sender:billing@vendor.example.com"]);
   assert.deepEqual(sourceCandidates(mail("mx.attacker.example.net"), ENVELOPE), []);
   assert.deepEqual(sourceCandidates(mail(null), ENVELOPE), []);

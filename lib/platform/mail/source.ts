@@ -10,8 +10,10 @@ export const DEFAULT_TRUSTED_ISSUERS: readonly string[] = ["mx.cloudflare.net"];
 
 export type SourceOptions = {
   /**
-   * Domains of a mail relay trusted to set `List-Id` truthfully, such as `googlegroups.com`. A DKIM pass from one of
-   * them (or a subdomain) attributes the `List-Id` even when the list's own domain did not sign. Empty by default.
+   * Domains of a list server or mail relay whose DKIM signature is known to cover the `List-Id` header, such as
+   * `googlegroups.com`. Only a DKIM pass from one of them (or a subdomain) attributes a `List-Id`. Empty by default,
+   * which offers no list identity: a pass says some headers were signed, not that `List-Id` was one of them, and a
+   * signed message can be replayed with a `List-Id` of the replayer's choosing.
    */
   trustedRelayDomains?: readonly string[];
   /** Authentication-Results issuers whose verdicts are believed. Defaults to Cloudflare's. */
@@ -29,10 +31,13 @@ export type Envelope = {
  * The identities a delivery may be enrolled under, best first. Only authentication results from a trusted issuer count,
  * so a message cannot vouch for itself, and an identity is offered only when a check passed:
  *
- * - `list:<list-id>` when there is exactly one `List-Id` and a DKIM pass for the list's own domain (or a parent of it),
- *   or for a trusted relay domain.
- * - `sender:<From address>` when a DKIM pass is aligned with the From domain: the signing domain is the From domain or a
- *   parent of it.
+ * - `list:<list-id>` when there is exactly one `List-Id` and a DKIM pass for a trusted relay domain (see SourceOptions).
+ *   A DKIM pass for the list's own domain is not enough: nothing in the verified results says the signature covers
+ *   `List-Id`.
+ * - `sender:<From address>` when a DKIM pass is aligned with the From domain (the signing domain is the From domain or
+ *   a parent of it) and DMARC passed for that same From domain. The DMARC verdict ties the DKIM pass to the From header
+ *   that was read: a message with a second From header, or a replayed one, does not get one. A message with no single
+ *   From mailbox has an empty `from.address` and so no sender identity from it.
  * - `sender:<envelope sender>` when SPF passed for the envelope sender's domain.
  *
  * The shared address is never offered as a source. Every identity returned satisfies the `SourceIdentity` schema.
@@ -50,14 +55,20 @@ export function sourceCandidates(mail: NormalizedMail, envelope: Envelope, optio
   };
 
   const listId = parseListId(mail.headers["list-id"]);
-  if (listId !== null && dkimDomains.some((domain) => isSameOrParentDomain(domain, listId) || relays.some((relay) => isSameOrParentDomain(relay, domain)))) {
+  if (listId !== null && dkimDomains.some((domain) => relays.some((relay) => isSameOrParentDomain(relay, domain)))) {
     offer(`list:${listId}`);
   }
 
   const shared = envelope.to.trim().toLowerCase();
   const fromAddress = mail.from.address.trim().toLowerCase();
   const fromDomain = domainOf(fromAddress);
-  if (fromDomain !== null && fromAddress !== shared && dkimDomains.some((domain) => isSameOrParentDomain(domain, fromDomain))) {
+  if (
+    fromDomain !== null &&
+    fromAddress !== shared &&
+    dkimDomains.some((domain) => isSameOrParentDomain(domain, fromDomain)) &&
+    auth.dmarc?.result === "pass" &&
+    auth.dmarc.domain === fromDomain
+  ) {
     offer(`sender:${fromAddress}`);
   }
 
@@ -90,7 +101,7 @@ function parseListId(value: string | undefined): string | null {
   const withoutPhrases = value.replace(/"(?:[^"\\]|\\.)*"/g, " ").replace(/\([^()]*\)/g, " ");
   const bracketed = [...withoutPhrases.matchAll(/<([^<>]*)>/g)];
   let id: string;
-  if (bracketed.length === 1) id = bracketed[0][1];
+  if (bracketed.length === 1 && !/[<>]/.test(withoutPhrases.replace(bracketed[0][0], ""))) id = bracketed[0][1];
   else if (bracketed.length === 0 && /^\S+$/.test(withoutPhrases.trim())) id = withoutPhrases.trim();
   else return null;
   id = id.trim().toLowerCase();
