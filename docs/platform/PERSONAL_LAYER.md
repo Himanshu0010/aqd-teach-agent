@@ -269,7 +269,7 @@ lib/platform/owner/
                    one secret can uncover another). A card is searched for among the digit groups, not judged as a whole run, so an
                    expiry beside it (`4111 1111 1111 1111 12/26`) or a short number before it does not hide it. Ported from clerk
                    src/memory and src/summary/text.ts; every pattern is linear.
-  own-words.ts     ownWordsCheck(db, agentId, text, {turnId?, phone?}) → 'ok' | 'pending' (and ownWordsChecker, which reads
+  own-words.ts     ownWordsCheck(db, agentId, text, {turnId?, phone?, shownOnly?}) → 'ok' | 'pending' (and ownWordsChecker, which reads
                    the turns once for a batch): an email, link or phone number in `text` that does not appear in the owner's
                    own words (owner_text of OWN_WORDS_KINDS turns after forgot_at, the account phone, the verified notify
                    email) makes it pending; so does copying two or more four-word phrases from the turn's context_text that
@@ -728,6 +728,6 @@ PR A registers both stages everywhere the shared stage registries list them, so 
   - **Sweeps**: `sweep()` in the same file.
   - **Stages**: nothing to add. `StageName`, `PLATFORM_AGENT_NAMES`, `STAGE_PARTS`, `RESULT_TOOLS`, `PLATFORM_AGENTS`, the budgets and the `memoryReview` and `ownerSummary` runner methods are registered; a PR replaces the placeholder instructions in its agent file and calls the runner method from its handler.
   - **Commands**: `registerOwnerCommand` at the bottom of the PR's own module, which `lib/whatsapp/server.ts` imports.
-  - **Review hook**: the body of `afterOwnerTurn` in `lib/platform/owner/turns.ts`.
+  - **Review hook**: the body of `afterOwnerTurn` in `lib/platform/owner/turns.ts`. It runs after the turn's savepoint is released, so when it is given a client inside a transaction it takes a savepoint of its own: a failed enqueue must not leave the owner's transaction aborted.
   - **Tab**: one entry in `AgentHome.tsx` (`AgentTab`, the `tabs` list, and the panel).
   - **Retention**: `purgeExpiredOwnerData` in `lib/platform/retention.ts`.
