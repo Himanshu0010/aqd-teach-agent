@@ -18,8 +18,23 @@ export type WhatsAppMessenger = {
   reply(target: MessageTarget, text: string, deliveryId?: string): Promise<string | undefined>;
 };
 
-export type WhatsAppSkillSummary = { id: string; title: string; goal: string };
+/**
+ * What kind of skill a catalog entry is. A browser skill is recorded with Steel and can be started over WhatsApp. An
+ * email skill belongs to a personal agent and handles mail on its own from the inbox, so WhatsApp can only report its
+ * status. Omitted means `browser`: entries for browser skills are exactly what they were before email skills existed.
+ */
+export type WhatsAppSkillKind = "browser" | "email";
+
+export type WhatsAppSkillSummary = {
+  id: string;
+  title: string;
+  goal: string;
+  kind?: WhatsAppSkillKind;
+  /** A one-line status, set for email skills (mode, version, recent decisions). */
+  status?: string;
+};
 export type WhatsAppSkill = WhatsAppSkillSummary & {
+  /** Always empty for an email skill: there is nothing to fill in over WhatsApp. */
   inputs: { name: string; description: string; source: "matter" | "ask_person" | "secret" }[];
   dashboardUrl?: string;
 };
@@ -27,6 +42,10 @@ export type WhatsAppSkill = WhatsAppSkillSummary & {
 export type SkillSelection = {
   skillId?: string;
   inputs: Record<string, string>;
+  /**
+   * A question for the person. When the request names an email skill it is that skill's status reply instead, and no
+   * `skillId` is returned: email skills are never started, configured, or approved over WhatsApp.
+   */
   clarification?: string;
 };
 

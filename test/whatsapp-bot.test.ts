@@ -321,3 +321,58 @@ test("shows the actual email draft and accepts WhatsApp choices only for the del
     await f.close();
   }
 });
+
+const emailSkill: WhatsAppSkill = {
+  id: "email-skill", title: "Invoice triage", goal: "Route invoices to Finance.", inputs: [], kind: "email",
+  status: "Live, version 1. Last 24 hours: 3 forward, 0 review, 1 skip.", dashboardUrl,
+};
+const emailStatusReply = `*Invoice triage* is an email skill.\n${emailSkill.status}\nIt handles mail on its own. Setup, approval, starting and pausing happen in the dashboard, not over WhatsApp.\nOpen it here: ${dashboardUrl}`;
+
+test("an email skill's status reply is an ordinary conversation turn: no run, no active state", async () => {
+  const f = await fixture();
+  try {
+    f.state.skills = [task, emailSkill];
+    f.decide((_phone, { message: text }) => ({ kind: "reply", text: text === "How is invoice triage?" ? emailStatusReply : "Ok." }));
+    const bot = f.makeBot();
+    await bot.handle(message("How is invoice triage?", "status"));
+    assert.equal(f.log.length, 1);
+    assert.equal(f.log[0].text, emailStatusReply);
+    // The working reaction appears only if the turn is slow, so only the first and last reactions are fixed.
+    const emojis = f.reactions.filter((row) => row.id === "status").map((row) => row.emoji);
+    assert.equal(emojis[0], "👀");
+    assert.equal(emojis.at(-1), "✅");
+    assert.equal(f.calls.length, 0);
+    // Nothing is active, so a follow-up is not mistaken for part of a run, and a browser run can start at once.
+    f.decide((_phone, { message: text, run }) => {
+      assert.equal(run, undefined);
+      return { kind: "start", skillId: task.id, inputs: {}, intent: { request: text } };
+    });
+    await bot.handle(message("Check shipping status", "browser"));
+    await until(() => f.calls.length === 1);
+    assert.equal(f.calls[0].skillId, task.id);
+  } finally {
+    await f.close();
+  }
+});
+
+test("a start the server refuses because the skill is an email skill is explained once and never retried", async () => {
+  const f = await fixture();
+  const refusal = "That is an email skill. It handles mail on its own, and I can only report its status. Open the Teach Agent dashboard to change it.";
+  try {
+    f.state.skills = [emailSkill];
+    let starts = 0;
+    f.backend.startRun = async () => {
+      starts++;
+      throw new WhatsAppBackendError(400, refusal);
+    };
+    f.decide(() => ({ kind: "start", skillId: emailSkill.id, inputs: {}, intent: { request: "Run invoice triage" } }));
+    await f.makeBot().handle(message("Run invoice triage", "refused"));
+    await until(() => f.reactions.some((row) => row.id === "refused" && row.emoji === "⚠️"));
+    assert.equal(f.log.at(-1)?.text, refusal);
+    await delay(60);
+    assert.equal(starts, 1, "a definite refusal is not retried");
+    assert.equal(f.log.filter((row) => row.text === refusal).length, 1);
+  } finally {
+    await f.close();
+  }
+});

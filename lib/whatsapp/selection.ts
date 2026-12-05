@@ -10,12 +10,31 @@ const sensitive = /\b(passwords?|passcodes?|otp|pin|one[- ]time (?:code|password
 const isSensitive = ({ name, description, source }: WhatsAppSkill["inputs"][number]) =>
   source === "secret" || sensitive.test(name.replaceAll("_", " ")) || sensitive.test(description);
 
+// An email skill is status-only: it has no inputs to fill in, it is never started from here, and everything about it
+// except its status happens in the dashboard. Entries for browser skills carry no `kind`, exactly as before.
 function catalogOf(skills: WhatsAppSkill[]) {
-  return skills.map(({ id, title, goal, inputs, dashboardUrl }, index) => ({
-    id, number: index + 1, title: title.slice(0, 200), goal: goal.slice(0, 600), dashboardUrl,
-    needsDashboard: inputs.some(isSensitive),
-    inputs: inputs.filter((input) => !isSensitive(input)).map(({ name, description }) => ({ name, description: description.slice(0, 240) })),
-  }));
+  return skills.map(({ id, title, goal, inputs, dashboardUrl, kind, status }, index) => {
+    const email = kind === "email";
+    return {
+      id, number: index + 1, title: title.slice(0, 200), goal: goal.slice(0, 600), dashboardUrl,
+      needsDashboard: email || inputs.some(isSensitive),
+      inputs: email ? [] : inputs.filter((input) => !isSensitive(input)).map(({ name, description }) => ({ name, description: description.slice(0, 240) })),
+      ...(email ? { kind: "email" as const, status: status?.slice(0, 400) } : {}),
+    };
+  });
+}
+
+/**
+ * What the person is told when their request names an email skill: its stored status and where to manage it. Written
+ * in code from the catalog entry, so the reply cannot claim anything the platform did not report.
+ */
+function emailStatusReply({ title, status, dashboardUrl }: Pick<CatalogSkill, "title" | "status" | "dashboardUrl">) {
+  return [
+    `*${title}* is an email skill.`,
+    status || "I can't read its status right now.",
+    "It handles mail on its own. Setup, approval, starting and pausing happen in the dashboard, not over WhatsApp.",
+    dashboardUrl ? `Open it here: ${dashboardUrl}` : "Open the Teach Agent dashboard to manage it.",
+  ].join("\n");
 }
 
 async function modelInput(data: object) {
@@ -42,6 +61,7 @@ export async function selectOwnedSkill(message: string, skills: WhatsAppSkill[],
   const data = v.safeParse(Selection, reply.data.selection?.at(-1));
   if (!data.success) return { inputs: {}, clarification: "Which saved skill should I use?" };
   const skill = catalog.find(({ id }) => id === data.output.skillId);
+  if (skill?.kind === "email") return { inputs: {}, clarification: emailStatusReply(skill) };
   return skill
     ? { skillId: skill.id, inputs: allowedValues(skill, data.output.values) }
     : { inputs: {}, clarification: data.output.clarification.slice(0, 500) || "Which saved skill should I use?" };
@@ -84,6 +104,7 @@ export async function respondToWhatsApp(context: ChatContext, skills: WhatsAppSk
     };
   }
   if (!skill) return { kind: "reply", text: "I couldn't find a matching skill in your account. Which saved skill should I use?", clarification: true };
+  if (skill.kind === "email") return { kind: "reply", text: emailStatusReply(skill) };
   if (skill.needsDashboard) return {
     kind: "reply",
     text: `This skill uses a sensitive input. Open it in the dashboard to run it securely.${skill.dashboardUrl ? `\n${skill.dashboardUrl}` : ""}`,
