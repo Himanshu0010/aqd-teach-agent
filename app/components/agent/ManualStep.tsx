@@ -196,7 +196,7 @@ function ConfirmDestinations({
       <p className={styles.muted}>
         Rules forward to {missing.map((id) => `“${id}”`).join(", ")}. Confirm the destinations below. The agent then rewrites the manual with them, and you approve after.
       </p>
-      <RecipientsEditor idPrefix="confirm" rows={rows} errors={validation.errors} missing={stillMissing} onChange={setRows} />
+      <RecipientsEditor idPrefix="confirm" rows={rows} errors={validation.errors} missing={stillMissing} suggestions={research.knownDestinations} onChange={setRows} />
       {action.error && <p className="notice bad" role="alert">{action.error}</p>}
       <div className={styles.actions}>
         <button className="btn" onClick={() => void submit()} disabled={action.busy || !validation.ok || recipients.length === 0 || stillMissing.length > 0}>
