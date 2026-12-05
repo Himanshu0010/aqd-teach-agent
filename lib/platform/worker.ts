@@ -1,6 +1,6 @@
 // The platform worker: one loop that leases jobs from PostgreSQL and runs them (docs/platform/ARCHITECTURE.md, "Processes"
 // and "Jobs"). It wires every handler the other modules export: the four research handlers, the mail decision, the outbox
-// send, and the fresh replay of an approved version.
+// send, the fresh replay of an approved version, and the personal layer's schedule runs and email notices.
 //
 // Per job the worker does what the queue contract asks of a handler's caller and nothing else:
 // - It heartbeats the lease every third of its length while the handler runs. A heartbeat that finds the lease gone (the
@@ -14,7 +14,8 @@
 // - Nothing here logs or stores mail content. A failure is described by its class and database code, never its message,
 //   since a database error can quote the row it refused, and the row can be mail.
 //
-// Between jobs, each tick sweeps: stalled sends are made `unknown` (reconcileStalledEffects), research runs whose Gmail
+// Between jobs, each tick sweeps: due schedules are queued as `schedule.run` jobs (sweepDueSchedules, owner/schedules.ts) and
+// unanswered notices are made `unknown` (sweepNotices), stalled sends are made `unknown` (reconcileStalledEffects), research runs whose Gmail
 // connection was revoked are failed (settleRevokedRuns, for a revocation whose caller died before settling them), research
 // runs that nothing will move on any more are failed (failStalledRuns, for a job whose lease ran out on its last attempt),
 // and, at most hourly, expired evidence and old mail text are purged (retention.ts) and the Flue journal is rotated once it

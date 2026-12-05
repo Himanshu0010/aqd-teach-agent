@@ -33,6 +33,7 @@ import { seedDecision, seedEmailSkill } from "./helpers/whatsapp-platform";
 const skip = !testDatabaseUrl();
 // What a developer's shell may carry that these tests must not see.
 process.env.AQD_AGENT_EMAIL_ADDRESS = "agent@agents.example.com";
+process.env.AQD_PUBLIC_URL = "https://example.com/";
 delete process.env.AQD_OUTBOUND_DISABLED;
 const ALICE = "+12025550100";
 const BOB = "+12025550101";
@@ -645,8 +646,69 @@ test("the shadow check does not nudge a skill that is paused or live, or one nud
   });
 });
 
+test("every link in a notice is the dashboard's own, and none of them is an action", { skip }, async () => {
+  await withTestSchema(async (pool) => {
+    const agent = await ownerOf(pool, alice);
+    const now = new Date();
+    const live = await seedEmailSkill(pool, agent, { title: "Live skill", mode: "live", decisions: [{ action: "review", mode: "live", ago: "1 hour" }, { action: "forward", mode: "live", ago: "2 hours" }] });
+    const shadowDecisions = Array.from({ length: 12 }, () => ({ action: "review" as const, mode: "shadow" as const, ago: "1 hour" }));
+    const shadow = await seedEmailSkill(pool, agent, { title: "Shadow skill", mode: "shadow", decisions: shadowDecisions });
+    await pool.query("update activations set updated_at = now() - interval '5 days' where skill_id = $1", [shadow.skill.id]);
+    // A mail from a sender that carries a link of its own: it must never come back in anything the agent sends.
+    await pool.query(`update inbound_events set mail = mail || jsonb_build_object('from', jsonb_build_object('address', 'vendor@vendor.example.com'), 'subject', 'Pay at https://evil.example.com/pay?approve=1 now')`);
+    // The reminder comes before the digest: what the digest lists is not news to it.
+    const kinds = [
+      ["review_reminder", "weekdays", 840],
+      ["daily_digest", "weekdays", (localMinutes(now, "Asia/Dubai") + 720) % 1440],
+      ["weekly_review", "weekly", 570],
+      ["shadow_check", "daily", 600],
+    ] as const;
+    for (const [index, [kind, repeat, localTime]] of kinds.entries()) {
+      const schedule = await insertSchedule(pool, agent.id, { kind, next: now, repeat, localTime, weekday: repeat === "weekly" ? 1 : null, createdBy: "owner" });
+      await runOccurrence(pool, schedule, new Date(now.getTime() + index), new Date(now.getTime() + index));
+    }
+    const notices = await noticesOf(pool, agent.id);
+    assert.deepEqual(new Set(notices.map((notice) => notice.kind)), new Set(["daily_digest", "weekly_review", "review_reminder", "shadow_check"]), "each kind had something to say");
+    const links = notices.flatMap((notice) => notice.body.match(/https?:\/\/\S+/g) ?? []);
+    assert.ok(links.length > 0);
+    for (const link of links) {
+      assert.ok(link.startsWith("https://example.com/"), link);
+      assert.doesNotMatch(link, /approve|activate|forward|confirm|mode=/i, link);
+    }
+    for (const notice of notices) assert.doesNotMatch(notice.body, /evil\.example\.com|vendor@vendor/, `${notice.kind} carries nothing from the mail`);
+    // The nudge links to its own skill, and only that.
+    const nudge = notices.find((notice) => notice.kind === "shadow_check")!;
+    assert.ok(nudge.body.includes(`https://example.com/?skill=${shadow.skill.id}`));
+    assert.ok(!nudge.body.includes(live.skill.id));
+  });
+});
+
 // ---------------------------------------------------------------------------------------------------------------
 // Through the worker
+
+test("the worker counts a held occurrence as handed back, and makes an unanswered notice unknown on its own", { skip }, async () => {
+  await withTestSchema(async (pool) => {
+    const agent = await ownerOf(pool, alice, { quiet: true });
+    const fixed = iso("2026-11-09T18:30:00Z"); // 22:30 in Dubai, inside the default quiet hours
+    const schedule = await insertSchedule(pool, agent.id, { next: new Date(fixed.getTime() - 60_000), exact: false, note: "Flexible" });
+    const worker = testWorker(pool, { now: () => fixed });
+    const result = await worker.tickOnce();
+    assert.deepEqual(result, { leased: 1, done: 0, retried: 0, failed: 0, lost: 0, released: 1 });
+    assert.equal((await scheduleRow(pool, schedule.id)).status, "done");
+    assert.deepEqual(await noticesOf(pool, agent.id), []);
+    const held = (await pool.query("select status, run_after, attempts from jobs where kind = 'schedule.run'")).rows[0];
+    assert.deepEqual([held.status, held.run_after.toISOString(), held.attempts], ["queued", "2026-11-10T05:00:00.000Z", 0]);
+
+    // A WhatsApp claim that nobody answered, past its lease, is settled by the worker's own sweep.
+    const notice = await pool.query<{ id: string }>(
+      `insert into owner_notices (agent_id, kind, channel, destination, dedupe_key, subject, body, status, attempts, lease_until, created_at)
+       values ($1, 'reminder', 'whatsapp', $2, 'unanswered', 's', 'b', 'sending', 1, $3, $3) returning id`,
+      [agent.id, ALICE, new Date(fixed.getTime() - 5 * 60_000)],
+    );
+    await testWorker(pool, { now: () => fixed, handlers: { "schedule.run": undefined } }).tickOnce();
+    assert.deepEqual((await pool.query("select status, last_error from owner_notices where id = $1", [notice.rows[0]!.id])).rows[0], { status: "unknown", last_error: "lease_expired" });
+  });
+});
 
 test("the worker runs a due reminder end to end by default: sweep, schedule.run, and the notice, then the email through the transport", { skip }, async () => {
   await withTestSchema(async (pool) => {
