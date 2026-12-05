@@ -8,6 +8,7 @@ import { after, test } from "node:test";
 import pg from "pg";
 import { closePlatformPool } from "../lib/platform/db";
 import { enqueueJob } from "../lib/platform/jobs";
+import { migrations } from "../lib/platform/migrations";
 import { stopPlatformFlue } from "../lib/platform/flue";
 import type { Connection } from "../lib/platform/connections";
 import { ComposioGmailSource, GmailConnectionError } from "../lib/platform/sources/gmail";
@@ -128,7 +129,7 @@ test("the process migrates an empty database, runs the real handlers, and stops 
   try {
     await withEnv({ ...CLEAN_ENV, AQD_PLATFORM_DATABASE_URL: urlFor(schema) }, async () => {
       const running = await startWorkerProcess(log.logger, (line) => lines.push(line));
-      assert.match(lines[0]!, /^Applied platform migrations: 001_platform, 002_research, 003_question_log$/);
+      assert.equal(lines[0], `Applied platform migrations: ${migrations.map((migration) => migration.name).join(", ")}`);
       assert.match(lines[1]!, /^Platform worker started as platform-worker:\d+:[0-9a-f]{12} \(mail transport: fake\)\.$/);
 
       // A job the real handlers know how to finish (a decision for a message that does not exist has nothing to decide).
