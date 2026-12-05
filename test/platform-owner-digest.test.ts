@@ -341,15 +341,48 @@ test("a digest fits its channel: 1,500 characters for WhatsApp and 4,000 for ema
   assert.ok(worst.length <= 1500);
 });
 
-test("when nothing but a cut is left, the cut never falls in the middle of an emoji", () => {
-  // Eighty skills waiting on the owner: no detail is left to drop, so the text itself is cut. Whatever the alignment, the cut
-  // must not leave half of an emoji (a lone surrogate, a broken character on the owner's phone).
+test("the lists of waiting and paused skills name at most eight each and count the rest, and the dashboard link is the last line however long they are", () => {
+  const named = (count: number, prefix: string) => Array.from({ length: count }, (_, i) => ({ id: randomUUID(), title: `${prefix} ${i} ${"t".repeat(70)}` }));
+  const waitingOf = (count: number) => named(count, "Waiting").map((skill) => ({ ...skill, state: "ready_for_review" as const }));
+  const link = "Open your dashboard: https://agent.acme.test/";
+
+  // Email has room for both lists in full: eight each, and "and 22 more" for the rest of thirty.
+  const email = renderDigest(factsOf({ skills: [], waiting: waitingOf(30), paused: named(30, "Paused") }), { ...options, channel: "email" }).body;
+  assert.ok(email.length <= DIGEST_LIMITS.email);
+  assert.equal([...email.matchAll(/^- Waiting \d+ /gm)].length, 8, "eight waiting skills are named");
+  assert.equal([...email.matchAll(/^- Paused \d+ /gm)].length, 8, "and eight paused");
+  assert.equal([...email.matchAll(/^- and 22 more in your dashboard\.$/gm)].length, 2, "the rest of each list is counted");
+  assert.ok(email.endsWith(link));
+  // Exactly eight is not "and 0 more", and nine is "and 1 more".
+  assert.ok(!renderDigest(factsOf({ skills: [], waiting: waitingOf(8), paused: named(8, "Paused") }), { ...options, channel: "email" }).body.includes(" more in your dashboard"));
+  assert.ok(renderDigest(factsOf({ skills: [], waiting: waitingOf(9) }), { ...options, channel: "email" }).body.includes("- and 1 more in your dashboard."));
+
+  // On WhatsApp the two lists together are over the limit: what is cut is the text before the link, never the link.
+  for (const waiting of [8, 30]) {
+    const { body } = renderDigest(factsOf({ skills: [], waiting: waitingOf(waiting), paused: named(30, "Paused") }), options);
+    assert.ok(body.length <= DIGEST_LIMITS.whatsapp, String(body.length));
+    assert.ok(body.endsWith(link), `with ${waiting} waiting the link is the last line`);
+    assert.ok(body.includes("Waiting on you:"));
+  }
+  // Skills with a lot to say, as well as the lists: still the link.
+  const crowded = renderDigest(factsOf({ skills: Array.from({ length: 30 }, (_, i) => skillFacts({ title: `Skill ${i} ${"t".repeat(70)}` })), waiting: waitingOf(30), paused: named(30, "Paused") }), options).body;
+  assert.ok(crowded.length <= DIGEST_LIMITS.whatsapp && crowded.endsWith(link));
+  // A digest with no link to keep is cut like any other text.
+  const bare = renderDigest(factsOf({ skills: [], waiting: waitingOf(30), paused: named(30, "Paused") }), { channel: "whatsapp", localDate: "Tue 10 Nov 2026" }).body;
+  assert.ok(bare.length <= DIGEST_LIMITS.whatsapp && !bare.includes("http"));
+});
+
+test("when nothing but a cut is left, the cut never falls in the middle of an emoji, and the link after it stays", () => {
+  // Eight skills waiting and eight paused with long titles: no detail is left to drop, so the text itself is cut. Whatever the alignment, the
+  // cut must not leave half of an emoji (a lone surrogate, a broken character on the owner's phone).
   for (let pad = 0; pad < 4; pad++) {
-    const waiting = Array.from({ length: 80 }, (_, i) => ({ id: randomUUID(), title: `${"x".repeat(pad)}${i % 10}😀😀😀`, state: "needs_answers" as const }));
+    const waiting = Array.from({ length: 8 }, (_, i) => ({ id: randomUUID(), title: `${"x".repeat(pad)}${i % 10}${"\u{1F600}".repeat(60)}`, state: "needs_answers" as const }));
+    const paused = Array.from({ length: 8 }, (_, i) => ({ id: randomUUID(), title: `${"y".repeat(pad)}${i % 10}${"\u{1F600}".repeat(60)}` }));
     for (const channel of ["whatsapp", "email"] as const) {
-      const { body } = renderDigest(factsOf({ skills: [], waiting }), { ...options, channel });
+      const { body } = renderDigest(factsOf({ skills: [], waiting, paused }), { ...options, channel });
       assert.ok(body.length <= DIGEST_LIMITS[channel], `${channel} ${pad}: ${body.length}`);
       assert.ok(body.isWellFormed(), `${channel} with ${pad} padding ends in half an emoji`);
+      assert.ok(body.endsWith("Open your dashboard: https://agent.acme.test/"), `${channel} ${pad}: the link survives`);
     }
   }
 });

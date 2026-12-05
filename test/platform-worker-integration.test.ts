@@ -597,11 +597,11 @@ test("retention runs on the first tick and then at most once an hour, and a fail
 // ---------------------------------------------------------------------------------------------------------------
 // Health
 
-test("health reports the queue, the oldest due job, unknown sends, and recent failures", { skip }, async () => {
+test("health reports the queue, the oldest due job, unknown sends and unknown owner notices, and recent failures", { skip }, async () => {
   await withTestSchema(async (pool) => {
     const worker = testWorker(pool, { handlers: { "mail.decide": async () => "done" } });
     const empty = await worker.health();
-    assert.deepEqual(empty, { queued: 0, oldestQueuedAgeMs: null, unknownEffects: 0, failedJobs: 0, inFlight: 0, alerts: [] });
+    assert.deepEqual(empty, { queued: 0, oldestQueuedAgeMs: null, unknownEffects: 0, unknownNotices: 0, failedJobs: 0, inFlight: 0, alerts: [] });
 
     const agent = await newAgent(pool);
     await enqueueJob(pool, { kind: "mail.decide", agentId: agent.id, refId: "due", payload: { eventId: randomUUID() }, runAfter: new Date(Date.now() - 5_000) });
@@ -614,14 +614,26 @@ test("health reports the queue, the oldest due job, unknown sends, and recent fa
     const effect = await seedEffect(pool, seed);
     await pool.query("update outbox_effects set status = 'unknown' where id = $1", [effect.effectId]);
     await cancelJobs(pool, { jobIds: [effect.jobId] });
+    // Two notices to the owner whose outcome nobody knows (a message that may or may not have reached them), and one that did go: only the first two count.
+    for (const [status, key] of [["unknown", "a"], ["unknown", "b"], ["sent", "c"], ["failed", "d"]] as const) {
+      await pool.query(
+        "insert into owner_notices (agent_id, kind, channel, destination, dedupe_key, subject, body, status) values ($1, 'daily_digest', 'whatsapp', '+12025550100', $2, 's', 'Your update', $3)",
+        [agent.id, `health:${key}`, status],
+      );
+    }
 
     const health = await worker.health();
     assert.equal(health.queued, 2, "the due job and the later one");
     assert.ok(health.oldestQueuedAgeMs !== null && health.oldestQueuedAgeMs >= 3_000 && health.oldestQueuedAgeMs < 30_000, String(health.oldestQueuedAgeMs));
     assert.equal(health.unknownEffects, 1);
+    assert.equal(health.unknownNotices, 2, "notices in the unknown state, as sends are");
     assert.equal(health.failedJobs, 1, "only failures of the last day");
     assert.equal(health.inFlight, 0);
-    assert.deepEqual(health.alerts, ["1 send(s) with an unknown outcome need a person", "1 job(s) failed for good in the last 24 hours"], "the queue wait is within its target, the other two are not");
+    assert.deepEqual(
+      health.alerts,
+      ["1 send(s) with an unknown outcome need a person", "2 notice(s) to an owner with an unknown outcome need a person", "1 job(s) failed for good in the last 24 hours"],
+      "the queue wait is within its target, the other three are not",
+    );
     await pool.query("update jobs set run_after = now() - interval '2 minutes' where ref_id = 'due'");
     assert.match((await worker.health()).alerts[0]!, /^the oldest due job has waited 1[2-9]\d s$/);
   });

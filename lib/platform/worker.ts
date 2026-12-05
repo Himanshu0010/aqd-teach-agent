@@ -231,6 +231,11 @@ export type WorkerHealth = {
   oldestQueuedAgeMs: number | null;
   /** Effects whose send outcome is unknown and needs an operator. */
   unknownEffects: number;
+  /**
+   * Notices to an owner (a digest, a reminder, a verification code) whose outcome is unknown: sent for all anyone can tell, or not. They
+   * are never sent again by themselves, so someone has to look at the channel. They stay while the ledger keeps them (90 days).
+   */
+  unknownNotices: number;
   /** Jobs that failed for good in the last 24 hours. */
   failedJobs: number;
   /** Handlers running in this process right now. */
@@ -249,6 +254,7 @@ export function healthAlerts(health: Omit<WorkerHealth, "alerts">): string[] {
     alerts.push(`the oldest due job has waited ${Math.round(health.oldestQueuedAgeMs / 1000)} s`);
   }
   if (health.unknownEffects > 0) alerts.push(`${health.unknownEffects} send(s) with an unknown outcome need a person`);
+  if (health.unknownNotices > 0) alerts.push(`${health.unknownNotices} notice(s) to an owner with an unknown outcome need a person`);
   if (health.failedJobs > 0) alerts.push(`${health.failedJobs} job(s) failed for good in the last 24 hours`);
   return alerts;
 }
@@ -941,11 +947,12 @@ class Worker implements PlatformWorker {
   // -- health ------------------------------------------------------------------------------------------------------
 
   async health(): Promise<WorkerHealth> {
-    const { rows } = await this.pool.query<{ queued: number; oldest_ms: number | null; unknown_effects: number; failed_jobs: number }>(
+    const { rows } = await this.pool.query<{ queued: number; oldest_ms: number | null; unknown_effects: number; unknown_notices: number; failed_jobs: number }>(
       `select
          (select count(*) from jobs where status = 'queued')::int as queued,
          (select (extract(epoch from (now() - min(run_after))) * 1000)::float8 from jobs where status = 'queued' and run_after <= now()) as oldest_ms,
          (select count(*) from outbox_effects where status = 'unknown')::int as unknown_effects,
+         (select count(*) from owner_notices where status = 'unknown')::int as unknown_notices,
          (select count(*) from jobs where status = 'failed' and updated_at > now() - interval '24 hours')::int as failed_jobs`,
     );
     const row = rows[0]!;
@@ -953,6 +960,7 @@ class Worker implements PlatformWorker {
       queued: row.queued,
       oldestQueuedAgeMs: row.oldest_ms === null ? null : Math.max(0, Math.round(row.oldest_ms)),
       unknownEffects: row.unknown_effects,
+      unknownNotices: row.unknown_notices,
       failedJobs: row.failed_jobs,
       inFlight: this.running.size,
     };

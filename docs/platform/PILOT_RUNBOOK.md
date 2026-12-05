@@ -132,7 +132,7 @@ Imported example sets and skills have no owner-facing delete yet; they age out a
 
 ## Measuring the pilot
 
-`npm run platform:report -- --days 7` (add `--json`) prints, from counts, times and cost only: decision latency (p50, p95, max) from the moment mail arrived, review rate per mode, send attempts, model failure rate and cost per stage, research cost per run, and the alerts that follow (p95 over 60 s, a due job waiting over 60 s, unknown sends, held decisions, failed jobs). The worker's minute-by-minute health line prints `ALERT:` when the queue wait, unknown sends or failed jobs are over target. Model usage is recorded per stage attempt from the first run after the worker restarts.
+`npm run platform:report -- --days 7` (add `--json`) prints, from counts, times and cost only: decision latency (p50, p95, max) from the moment mail arrived, review rate per mode, send attempts, model failure rate and cost per stage, research cost per run, and the alerts that follow (p95 over 60 s, a due job waiting over 60 s, unknown sends, held decisions, failed jobs). The worker's minute-by-minute health line prints `ALERT:` when the queue wait, unknown sends, unknown notices to an owner (`unknown_notices=` in the line) or failed jobs are over target. Model usage is recorded per stage attempt from the first run after the worker restarts.
 
 ## Deploying this version
 

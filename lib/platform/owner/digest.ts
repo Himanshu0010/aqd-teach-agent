@@ -519,6 +519,15 @@ function skillLines(skill: DigestSkill, maxItems: number): string[] {
 }
 
 const WAITING_WORDS = { needs_answers: "needs your answers", ready_for_review: "is ready for your review" } as const;
+/** The most skills the "waiting on you" list and the "paused" list name each; the rest are counted ("and 4 more in your dashboard"). */
+export const MAX_LISTED_SKILLS = 8;
+
+/** A list of skills, at most `MAX_LISTED_SKILLS` of them, and how many more there are. */
+function listLines<T>(heading: string, items: readonly T[], line: (item: T) => string): string[] {
+  const lines = [heading, ...items.slice(0, MAX_LISTED_SKILLS).map(line)];
+  if (items.length > MAX_LISTED_SKILLS) lines.push(`- and ${items.length - MAX_LISTED_SKILLS} more in your dashboard.`);
+  return lines;
+}
 
 /** Only an https URL without credentials: a digest never carries any other kind of link. */
 function safeDashboardUrl(url: string | undefined): string | null {
@@ -600,7 +609,9 @@ function weeklyBlocks(facts: DigestFacts, weekly: WeeklyFacts, detail: 1 | 2, li
  * domain and the local time), what waits on them and what is paused. `quiet` is true when no skill did anything and nothing
  * waits on the owner, so the schedule can stay silent. The text is cut to the channel's limit by dropping detail first (the
  * held messages, then the weekly view's detail down to its suggestions, then skills), never by cutting a sentence in two unless
- * nothing else is left. Facts built with `weekly` add the weekly view's blocks to a digest that is not quiet.
+ * nothing else is left. Facts built with `weekly` add the weekly view's blocks to a digest that is not quiet. The lists of waiting and
+ * paused skills name at most eight each, and when the text still has to be cut the dashboard link is kept and the text before it is
+ * what is cut: it is the one thing the owner can act on.
  */
 export function renderDigest(facts: DigestFacts, options: RenderDigestOptions): RenderedDigest {
   const limit = DIGEST_LIMITS[options.channel];
@@ -610,29 +621,34 @@ export function renderDigest(facts: DigestFacts, options: RenderDigestOptions): 
   const url = safeDashboardUrl(options.dashboardUrl);
   const weekly = quiet ? undefined : facts.weekly;
 
+  const link = url === null ? null : `Open your dashboard: ${url}`;
+  const join = (main: string): string => (link === null ? main : `${main}\n\n${link}`);
   const build = (maxItems: number, skillCount: number, weeklyDetail: 0 | 1 | 2): string => {
     const blocks: string[][] = [[options.localDate]];
     if (quiet) blocks.push(["Nothing happened and nothing is waiting for you."]);
     for (const skill of active.slice(0, skillCount)) blocks.push(skillLines(skill, maxItems));
     if (active.length > skillCount) blocks.push([`And ${plural(active.length - skillCount, "more skill")} in your dashboard.`]);
-    if (facts.waiting.length > 0) blocks.push(["Waiting on you:", ...facts.waiting.map((skill) => `- ${skill.title} ${WAITING_WORDS[skill.state]}.`)]);
-    if (facts.paused.length > 0 && !quiet) blocks.push(["Paused:", ...facts.paused.map((skill) => `- ${skill.title}`)]);
+    if (facts.waiting.length > 0) blocks.push(listLines("Waiting on you:", facts.waiting, (skill) => `- ${skill.title} ${WAITING_WORDS[skill.state]}.`));
+    if (facts.paused.length > 0 && !quiet) blocks.push(listLines("Paused:", facts.paused, (skill) => `- ${skill.title}`));
     if (weekly !== undefined && weeklyDetail !== 0) blocks.push(...weeklyBlocks(facts, weekly, weeklyDetail, (skillId) => skillLink(url, skillId)));
-    if (url !== null) blocks.push([`Open your dashboard: ${url}`]);
+    // The link is added by `join`: it is the last thing in the text, and the one thing that is never cut.
     return blocks.map((lines) => lines.join("\n")).join("\n\n");
   };
 
-  let body = "";
+  let main = "";
   const weeklyDetails: readonly (0 | 1 | 2)[] = weekly === undefined ? [0] : [2, 1, 0];
   search: for (const skillCount of [active.length, ...(active.length > 3 ? [3, 1] : active.length > 1 ? [1] : [])]) {
     for (const weeklyDetail of weeklyDetails) {
       for (const maxItems of [MAX_REVIEW_ITEMS, 3, 1, 0]) {
-        body = build(maxItems, skillCount, weeklyDetail);
-        if (body.length <= limit) break search;
+        main = build(maxItems, skillCount, weeklyDetail);
+        if (join(main).length <= limit) break search;
       }
     }
   }
-  // cutText never ends in half an emoji: a lone surrogate in a message to the owner is a broken character on their phone.
+  // Still too long (a few long titles in the lists): the text before the link is cut, and the link stays. cutText never ends in half an
+  // emoji: a lone surrogate in a message to the owner is a broken character on their phone.
+  if (join(main).length > limit && link !== null && link.length + 2 < limit) main = cutText(main, limit - link.length - 2).trimEnd();
+  let body = join(main);
   if (body.length > limit) body = cutText(body, limit);
   return { subject, body, quiet };
 }

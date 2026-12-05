@@ -68,12 +68,22 @@ export function ownerCommands(): readonly OwnerCommand[] {
   return [...registry.values()];
 }
 
-/** The command a message is, or undefined when it is a message for the model. A message longer than a command can be never matches. */
+/**
+ * The command a message is, or undefined when it is a message for the model. A message longer than a command can be never matches.
+ * A command whose `match` throws is not a match, and the lookup goes on: one feature's bug must not stop the owner's HELP, or turn every
+ * message they send into a failure. Only the command's name is logged, never the message.
+ */
 export function findOwnerCommand(message: string): OwnerCommand | undefined {
   if (message.length > 200) return undefined;
   const text = commandText(message);
   if (text === "") return undefined;
-  for (const command of registry.values()) if (command.match(text)) return command;
+  for (const command of registry.values()) {
+    try {
+      if (command.match(text)) return command;
+    } catch {
+      console.warn(`The WhatsApp command ${command.name} failed to match a message and was skipped.`);
+    }
+  }
   return undefined;
 }
 
