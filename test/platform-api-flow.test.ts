@@ -163,6 +163,8 @@ test("the owner APIs carry a skill from a description to a live, auditable skill
     assert.deepEqual(version.recipients, [{ id: "finance", address: "finance@example.com", label: "Finance", source: "owner" }]);
     assert.ok(version.rules.length > 0 && version.manualMarkdown.length > 0);
     assert.equal((await send(approveRoute.POST, alice, "POST", approveUrl, { id: skillId, body: { runId, revision: 2, digest: fresh.digest } })).status, 409, "a replayed approval does not mint a second version");
+    const freshJobs = await pool.query("select payload from jobs where kind = 'replay.fresh' and agent_id = $1", [agent.id]);
+    assert.deepEqual(freshJobs.rows.map((row) => row.payload), [{ versionId: version.id }], "approval queues exactly one fresh simulation for the new version");
     detail = await detailOf(api, skillId);
     assert.equal(detail.stage, "ready_to_start");
     assert.equal(detail.skill.authoringState, "approved");
