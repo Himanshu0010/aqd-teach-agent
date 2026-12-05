@@ -17,8 +17,9 @@
 // Between jobs, each tick sweeps: stalled sends are made `unknown` (reconcileStalledEffects), research runs whose Gmail
 // connection was revoked are failed (settleRevokedRuns, for a revocation whose caller died before settling them), research
 // runs that nothing will move on any more are failed (failStalledRuns, for a job whose lease ran out on its last attempt),
-// and, at most hourly, expired evidence and old mail text are purged (retention.ts) and the Flue journal is rotated once it
-// is a day old (flue-store.ts).
+// owners who have stopped talking to their agent get a rolling summary queued (once a minute, owner/summary.ts), and, at most
+// hourly, expired evidence and old mail text are purged (retention.ts) and the Flue journal is rotated once it is a day old
+// (flue-store.ts).
 //
 // Concurrency: at most `concurrency` handlers run at once; research and replay (minutes of model time, for people who are
 // onboarding) together never take the slots reserved for sends and decisions (for people whose agent is already live); a
@@ -41,6 +42,7 @@ import { DEFAULT_SEND_DEADLINE_MS, handleOutboxSend, reconcileStalledEffects } f
 import { createResearchHandlers, EVIDENCE_CONCURRENCY, failRunOfFailedJob, failStalledRuns, settleRevokedRuns } from "./research";
 import { freshSimulation, ReplayError, ReplayInterruptedError } from "./replay";
 import type { FlueStoreState } from "./flue-store";
+import { enqueueIdleSummaries, handleSummaryRoll, SUMMARY_SWEEP_INTERVAL_MS } from "./owner/summary";
 import { purgeExpiredEvidence, purgeExpiredOwnerData } from "./retention";
 import type { PlatformStages } from "./stage-io";
 import { attachmentCheckerFor, setAttachmentChecker, StageInputError } from "./stages";
@@ -343,6 +345,7 @@ class Worker implements PlatformWorker {
   private nextRetentionAt = 0;
   private nextFlueCheckAt = 0;
   private nextFailedDecisionsAt = 0;
+  private nextSummarySweepAt = 0;
   /** Mail decisions are being held back for want of a usable shared address (logged when it changes). */
   private decisionsWaiting = false;
 
@@ -673,6 +676,14 @@ class Worker implements PlatformWorker {
           ...(this.options.backoffMs === undefined ? {} : { backoffMs: this.options.backoffMs }),
         }),
       "replay.fresh": (job, context) => this.replayFresh(job, context.signal),
+      // The personal layer (PR C): the rolling summary of the owner's conversation (lib/platform/owner/summary.ts).
+      "summary.roll": (job, context) =>
+        handleSummaryRoll(pool, job, {
+          stages,
+          signal: context.signal,
+          // A summary that was not made (the previous one stays) is worth a warning; one that was made is routine.
+          log: (event, fields) => (event === "summary.kept" ? this.logger.warn(event, fields) : this.logger.info(event, fields)),
+        }),
     };
     return { ...defaults, ...this.options.handlers };
   }
@@ -729,8 +740,26 @@ class Worker implements PlatformWorker {
     await this.sweepRevokedRuns();
     await this.sweepStalledRuns();
     await this.sweepFailedDecisions();
+    await this.sweepSummaries();
     await this.sweepRetention();
     await this.sweepFlueStore();
+  }
+
+  /**
+   * Once a minute, queues a rolling summary for every owner who has stopped talking (summary.ts): one job per resting point, none
+   * while the owner is mid-conversation. A worker with no handler for the kind queues nothing, since nothing here would run it.
+   */
+  private async sweepSummaries(): Promise<void> {
+    if (this.handlers["summary.roll"] === undefined) return;
+    const at = this.now();
+    if (at.getTime() < this.nextSummarySweepAt) return;
+    this.nextSummarySweepAt = at.getTime() + SUMMARY_SWEEP_INTERVAL_MS;
+    try {
+      const queued = await enqueueIdleSummaries(this.pool, at);
+      if (queued > 0) this.logger.info("summary.queued", { agents: queued });
+    } catch (error) {
+      this.logger.error("sweep.summaries_failed", { error: describeFailure(error) });
+    }
   }
 
   /** A message whose decision job failed for good gets a visible `review` decision, so it does not vanish (decide.ts). */
