@@ -1126,6 +1126,7 @@ export function clearedText(cleared: ForgetResponse["cleared"]): string {
     cleared.summaries > 0 && plural(cleared.summaries, "summary", "summaries"),
     cleared.turns > 0 && `${plural(cleared.turns, "message")} of history`,
     cleared.reminders > 0 && `${plural(cleared.reminders, "reminder")} cancelled`,
+    cleared.notices > 0 && `${plural(cleared.notices, "message")} waiting to be sent stopped`,
   ].filter((part): part is string => part !== false);
   return parts.length === 0 ? "There was nothing saved." : `Cleared ${parts.join(", ")}.`;
 }

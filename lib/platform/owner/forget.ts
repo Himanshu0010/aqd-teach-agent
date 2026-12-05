@@ -4,8 +4,9 @@
 // What goes: the agent's memory (every state), its profile fields, the rolling summaries, the recalls of its skills (they hold the
 // owner's answers), the whole conversation log, what the memory review and the summary stages kept of the owner's words in their
 // attempts (`clearOwnerStageResults`), the memory reviews and summaries still queued, the numbering `MEMORY` showed, and the text of
-// the owner's reminders (they are cancelled). What stays: skills, versions, activations, bindings, mail, decisions and the audit
-// trail. Those are not what the agent remembers about the owner; they are what it does for them.
+// the owner's reminders (they are cancelled), and the messages the agent had made for the owner but not yet delivered (stopped, so
+// a reminder or digest that was queued before the forget does not arrive after it). What stays: skills, versions, activations,
+// bindings, mail, decisions and the audit trail. Those are not what the agent remembers about the owner; they are what it does for them.
 //
 // `personal_agents.forgot_at` is set, and every write that comes from a turn that began before it is refused: a memory review
 // whose model call was in flight when the owner forgot cannot save what it learned from words they have just asked to be forgotten
@@ -15,6 +16,8 @@ import { audit } from "../audit";
 import { inTransaction, type Queryable } from "../db";
 import { cancelJobs } from "../jobs";
 import { clearOwnerStageResults } from "../retention";
+import { CODE_REMOVED } from "./notices";
+import { cancelOwnerReminders, FORGOTTEN_REMINDER_BODY } from "./reminders";
 
 export type ForgetCounts = {
   /** Memory entries, active and pending. */
@@ -27,6 +30,8 @@ export type ForgetCounts = {
   stageResults: number;
   /** Reminders the owner had asked for that were cancelled. */
   reminders: number;
+  /** Notices that were queued or being sent, and are stopped. */
+  notices: number;
   /** Memory reviews and summaries that were still queued, and are cancelled. */
   jobs: number;
 };
@@ -50,7 +55,10 @@ export async function forgetEverything(db: Queryable, agentId: string, actor: st
     const jobs = (await cancelJobs(tx, { kind: "memory.review", agentId })).length + (await cancelJobs(tx, { kind: "summary.roll", agentId })).length;
     // The numbering MEMORY showed, and a FORGET ALL that was waiting for its second message.
     await tx.query("update owner_settings set memory_listing = null, forget_requested_at = null where agent_id = $1", [agentId]);
-    const reminders = await cancelRemindersOf(tx, agentId);
+    // The notices first, so that a reminder that was already made and not yet said is stopped as `forgotten` (and not as a cancelled
+    // reminder), and then the reminders themselves: cancelOwnerReminders owns how a reminder is kept, stopped and cleared.
+    const notices = await stopOwnerNotices(tx, agentId);
+    const reminders = await cancelOwnerReminders(tx, agentId);
 
     // Last, and by the clock rather than the transaction's start: a turn that began before this instant (and is still being
     // written) is older than the forget, whichever commits first.
@@ -64,6 +72,7 @@ export async function forgetEverything(db: Queryable, agentId: string, actor: st
       turns: turns.rowCount ?? 0,
       stageResults,
       reminders,
+      notices,
       jobs,
     };
     // Counts only: nothing the owner said goes in an audit detail.
@@ -73,20 +82,27 @@ export async function forgetEverything(db: Queryable, agentId: string, actor: st
 }
 
 /**
- * Cancels the reminders the owner asked for and clears their text. Returns how many were still scheduled.
+ * Stops what the agent was about to say to the owner and takes the owner's words out of what it already said. The notice ledger keeps
+ * 90 days, and a reminder notice is the owner's own note: a forget must not leave it there.
  *
- * TODO(PR D, schedules): `cancelOwnerReminders(db, agentId)` in `owner/reminders.ts` is the one place that knows how reminders are
- * kept. Once it exists, call it from here and delete this. Until then the rows are updated directly: the table is
- * `agent_schedules` (migration 004), the reminders are the rows of kind `reminder` made by the owner, and the note is the owner's
- * words, so it is cleared, not just the schedule stopped. A row is not deleted: a reminder that already fired has notices
- * that reference it.
+ * - A notice that is `queued` (a bot that is not running, an email held by the outbound stop) or `sending` (claimed, not yet answered)
+ *   becomes `suppressed` with the reason `forgotten`, so it is not delivered after the forget. A `sending` one is only as stopped as the
+ *   claim allows: the bot that holds it may still send it, and its answer is then refused; the ledger no longer says what it was. A
+ *   verification code goes with it (a code is never kept once its message is no longer waiting).
+ * - Every reminder notice of the agent, whatever its status, has its body replaced by a marker. The body must stay non-empty (a
+ *   check constraint), and it says nothing the owner wrote.
+ *
+ * Returns how many notices were stopped.
  */
-async function cancelRemindersOf(tx: Queryable, agentId: string): Promise<number> {
-  const scheduled = await tx.query(
-    `update agent_schedules set status = 'cancelled', next_run_at = null, note = null, source_turn_id = null, updated_at = now()
-     where agent_id = $1 and created_by = 'owner' and kind = 'reminder' and status in ('active', 'paused')`,
-    [agentId],
+async function stopOwnerNotices(tx: Queryable, agentId: string): Promise<number> {
+  const stopped = await tx.query(
+    `update owner_notices
+     set status = 'suppressed', last_error = 'forgotten', lease_until = null,
+         body = case when kind = 'email_code' then $2 when kind = 'reminder' then $3 else body end,
+         updated_at = clock_timestamp()
+     where agent_id = $1 and status in ('queued', 'sending')`,
+    [agentId, CODE_REMOVED, FORGOTTEN_REMINDER_BODY],
   );
-  await tx.query("update agent_schedules set note = null where agent_id = $1 and created_by = 'owner' and kind = 'reminder' and note is not null", [agentId]);
-  return scheduled.rowCount ?? 0;
+  await tx.query("update owner_notices set body = $2 where agent_id = $1 and kind = 'reminder' and body <> $2", [agentId, FORGOTTEN_REMINDER_BODY]);
+  return stopped.rowCount ?? 0;
 }

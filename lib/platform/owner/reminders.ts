@@ -213,6 +213,8 @@ export async function listOwnerReminders(db: Queryable, agentId: string): Promis
 
 /** What a reminder notice that was stopped before it went says in the ledger, in place of the owner's words. */
 export const CANCELLED_REMINDER_BODY = "A reminder that was cancelled before it was sent.";
+/** What every reminder notice says once the owner has forgotten everything: the ledger keeps the notice, never the words. */
+export const FORGOTTEN_REMINDER_BODY = "(forgotten)";
 
 /** Queued occurrences of reminders that were cancelled (a one-off is `done` once its job is queued), so a cancelled reminder is not said. */
 async function cancelQueuedOccurrences(tx: Queryable, agentId: string, scheduleIds: readonly string[]): Promise<void> {

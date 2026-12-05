@@ -128,6 +128,7 @@ export function forgetReply(counts: ForgetCounts): string {
     counts.summaries > 0 && `${plural(counts.summaries, "summary", "summaries")} of our conversations`,
     counts.turns > 0 && `${plural(counts.turns, "message")} of our history`,
     counts.reminders > 0 && `${plural(counts.reminders, "reminder")} (cancelled)`,
+    counts.notices > 0 && `${plural(counts.notices, "message")} I had ready to send you (stopped)`,
   ].filter((part): part is string => part !== false);
   const cleared = parts.length === 0 ? "I had nothing saved about you." : `I cleared ${parts.length === 1 ? parts[0] : `${parts.slice(0, -1).join(", ")} and ${parts.at(-1)}`}.`;
   return `Done. ${cleared} From here I remember only what you tell me next. Your skills, approvals and activity record are untouched.`;

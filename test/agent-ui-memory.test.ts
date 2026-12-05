@@ -89,11 +89,12 @@ test("the memory form bounds an entry, says what each list is for, and says how 
 });
 
 test("what a forget cleared is said in a sentence with only the parts that were not empty", () => {
-  const none = { memories: 0, profileFields: 0, summaries: 0, recalls: 0, turns: 0, stageResults: 0, reminders: 0, jobs: 0 };
+  const none = { memories: 0, profileFields: 0, summaries: 0, recalls: 0, turns: 0, stageResults: 0, reminders: 0, notices: 0, jobs: 0 };
   assert.equal(clearedText(none), "There was nothing saved.");
   assert.equal(clearedText({ ...none, memories: 1 }), "Cleared 1 saved entry.");
   assert.equal(clearedText({ ...none, memories: 3, profileFields: 2, summaries: 1, turns: 41, reminders: 1 }), "Cleared 3 saved entries, 2 profile details, 1 summary, 41 messages of history, 1 reminder cancelled.");
   assert.equal(clearedText({ ...none, recalls: 2, stageResults: 4, jobs: 1 }), "There was nothing saved.", "what the owner never saw is not listed");
+  assert.equal(clearedText({ ...none, reminders: 1, notices: 2 }), "Cleared 1 reminder cancelled, 2 messages waiting to be sent stopped.");
 });
 
 test("an entry says where it came from in the owner's words", () => {
