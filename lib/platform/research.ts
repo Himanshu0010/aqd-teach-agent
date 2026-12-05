@@ -369,6 +369,96 @@ export async function settleRevokedRuns(db: Queryable, agentId: string, runIds: 
   return settled;
 }
 
+/** The research job kinds, each with the run statuses in which it is the job that moves the run on. */
+const WORKING_STATUSES: Readonly<Record<keyof ResearchHandlers, readonly ResearchStatus[]>> = {
+  "research.interpret": ["queued", "interpreting"],
+  "research.acquire": ["acquiring"],
+  "research.evidence": ["researching"],
+  "research.synthesize": ["synthesizing"],
+};
+
+const isResearchKind = (kind: string): kind is keyof ResearchHandlers => Object.hasOwn(WORKING_STATUSES, kind);
+
+/** What a research job does, in the words the owner reads when its failure stops the run. */
+function stepLabel(kind: keyof ResearchHandlers, payload: unknown): string {
+  switch (kind) {
+    case "research.interpret":
+      return "Understanding the goal";
+    case "research.acquire":
+      return "Reading the mail";
+    case "research.synthesize":
+      return "Writing the manual";
+    case "research.evidence": {
+      const batch = (payload as { batchIndex?: unknown } | null)?.batchIndex;
+      return typeof batch === "number" && Number.isInteger(batch) && batch >= 0 ? `Researching batch ${batch + 1}` : "Researching the examples";
+    }
+  }
+}
+
+const stoppedBecause = (kind: keyof ResearchHandlers, payload: unknown): string =>
+  `${stepLabel(kind, payload)} could not be completed, so research stopped. Start the research again.`;
+
+/**
+ * Fails the run of a research job that failed for good (a permanent error, or the last attempt used up), with a reason
+ * the owner can read; the handlers fail their run themselves only for a stage failure they return, never for an error they
+ * throw. Touches the run only while it is in a status this kind of job works on (and, for a synthesis, at the job's
+ * revision), so a late failure of an older job never fails a run that has moved on. Other kinds of job do nothing.
+ * Returns whether a run was failed.
+ */
+export async function failRunOfFailedJob(db: Queryable, job: Pick<Job, "agentId" | "kind" | "payload">): Promise<boolean> {
+  if (!isResearchKind(job.kind)) return false;
+  const payload = job.payload as { runId?: unknown; revision?: unknown } | null;
+  if (typeof payload?.runId !== "string" || !isUuid(payload.runId)) return false;
+  const revision = job.kind === "research.synthesize" && typeof payload.revision === "number" ? payload.revision : undefined;
+  if (job.kind === "research.synthesize" && revision === undefined) return false;
+  return failRun(db, job.agentId, payload.runId, stoppedBecause(job.kind, job.payload), {
+    actor: "worker",
+    statuses: WORKING_STATUSES[job.kind],
+    ...(revision === undefined ? {} : { revision }),
+  });
+}
+
+/**
+ * Fails the runs that nothing will ever move on: a run working (not waiting for the owner) with no queued or leased
+ * research job left and a research job of its current step that failed for good. This is what is left when a job's
+ * lease ran out on its last attempt (the queue fails it without the worker settling anything) or when the worker could
+ * not record the failure of its run. Returns how many runs were failed.
+ */
+export async function failStalledRuns(db: Queryable, options: { limit?: number } = {}): Promise<number> {
+  const limit = options.limit ?? 100;
+  if (!Number.isInteger(limit) || limit < 1) throw new RangeError("limit must be a positive integer.");
+  const { rows } = await db.query<{ agent_id: string; run_id: string; kind: keyof ResearchHandlers; payload: unknown; revision: number }>(
+    `select r.agent_id, r.id as run_id, r.revision, f.kind, f.payload
+     from research_runs r
+     join lateral (
+       select j.kind, j.payload from jobs j
+       where j.agent_id = r.agent_id and j.kind like 'research.%' and j.status = 'failed' and j.payload ->> 'runId' = r.id::text
+         and case j.kind
+               when 'research.interpret' then r.status in ('queued', 'interpreting')
+               when 'research.acquire' then r.status = 'acquiring'
+               when 'research.evidence' then r.status = 'researching'
+               when 'research.synthesize' then r.status = 'synthesizing' and j.payload ->> 'revision' = r.revision::text
+               else false
+             end
+       order by j.updated_at desc
+       limit 1
+     ) f on true
+     where r.status in ('queued', 'interpreting', 'acquiring', 'researching', 'synthesizing')
+       and not exists (
+         select 1 from jobs a
+         where a.agent_id = r.agent_id and a.kind like 'research.%' and a.status in ('queued', 'leased') and a.payload ->> 'runId' = r.id::text
+       )
+     order by r.updated_at
+     limit $1`,
+    [limit],
+  );
+  let failed = 0;
+  for (const row of rows) {
+    if (await failRunOfFailedJob(db, { agentId: row.agent_id, kind: row.kind, payload: row.payload })) failed++;
+  }
+  return failed;
+}
+
 /** Cancels the queued and leased research jobs of a run, except `keep`. */
 async function cancelRunJobs(tx: Queryable, agentId: string, runId: string, keep?: string): Promise<void> {
   const { rows } = await tx.query<{ id: string }>(
@@ -378,13 +468,22 @@ async function cancelRunJobs(tx: Queryable, agentId: string, runId: string, keep
   if (rows.length > 0) await cancelJobs(tx, { jobIds: rows.map((row) => row.id) });
 }
 
-/** Marks a run failed with a readable reason and cancels its other jobs. False when the run is not in flight any more. */
-async function failRun(db: Queryable, agentId: string, runId: string, reason: string, options: { actor?: string; keepJob?: string } = {}): Promise<boolean> {
+/**
+ * Marks a run failed with a readable reason and cancels its other jobs. False when the run is not in flight any more, or,
+ * with `statuses` or `revision`, not in one of those statuses or at that revision.
+ */
+async function failRun(
+  db: Queryable,
+  agentId: string,
+  runId: string,
+  reason: string,
+  options: { actor?: string; keepJob?: string; statuses?: readonly ResearchStatus[]; revision?: number } = {},
+): Promise<boolean> {
   return inTransaction(db, async (tx) => {
     const { rows } = await tx.query<{ status: string }>(
       `update research_runs set status = 'failed', error = $3, updated_at = now()
-       where id = $1 and agent_id = $2 and status = any($4::text[]) returning status`,
-      [runId, agentId, cut(reason), IN_FLIGHT],
+       where id = $1 and agent_id = $2 and status = any($4::text[]) and ($5::int is null or revision = $5) returning status`,
+      [runId, agentId, cut(reason), options.statuses ?? IN_FLIGHT, options.revision ?? null],
     );
     if (!rows[0]) return false;
     await cancelRunJobs(tx, agentId, runId, options.keepJob);
@@ -399,7 +498,9 @@ async function failRun(db: Queryable, agentId: string, runId: string, reason: st
 /**
  * The outcome of a handler: `done` completes the job, `retry` asks the worker to run it again after a backoff. A handler
  * returns `done` after it has failed its run for good, so the failure lives on the run (`error`), not in the job. An
- * unexpected error (a database failure) is thrown, and the worker should settle the job like a `retry`.
+ * unexpected error (a database failure) is thrown, and the worker should settle the job like a `retry`; when that job
+ * then fails for good (a permanent error, or no attempts left) the worker fails the run with failRunOfFailedJob, and
+ * failStalledRuns catches what it could not (a lease that ran out on the last attempt).
  */
 export type ResearchHandler = (db: Queryable, job: Job) => Promise<"done" | "retry">;
 

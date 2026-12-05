@@ -1,0 +1,9 @@
+From: "Supplies Orders" <orders@supplies.example.net>
+To: purchasing@b-corp.example.net
+Subject: Receipt for order PO-5498
+Date: Fri, 03 Apr 2026 12:00:00 +0000
+Message-ID: <rc-5498@supplies.example.net>
+MIME-Version: 1.0
+Content-Type: text/plain; charset=utf-8
+
+Thank you for your payment. This is your receipt for order PO-5498. Amount paid: EUR 420.00.

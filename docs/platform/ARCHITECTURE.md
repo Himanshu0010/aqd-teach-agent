@@ -34,13 +34,14 @@ Migrations run outside request handlers: `npm run platform:migrate`.
 | `PLATFORM_FLUE_DB` | worker | Flue SQLite path. Default `$AQD_RUNS_DIR/platform-flue.db`. Tests use `:memory:`. |
 | `PLATFORM_MODEL` | worker | Default model for platform stages. Default `anthropic/claude-sonnet-5-5`. |
 | `PLATFORM_SYNTH_MODEL`, `PLATFORM_CLASSIFY_MODEL` | worker | Per-stage overrides. Fall back to `PLATFORM_MODEL`. |
-| `AQD_AGENT_EMAIL_ADDRESS` | app, worker | The shared agent address, for example `agent@agents.suomoto.law`. |
+| `AQD_AGENT_EMAIL_ADDRESS` | app, worker | The shared agent address, for example `agent@agents.suomoto.law`. Required by the worker process too: it refuses to start without it, since it could not tell the agent's own mail from other mail. |
 | `AQD_EMAIL_INGRESS_SECRET`, `AQD_EMAIL_INGRESS_KEY_ID` | app, Email Worker | HMAC secret (at least 32 bytes) and key id for Worker → app ingress. |
 | `AQD_EMAIL_SEND_URL`, `AQD_EMAIL_SEND_SECRET`, `AQD_EMAIL_SEND_KEY_ID` | worker, Email Worker | Worker `/send` endpoint and its separate HMAC credential. |
 | `CLOUDFLARE_EMAIL_API_TOKEN`, `CLOUDFLARE_ACCOUNT_ID` | worker | Optional Cloudflare Email Sending REST transport. |
 | `AQD_MAIL_TRANSPORT` | worker | `fake` (default), `cloudflare-worker`, or `cloudflare-rest`. |
 | `AQD_OUTBOUND_DISABLED` | worker | `1` blocks every outbound send (global stop) in addition to the database control. |
 | `COMPOSIO_API_KEY` (alias `COMPOSION_API_KEY`) | app, worker | Composio key. Accept both spellings. If both are set with different values, fail at startup with a clear error. A `ck_` key is a Composio Connect consumer key used against `https://connect.composio.dev/mcp` with header `x-consumer-api-key`. |
+| `AQD_TRUSTED_LIST_RELAY_DOMAINS` | app | Comma-separated domains (for example `googlegroups.com`) of list servers or relays whose DKIM signature is trusted to cover `List-Id`. The ingress route passes them to admission (`trustedRelayDomains`), which then offers `list:` identities for mail they signed. Empty or unset offers none. A malformed value makes the route answer 503 and log the variable name. |
 | `AQD_PLATFORM_OPERATOR_PHONES` | app | Comma-separated phone numbers (international format, as in sign-in) of the operators who may flip the global outbound stop from the dashboard (`POST /api/agent/controls/outbound`). Unset means nobody. A malformed list makes nobody an operator (fails closed). |
 | `AQD_TEST_PLATFORM_DB_URL` | tests | Enables the PostgreSQL lane. Local default container: `postgresql://postgres:aqd@127.0.0.1:55432/aqd_platform`. |
 
@@ -84,7 +85,8 @@ lib/platform/
   activity.ts          owner-scoped activity queries
   api.ts               shared plumbing for the owner routes: session → personal agent, error mapping, JSON and multipart reading with limits, operator check
   views.ts             owner-facing view models (plain JSON types the dashboard imports with `import type`) and their builders
-  worker.ts            job loop wiring all handlers
+  worker.ts            job loop wiring all handlers (leases, heartbeats, backoff, caps, per-tick sweeps)
+  retention.ts         purgeExpiredEvidence: expired evidence and old mail text
 agents/platform/
   interpret-goal.ts    'platform-interpret-goal'
   research-evidence.ts 'platform-research-evidence'
@@ -98,8 +100,9 @@ workers/email-ingress/
 app/api/agent/...      owner-scoped APIs (below)
 app/api/platform/ingress/email/route.ts   public, signed
 app/components/agent/  personal agent home UI
-scripts/platform-worker.ts, scripts/platform-migrate.ts, scripts/platform-e2e.ts, scripts/platform-eval.ts
+scripts/platform-worker.ts, scripts/platform-migrate.ts, scripts/platform-e2e.ts, scripts/platform-eval.ts, scripts/platform-mail-sim.ts
 test/platform-*.test.ts
+test/fixtures/platform-inbox/   synthetic inbox of two agents (history CSV and .eml, new-mail .eml), the scripted model, worker test harness
 ```
 
 ## Data model
@@ -184,7 +187,7 @@ Shared by `workers/email-ingress/src/signing.ts` and `lib/platform/mail/signing.
 
 Candidate identities, in priority order:
 
-1. `list:<list-id>` when exactly one `List-Id` header is present and a DKIM pass exists for a configured trusted relay domain: a list server or relay whose signature is known to cover `List-Id` (none by default, so by default no list identity is offered). A DKIM pass for the list's own domain is not enough, because the verified results do not say which headers a signature covers, and a signed message can be replayed with a `List-Id` the replayer chose.
+1. `list:<list-id>` when exactly one `List-Id` header is present and a DKIM pass exists for a configured trusted relay domain: a list server or relay whose signature is known to cover `List-Id` (none by default, so by default no list identity is offered; the domains come from `AQD_TRUSTED_LIST_RELAY_DOMAINS`, which the ingress route passes to admission). A DKIM pass for the list's own domain is not enough, because the verified results do not say which headers a signature covers, and a signed message can be replayed with a `List-Id` the replayer chose.
 2. `sender:<lowercased From address>` when the message has exactly one From header naming one mailbox, a DKIM pass is aligned with the From domain, and DMARC passed for that same From domain (the verdict's `header.from` is the From domain). The DMARC verdict ties the DKIM pass to the From header that was read; a message with a second From header, or a replayed one, gets no sender identity from it. The provider spike must confirm that Cloudflare reports a `dmarc` verdict with `header.from`; without one this identity is never offered.
 3. `sender:<lowercased envelope sender>` when SPF passes for the envelope sender's domain.
 
@@ -204,7 +207,7 @@ Admission resolves exactly one enabled binding at the shared address among the c
 - Acceptance checks beyond ids, in code (`lib/platform/stages.ts`): a pattern or exception cites at least one item (a gap may cite none); a forward or skip rule cites at least one indexed item (a review rule may cite none, so safety rules need no history); every question's `defaultOutcome` is `review`; the interpreted brief permits `review` and forbids `reply`. At commit the platform replaces the numbers it can count: manual `coverage` comes from the input, and `support` of every finding and rule is the number of evidence ids it cites. The committed value is parsed again against the stage schema before the compare-and-set, so a settled result always replays. A failed attempt stores a fixed-form reason (Flue error type and submission id, or the schema paths that failed), never the provider's message or a rejected value, because both can quote mail.
 - Tools resolve owner, job, source, consent, and version in code on every call. Evidence tools return bounded, redacted packets. No sandbox, no browser, no mail actions, no general-purpose delegate in platform agents.
 - A call with an input whose attempt already settled returns that result without another model call. `cancelAttempt(attemptId, agentId)` marks an open attempt `superseded` and aborts its instance; the next call with the same input starts a new attempt.
-- Flue's Node coordinator leases a running submission for 30 s, so a replacement process can take over a crashed worker's submission only after that. A stage whose agent timeout is not longer than the lease (classify, 30 s) therefore settles as failed (timeout) in the replacement; the runner reports `model_error`, marks the attempt failed, and the next call starts a new attempt. Research and synthesis (5 and 7 minutes) are recovered from the same submission.
+- Flue's Node coordinator leases a running submission for 30 s, so a replacement process can take over a crashed worker's submission only after that. A stage whose agent timeout is not longer than the lease would therefore settle as failed (timeout) in the replacement; the runner would report `model_error`, mark the attempt failed, and the next call would start a new attempt. That is why ClassifyMail's agent timeout is 90 s (`durability.timeoutMs`) although the stage reader still waits only 25 s: a crashed worker's classify submission is taken over by the replacement after the lease and settled from the same submission, like research and synthesis (5 and 7 minutes). `test/platform-stages-recovery-classify.test.ts` is the canary: it kills a worker mid-classify and expects the replacement to recover the same submission with one attempt row. A classify read that runs out its 25 s only stops the wait: the attempt keeps running, and the decision for that message falls back to review (`classification_unavailable`).
 
 ### Evidence reviewer subagent
 
@@ -223,6 +226,23 @@ Template id `evidence-reviewer`, version 1. Defined once with `defineSubagent` i
 | `replay.fresh` | skill version | Fresh simulation on holdout, read-only. |
 
 Leases are 60 s with heartbeat. A lease is identified by the job id, the lease owner, and the attempt number (`attempts` counts leases), and `heartbeat`, `completeJob`, and `failJob` take the job exactly as `leaseJobs` returned it, so a handler left over from an expired lease cannot extend or settle a later lease of the same job, even one held by the same worker. Expired leases return to the queue with backoff for replay-safe work. `outbox.send` is never retried automatically after an attempt reached `started` without a proven rejection; it becomes `unknown` and needs an operator.
+
+### Worker (`lib/platform/worker.ts`, `scripts/platform-worker.ts`)
+
+`createPlatformWorker({ pool, stages, transport, gmailFor, owner, pollMs, concurrency, leaseMs, logger })` returns `start()`, `stop()`, `tickOnce()`, and `health()`.
+
+- **Leasing.** Each lease uses the owner `<owner>:<pid>:<random>`, so two workers never share one. Kinds are leased in the order `outbox.send`, `mail.decide`, `research.interpret`, `research.acquire`, `research.evidence`, `research.synthesize`, `replay.fresh`, up to `concurrency` handlers at once (default 4). `research.interpret` and `research.synthesize` are capped at 2 and `replay.fresh` at 1; `research.evidence` runs at most three batches of one run at a time (the same `EVIDENCE_CONCURRENCY` research.ts queues by). Research and replay (minutes of model time, for people who are still onboarding) together never take the slots reserved for sends and decisions: `reservedSlots`, by default half of `concurrency` and at most 2 (2 of the default 4), so a live agent's forward or review is never queued behind other people's research. Running handlers are tracked one by one, not by job id, so a lapsed lease that is leased to the same worker again while its first handler still runs counts both toward the caps and toward `stop()`. The loop sleeps `pollMs` (default 1 s) and wakes when a handler finishes, since it probably queued the next job.
+- **Dispatch.** `research.*` go to the handlers of `createResearchHandlers`, `mail.decide` to `handleMailDecide` (with the shared address from `AQD_AGENT_EMAIL_ADDRESS`, read when the job is leased; while it is unset or not an address, no decision is leased, so the jobs wait with every attempt left, the oldest-due age in `health()` grows, and `mail.decide_waiting` is logged once; `mail.decide_resumed` follows when it is back. The worker process itself refuses to start without the address), `outbox.send` to `handleOutboxSend` (45 s send deadline), `replay.fresh` to `freshSimulation` of that version. A payload that is not valid for its kind fails the job at once.
+- **Settling.** A heartbeat every third of the lease runs while a handler runs. If it finds the lease gone, the handler's result is ignored: the job is neither completed nor failed. `done` completes the job. `retry` and a thrown error fail it as retryable with a backoff of 5 s doubling to 5 min. Validation errors (`ValiError`, `StageInputError`, `ReplayError`, a bad payload) fail it for good. A `research.*` job that fails for good (such an error, or its last attempt used up) fails its run too, with `failRunOfFailedJob`: the run becomes `failed` with a readable error naming the step ("Researching batch 2 could not be completed, so research stopped. Start the research again."), its other jobs are cancelled, and the owner can start again. The run is only touched while it is in the status that kind of job works on (and, for a synthesis, at that revision). Only the error's class and SQLSTATE are stored and logged, never its message, because a database error can quote the row, which can be mail.
+- **Sweeps** (each tick). `reconcileStalledEffects(lease + send deadline)` makes stalled sends `unknown`. A research run still `acquiring` through a revoked Gmail connection whose acquire job is gone is failed with `settleRevokedRuns`. `failStalledRuns` fails a run that is working (`queued`, `interpreting`, `acquiring`, `researching`, `synthesizing`) when it has no queued or leased research job and a research job of its current step failed for good: what is left when a job's lease ran out on its last attempt (the queue fails it without telling the worker), for example a worker killed during a long synthesis, or when the worker could not record the failure of the run. At most once an hour, and again after 5 minutes if it failed, `purgeExpiredEvidence` runs. A failing sweep is logged and never stops the jobs.
+- **Stopping.** `stop()` stops leasing, waits for running handlers up to the stop deadline, by default `max(30 s, send deadline + 15 s)` = 60 s, so that a send the provider is still answering (up to the 45 s send deadline) is not cut off mid-request and left `authorized` for an operator (afterwards it stops their heartbeats and ignores their results, so their leases expire and another worker takes the jobs over; a research stage that runs longer than the deadline is re-leased and resumed by the next worker, its attempt count permitting). It then clears the attachment checker and stops the platform Flue runtime. `start()` registers `setAttachmentChecker(attachmentCheckerFor(pool))`. Run the process with a termination grace period above the stop deadline (more than 60 s), or the supervisor's kill cuts short the wait that protects an in-flight send.
+- **Health.** `health()` reports the queue length, the age of the oldest due job, effects in `unknown`, jobs failed in the last 24 hours, and handlers in flight; the process script prints it as one line a minute.
+
+`npm run platform:worker` runs migrations (idempotent), boots Flue, and starts the worker with the real stage runner, `createTransport()`, and Composio Connect for Gmail. SIGINT and SIGTERM stop it gracefully, and a second signal exits at once.
+
+### Retention (`lib/platform/retention.ts`)
+
+`purgeExpiredEvidence(db, now)` deletes evidence items past `expires_at` and the replay items that point at them, and clears the text and attachment file names of stored inbound mail older than 7 days (the sender, subject, headers, authentication verdicts, and sizes stay, so decisions and activity still read). A message with a queued or leased `mail.decide` job keeps its text. It runs for every agent at once, in one transaction, and writes no audit event. It returns `{ evidenceRefs, replayItems, mailsCleared }`.
 
 ### Outbound mail (`lib/platform/outbox.ts`, `lib/platform/transport/`)
 
@@ -278,6 +298,10 @@ Resolve the verified sender to the user, then to their personal agent (provision
 - Flue tests use `fauxProvider` from `@earendil-works/pi-ai` with `setProvider`, `FLUE_DB=:memory:` or a temp file, and model ids like `faux/test`. One fresh instance per test case.
 - Crash and recovery tests run the worker in a child process.
 - Never put real mail, real addresses other than test fixtures, or secrets in fixtures.
+- `test/fixtures/platform-inbox/` is the synthetic inbox of two personal agents (see its README): about thirty historical messages for an invoice-triage task as a CSV plus a few `.eml` files, and new-mail `.eml` fixtures for shadow and live runs. `scripted.ts` and `scripted-model.ts` are a deterministic stand-in for the model (pure functions, and the same answers served through the faux provider), used wherever a flow needs plausible stage outputs.
+- `npm run platform:e2e` (and `test/platform-e2e.test.ts`) runs the whole loop in process against PostgreSQL in about a second: two agents, the real worker loop, the real stage runner on the faux provider, the real signed ingress route, the real outbox over `FakeTransport`. The script uses its own scratch schema and drops it; `--real-model` lets `PLATFORM_MODEL` answer the stages (assertions on a model's wording are skipped), `--keep` keeps the schema.
+- `npm run platform:eval -- --corpus a|b` researches a fixture corpus with the scripted stages and prints agreement, forward precision, review rate, and per-rule counts for the held-out mail; `-- --version <id>` evaluates a stored version (`--scripted` or `--policy-only` avoid the model).
+- `npm run platform:mail-sim -- --fixture <name>` (or `--file x.eml`) signs and POSTs a message to a running app's ingress route with a Cloudflare-style `Authentication-Results` header, as the local stand-in for the Email Worker: `--from`, `--to`, `--auth pass|fail`, `--enroll-code`, `--list-id` and `--dkim-domain` (mail a mailing group re-sent), `--fresh-id`. `--list` names the fixtures.
 
 ## Conventions for contributors
 

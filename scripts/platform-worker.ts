@@ -1,0 +1,130 @@
+// The platform worker process: `npm run platform:worker` (docs/platform/ARCHITECTURE.md, "Processes").
+//
+// It applies pending migrations (idempotent), boots the platform's own Flue runtime, and runs the job loop: research stages,
+// mail decisions, outbox sends, and replay. SIGINT and SIGTERM stop it gracefully (no new jobs, running ones finish within a
+// deadline of 60 s by default, so give the process at least that much before it is killed), and a second signal exits at
+// once. Once a minute it prints one health line.
+//
+// Environment (see .env.example): AQD_PLATFORM_DATABASE_URL and AQD_AGENT_EMAIL_ADDRESS (both required), PLATFORM_MODEL and its
+// overrides, PLATFORM_FLUE_DB, COMPOSIO_API_KEY, AQD_MAIL_TRANSPORT and the credentials of the chosen transport,
+// AQD_OUTBOUND_DISABLED.
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { agentEmailAddress, composioApiKey, mailTransportKind, platformDatabaseUrl } from "../lib/platform/config";
+import type { Connection } from "../lib/platform/connections";
+import { closePlatformPool, getPlatformPool, migrate } from "../lib/platform/db";
+import { startPlatformFlue } from "../lib/platform/flue";
+import { ComposioConnectClient } from "../lib/platform/sources/composio-connect";
+import { ComposioGmailSource, GmailConnectionError, type GmailEvidenceSource } from "../lib/platform/sources/gmail";
+import { createPlatformStages } from "../lib/platform/stages";
+import { createTransport } from "../lib/platform/transport";
+import { consoleLogger, createPlatformWorker, type PlatformWorker, type WorkerHealth, type WorkerLogger } from "../lib/platform/worker";
+
+const HEALTH_INTERVAL_MS = 60_000;
+
+/**
+ * The Gmail reader for a connection research may read: Composio Connect, through the one consumer key. Only an active
+ * `composio_connect` connection with an approved mailbox gets one. The research handlers have already checked ownership and
+ * the single-user rule (resolveGmailConnection), and the reader checks that Gmail reports the approved mailbox before it reads.
+ */
+export function gmailFor(connection: Connection): GmailEvidenceSource {
+  if (connection.vendor !== "composio_connect") throw new GmailConnectionError("wrong_vendor", "That connection is not a Gmail connection.");
+  if (connection.status !== "active") throw new GmailConnectionError(connection.status === "revoked" ? "revoked" : "not_active", "This Gmail connection is not active.");
+  if (connection.mailbox === null) throw new GmailConnectionError("no_mailbox", "This Gmail connection has no approved mailbox on record.");
+  return new ComposioGmailSource(new ComposioConnectClient());
+}
+
+/** One line for the log: the queue, the oldest due job, sends nobody has settled, recent failures, and what is running. */
+export function formatHealthLine(health: WorkerHealth): string {
+  const oldest = health.oldestQueuedAgeMs === null ? "none" : `${Math.round(health.oldestQueuedAgeMs / 1000)}s`;
+  return `health queued=${health.queued} oldest_queued_age=${oldest} unknown_effects=${health.unknownEffects} failed_jobs_24h=${health.failedJobs} in_flight=${health.inFlight}`;
+}
+
+export type WorkerProcess = {
+  worker: PlatformWorker;
+  /** Stops the worker and closes the database pool. Safe to call more than once. */
+  shutdown(): Promise<void>;
+};
+
+/**
+ * Starts everything the worker process needs and returns it running. Throws, naming the variable and never its value, when
+ * the configuration is not usable, before any job is leased.
+ */
+export async function startWorkerProcess(logger: WorkerLogger = consoleLogger(), log: (line: string) => void = console.log): Promise<WorkerProcess> {
+  if (!platformDatabaseUrl()) throw new Error("AQD_PLATFORM_DATABASE_URL is not set; the platform worker needs its PostgreSQL database.");
+  // Fail now, not at the first job, on settings the loop would otherwise only trip over later.
+  composioApiKey();
+  const kind = mailTransportKind();
+  const transport = createTransport();
+  // The ingress route and the activation flow need the shared address too; without it here, mail they admit would never be decided.
+  const sharedAddress = agentEmailAddress();
+  if (sharedAddress === undefined) throw new Error("AQD_AGENT_EMAIL_ADDRESS is not set; the platform worker needs the shared agent address to decide mail.");
+
+  const pool = getPlatformPool();
+  const applied = await migrate(pool);
+  if (applied.length > 0) log(`Applied platform migrations: ${applied.join(", ")}`);
+  await startPlatformFlue();
+
+  const worker = createPlatformWorker({
+    pool,
+    stages: createPlatformStages({
+      db: pool,
+      // Timings and outcomes only, never content.
+      onStage: (event) => logger.info("stage.finished", { stage: event.stage, attemptId: event.attemptId, outcome: event.outcome, reattached: event.reattached, ms: event.durationMs }),
+    }),
+    transport,
+    gmailFor,
+    owner: "platform-worker",
+    logger,
+    sharedAddress,
+  });
+  await worker.start();
+  log(`Platform worker started as ${worker.owner} (mail transport: ${kind}).`);
+
+  const timer = setInterval(() => {
+    worker
+      .health()
+      .then((health) => log(formatHealthLine(health)))
+      .catch((error: unknown) => logger.error("health.failed", { error: error instanceof Error ? error.name : "Error" }));
+  }, HEALTH_INTERVAL_MS);
+
+  let shutdown: Promise<void> | undefined;
+  return {
+    worker,
+    shutdown: () =>
+      (shutdown ??= (async () => {
+        clearInterval(timer);
+        await worker.stop();
+        await closePlatformPool();
+      })()),
+  };
+}
+
+async function main(): Promise<void> {
+  const running = await startWorkerProcess();
+  let stopping = false;
+  const stop = (signal: NodeJS.Signals) => {
+    if (stopping) {
+      console.log(`Second ${signal}: exiting now.`);
+      process.exit(1);
+    }
+    stopping = true;
+    console.log(`${signal} received: finishing running jobs, then stopping.`);
+    running.shutdown().then(
+      () => process.exit(0),
+      (error: unknown) => {
+        console.error(error instanceof Error ? error.message : error);
+        process.exit(1);
+      },
+    );
+  };
+  process.on("SIGINT", stop);
+  process.on("SIGTERM", stop);
+}
+
+if (process.argv[1] !== undefined && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  main().catch((error: unknown) => {
+    console.error(error instanceof Error ? error.message : error);
+    process.exit(1);
+  });
+}

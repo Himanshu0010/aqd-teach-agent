@@ -1,0 +1,18 @@
+X-AQD-Effect: 3f1c0a9d5b7e4c2a8d6f0b1e9a7c5d3b2e4f6a8c0d1b3a5c7e9f1a3b5d7c9e0f
+From: agent@agents.example.org
+To: finance@example.com
+Subject: Fwd: Invoice INV-1002 for January extras
+Date: Sun, 01 Feb 2026 08:00:00 +0000
+Message-ID: <copy-1002@agents.example.org>
+MIME-Version: 1.0
+Content-Type: text/plain; charset=utf-8
+
+This is a copy of an email, forwarded automatically by a personal agent.
+The text below was written by the original sender.
+
+Original from: Vendor Billing <billing@vendor.example.com>
+Original subject: Invoice INV-1002 for January extras
+
+----- Original message (plain text) -----
+
+Please find invoice INV-1002 for extra support hours. Amount due: EUR 420.00.

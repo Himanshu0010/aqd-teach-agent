@@ -3,6 +3,7 @@
 // is parsed. Answers: 200 once the event is committed, 401 for a bad signature, 400 for a body that is not an ingress
 // body, 413 for an oversize body, and 503 for anything that should make the Worker temp-fail so the sender retries
 // (platform not configured, missing credentials, database errors). No mail content is logged or returned.
+import { trustedListRelayDomains } from "@/lib/platform/config";
 import { getPlatformPool, isPlatformConfigured } from "@/lib/platform/db";
 import { admitInbound, IngressNotConfiguredError, MAX_INGRESS_BODY_BYTES } from "@/lib/platform/mail/ingress";
 import { readCapped } from "@/lib/read-body";
@@ -18,13 +19,22 @@ export async function POST(req: Request) {
   const rawBody = await readCapped(req, MAX_INGRESS_BODY_BYTES);
   if (rawBody === undefined) return reply({ error: "too_large" }, 413);
 
+  // The relays whose signature is trusted to cover List-Id (AQD_TRUSTED_LIST_RELAY_DOMAINS). A bad value is an operator
+  // mistake: the Worker temp-fails and the sender retries once it is fixed. The message names the variable, never its value.
+  let trustedRelayDomains: string[];
   try {
-    const outcome = await admitInbound(getPlatformPool(), {
-      rawBody,
-      headers: req.headers,
-      method: req.method,
-      pathname: new URL(req.url).pathname,
-    });
+    trustedRelayDomains = trustedListRelayDomains();
+  } catch (error) {
+    console.error(`Platform email ingress is misconfigured: ${error instanceof Error ? error.message : "invalid configuration"}`);
+    return unavailable();
+  }
+
+  try {
+    const outcome = await admitInbound(
+      getPlatformPool(),
+      { rawBody, headers: req.headers, method: req.method, pathname: new URL(req.url).pathname },
+      { source: { trustedRelayDomains } },
+    );
     if (outcome.ok) return reply({ status: outcome.status, eventId: outcome.eventId }, 200);
     switch (outcome.error) {
       case "unauthorized":

@@ -70,7 +70,7 @@ test("the registry holds the four platform agents under their pinned names, by i
 
 test("each agent pins its identity, declares an initial data schema, and carries its durability policy", () => {
   const expected = [
-    [ClassifyMail, "platform-classify-mail", { maxAttempts: 2, timeoutMs: 30_000 }],
+    [ClassifyMail, "platform-classify-mail", { maxAttempts: 2, timeoutMs: 90_000 }],
     [ResearchEvidence, "platform-research-evidence", { maxAttempts: 3, timeoutMs: 5 * 60_000 }],
     [SynthesizeManual, "platform-synthesize-manual", { maxAttempts: 3, timeoutMs: 7 * 60_000 }],
     [InterpretGoal, "platform-interpret-goal", { maxAttempts: 3, timeoutMs: 3 * 60_000 }],

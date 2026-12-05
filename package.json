@@ -18,7 +18,11 @@
     "run": "tsx --env-file=.env scripts/run.ts",
     "test": "tsx --test lib/*.test.ts test/*.test.ts workers/email-ingress/test/*.test.ts",
     "whatsapp": "tsx scripts/whatsapp.ts",
-    "platform:migrate": "tsx --env-file-if-exists=.env scripts/platform-migrate.ts"
+    "platform:migrate": "tsx --env-file-if-exists=.env scripts/platform-migrate.ts",
+    "platform:worker": "tsx --env-file-if-exists=.env scripts/platform-worker.ts",
+    "platform:e2e": "tsx --env-file-if-exists=.env scripts/platform-e2e.ts",
+    "platform:eval": "tsx --env-file-if-exists=.env scripts/platform-eval.ts",
+    "platform:mail-sim": "tsx --env-file-if-exists=.env scripts/platform-mail-sim.ts"
   },
   "dependencies": {
     "@flue/runtime": "2.3.0",
