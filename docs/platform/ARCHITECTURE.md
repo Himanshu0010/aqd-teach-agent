@@ -51,7 +51,7 @@ Add every new variable to `.env.example` with a one-line comment.
 lib/platform/
   config.ts            env parsing (Composio alias rule, transport choice, models)
   db.ts                pg Pool, withTransaction, migration runner
-  migrations/NNN_*.sql forward-only SQL, applied in order, recorded in platform_migrations
+  migrations/NNN_*.ts  forward-only SQL as TypeScript modules (no fs paths), indexed in migrations/index.ts, applied in order, recorded in platform_migrations
   contracts.ts         Valibot schemas and TS types shared by every module below
   digest.ts            canonical JSON + sha256 helpers (approval digests, effect keys)
   agents.ts            personal agents: provision, resolve by owner/phone, legacy skill projection

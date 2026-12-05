@@ -17,7 +17,8 @@
     "recompile": "tsx --env-file=.env scripts/recompile.ts",
     "run": "tsx --env-file=.env scripts/run.ts",
     "test": "tsx --test lib/*.test.ts test/*.test.ts",
-    "whatsapp": "tsx scripts/whatsapp.ts"
+    "whatsapp": "tsx scripts/whatsapp.ts",
+    "platform:migrate": "tsx --env-file-if-exists=.env scripts/platform-migrate.ts"
   },
   "dependencies": {
     "@flue/runtime": "2.3.0",
