@@ -8,6 +8,7 @@ import ConnectionsTab from "./ConnectionsTab";
 import PlatformNotice from "./PlatformNotice";
 import SkillsTab from "./SkillsTab";
 import SubagentsTab from "./SubagentsTab";
+import UpdatesTab from "./UpdatesTab";
 import YouTab from "./YouTab";
 import { attentionActivityFilters, type ActivityFilters, type Attention } from "./format";
 import type { Catalog } from "./useAgentCatalog";
@@ -15,7 +16,7 @@ import type { WhatsAppRunSummary } from "@/lib/run-feed";
 import type { ProcedureSummary } from "@/lib/types";
 import styles from "./agent.module.css";
 
-export type AgentTab = "skills" | "subagents" | "connections" | "activity" | "you";
+export type AgentTab = "skills" | "subagents" | "connections" | "activity" | "you" | "updates";
 /** Where to open the home: a tab, and for the activity tab the filters to start with. */
 export type HomeTarget = { tab: AgentTab; activity?: Partial<ActivityFilters> };
 
@@ -58,6 +59,7 @@ export default function AgentHome({
     { id: "connections", label: "Connections", count: ready ? catalog.agent.counts.connections : undefined },
     { id: "activity", label: "Activity" },
     { id: "you", label: "You" },
+    { id: "updates", label: "Updates" },
   ];
 
   function attention(targetTab: Attention["target"], key: Attention["key"]) {
@@ -105,6 +107,7 @@ export default function AgentHome({
         {tab === "connections" && (unconfigured ? <PlatformNotice what="Connections" /> : <ConnectionsTab onChanged={onReloadCatalog} />)}
         {tab === "activity" && (unconfigured ? <PlatformNotice what="Activity" /> : <ActivityTab key={activity.key} skills={skillChoices} initialFilters={activity.filters} onChanged={onReloadCatalog} />)}
         {tab === "you" && (unconfigured ? <PlatformNotice what="Your profile" /> : <YouTab />)}
+        {tab === "updates" && (unconfigured ? <PlatformNotice what="Updates" /> : <UpdatesTab />)}
       </div>
     </div>
   );

@@ -56,7 +56,7 @@ export default function NotificationSettings({ profile, onSaved }: { profile: Pr
           <select id="notify-channel" className="input" value={draft.notifyChannel} onChange={(event) => change({ notifyChannel: event.target.value as SettingsDraft["notifyChannel"] })}>
             {NOTIFY_CHANNELS.map((channel) => (
               <option key={channel.value} value={channel.value} disabled={channel.value === "email" && !settings.notifyEmailVerified}>
-                {channel.label}{channel.value === "email" && !settings.notifyEmailVerified ? " (needs a verified address)" : ""}
+                {channel.label}{channel.value === "email" && !settings.notifyEmailVerified ? " (verify an address in the Updates tab first)" : ""}
               </option>
             ))}
           </select>
