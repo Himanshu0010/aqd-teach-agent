@@ -192,6 +192,12 @@ test("htmlToText stops at an unterminated comment, tag, script, or style instead
   assert.equal(htmlToText("keep<head><meta>body text"), "keepbody text");
 });
 
+test("an unclosed head is dropped as a tag alone, however many there are and wherever they sit", () => {
+  assert.equal(htmlToText("<head>a<head>b<head>c"), "abc");
+  assert.equal(htmlToText("<head>x</head>y<head>z<p>w"), "yz\n\nw");
+  assert.equal(htmlToText("<head><title>t</title>a<head>b"), "ab");
+});
+
 test("htmlToText does not fetch or reveal anything an attribute carries", () => {
   const text = htmlToText('<a href="https://evil.example.net/x">click</a><img src="https://evil.example.net/p.gif" alt="alt text"><iframe src="https://evil.example.net"></iframe>');
   assert.equal(text, "click");
@@ -209,6 +215,9 @@ test("htmlToText takes time proportional to its input on adversarial documents",
     "&#".repeat(100_000),
     '<p title="'.repeat(50_000),
     "<p>".repeat(100_000),
+    "<head>".repeat(80_000),
+    "<head><title>".repeat(40_000),
+    "<head></head>".repeat(40_000),
   ]) {
     htmlToText(html);
   }
@@ -271,6 +280,37 @@ test("the text is clipped to 20000 characters and normalized", async () => {
   assert.equal(messy.text, "line one\n\nline two\nthree four\nfive");
 });
 
+test("long runs of whitespace in any field are cleaned in time proportional to their length", async () => {
+  const run = (character: string) => character.repeat(200_000);
+  const html = (body: string) => buildMessage({ headers: [["From", "a@example.com"], ["Content-Type", "text/html; charset=utf-8"]], body });
+  const plain = (body: string, extra: [string, string][] = []) => buildMessage({ headers: [["From", "a@example.com"], ["Content-Type", "text/plain; charset=utf-8"], ...extra], body });
+  const attachment = buildMessage({
+    headers: [["From", "a@example.com"], ["Content-Type", 'multipart/mixed; boundary="b"']],
+    body: ["--b", "Content-Type: text/plain", "", "A short body.", "--b", `Content-Type: application/pdf; name="x.pdf"`, `Content-Disposition: attachment; filename="a${run(" ")}x.pdf"`, "", "data", "--b--", ""].join("\n"),
+  });
+  const messages: [string, string][] = [
+    ["spaces in the text", plain(`a${run(" ")}x`)],
+    ["tabs in the text", plain(`a${run("\t")}x`)],
+    ["no-break spaces in the text", plain(`a${run("\u{A0}")}x`)],
+    ["encoded spaces in the text", plain(`a${"=20".repeat(100_000)}x`, [["Content-Transfer-Encoding", "quoted-printable"]])],
+    ["spaces in the subject", buildMessage({ headers: [["From", "a@example.com"], ["Subject", `a${run(" ")}x`]], body: "A body." })],
+    ["spaces in a display name", buildMessage({ headers: [["From", `"a${run(" ")}x" <a@example.com>`]], body: "A body." })],
+    ["spaces in an allowlisted header", buildMessage({ headers: [["From", "a@example.com"], ["List-Id", `<a${run(" ")}x.example.org>`]], body: "A body." })],
+    ["spaces in an attachment name", attachment],
+    ["spaces in HTML text", html(`<p>a${run(" ")}x</p>`)],
+    ["a line of spaces after every word", plain("word  \n".repeat(50_000))],
+  ];
+  for (const [label, raw] of messages) {
+    const started = performance.now();
+    const mail = await parseMime(raw);
+    const elapsed = performance.now() - started;
+    assert.ok(elapsed < 1000, `${label} took ${Math.round(elapsed)} ms`);
+    assertContract(mail, label);
+  }
+  // Only the cost changed: trailing spaces still go, spaces inside a line stay, and the other cleaning is the same.
+  assert.equal((await parseMime(plain("a  b \n  c   \t\n\nd"))).text, "a  b\n  c\n\nd");
+});
+
 test("recipients are lowercased, deduplicated, flattened out of groups, and capped at 100", async () => {
   const many = Array.from({ length: 150 }, (_, index) => `User${index}@Example.com`).join(", ");
   const mail = await parseMime(
@@ -295,6 +335,28 @@ test("a sender name is decoded, cleaned, and bounded", async () => {
   const long = await parseMime(simple([]).replace("Sender <sender@example.com>", `"${"n".repeat(400)}" <sender@example.com>`));
   assert.equal(long.from.name.length, 200);
   assertContract(long);
+});
+
+test("a message whose From is ambiguous has no usable sender and is malformed", async () => {
+  const from = async (headers: [string, string][]) => parseMime(buildMessage({ headers: [...headers, ["Subject", "Hi"]], body: "A body that says something." }));
+  const ambiguous: [string, [string, string][]][] = [
+    ["two From headers", [["From", "ceo@example.com"], ["From", "notify@example.com"]]],
+    ["two From headers of one address", [["From", "ceo@example.com"], ["From", "ceo@example.com"]]],
+    ["two mailboxes in one From", [["From", "ceo@example.com, notify@example.com"]]],
+    ["a group of two in From", [["From", "Team: ceo@example.com, notify@example.com;"]]],
+  ];
+  for (const [label, headers] of ambiguous) {
+    const mail = await from(headers);
+    assert.deepEqual(mail.from, { address: "", name: "" }, label);
+    assert.equal(mail.malformed, true, label);
+    assert.equal(mail.subject, "Hi", `${label}: the rest of the message is still read`);
+    assertContract(mail, label);
+  }
+  for (const headers of [[["From", "Ceo <Ceo@Example.com>"]], [["From", "Team: ceo@example.com;"]]] as [string, string][][]) {
+    const mail = await from(headers);
+    assert.equal(mail.from.address, "ceo@example.com");
+    assert.equal(mail.malformed, false);
+  }
 });
 
 test("a message id too long for a header line counts as absent", async () => {

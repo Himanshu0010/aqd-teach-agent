@@ -1,7 +1,7 @@
 // Raw RFC 5322 mail -> NormalizedMail (docs/platform/ARCHITECTURE.md, "Contracts"): bounded, sanitized, and safe to hand to
 // policy and to a model. Parsing never throws on bad mail and never fetches anything. Mail the parser cannot
 // understand comes back with `malformed: true` so policy routes it to review.
-import PostalMime from "postal-mime";
+import PostalMime, { addressParser } from "postal-mime";
 import type { Address, Email, PostalMimeOptions } from "postal-mime";
 import * as v from "valibot";
 import { AuthResults, MailHeaderName, type NormalizedMail } from "../contracts";
@@ -66,7 +66,7 @@ export async function parseMime(raw: string | Uint8Array, opts: ParseMimeOptions
     return { ...unreadableMail(envelope), authResults: authResultsFrom(explicitAuth ?? null) };
   }
 
-  const sender = firstMailbox(email.from);
+  const sender = soleSender(email);
   const from = { address: cleanAddress(sender?.address), name: clip(cleanLine(sender?.name ?? ""), MAX_DISPLAY_NAME) };
   // Nothing to parse is only malformed when something was expected; a truncated delivery arrives with no raw at all.
   const malformed = bytes.byteLength === 0 ? !envelope.truncated : from.address === "";
@@ -119,16 +119,31 @@ const CONTROL_CHARS = /[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F-\u009F]/g;
 // isolates, and the Unicode tag block, which can smuggle invisible ASCII into text a model reads.
 const INVISIBLE_CHARS = /[\u{AD}\u{200B}\u{2060}\u{FEFF}\u{202A}-\u{202E}\u{2066}-\u{2069}\u{E0000}-\u{E007F}]/gu;
 
-/** Multi-line text: LF newlines, no control or invisible characters, no trailing spaces, at most one blank line in a row. */
+/**
+ * Multi-line text: LF newlines, no control or invisible characters, no trailing spaces, at most one blank line in a row.
+ * Every step is linear in the length of the text, which an unauthenticated sender controls up to the transport cap.
+ */
 function cleanText(value: string): string {
   return value
     .replace(/\r\n|[\r\u{85}\u{2028}\u{2029}]/gu, "\n")
     .replace(CONTROL_CHARS, "")
     .replace(INVISIBLE_CHARS, "")
     .replace(/[\t\u{A0}\u{2007}\u{202F}]/gu, " ")
-    .replace(/ +$/gm, "")
+    .split("\n")
+    .map(trimTrailingSpaces)
+    .join("\n")
     .replace(/\n{3,}/g, "\n\n")
     .trim();
+}
+
+/**
+ * Removes trailing spaces from one line. A `/ +$/gm` replace does this too, but it re-scans a long run of spaces from
+ * every position in it and takes quadratic time on a run that does not end the line.
+ */
+function trimTrailingSpaces(line: string): string {
+  let end = line.length;
+  while (end > 0 && line.charCodeAt(end - 1) === 0x20) end--;
+  return end === line.length ? line : line.slice(0, end);
 }
 
 /** Single-line text such as a subject or a file name. */
@@ -153,8 +168,17 @@ function bodyText(email: Email): string {
 // ---------------------------------------------------------------------------------------------------------------
 // Fields
 
-function firstMailbox(input: Address | Address[] | undefined): { address: string; name: string } | undefined {
-  return mailboxes(input)[0];
+/**
+ * The one mailbox of the From header. Undefined when there is none, and also when more than one From header or mailbox
+ * leaves it open who the message is from: a signature covers one From header, not a second one placed above it, so such
+ * a message has no sender anyone can vouch for. It is treated as having no usable From, which makes it malformed.
+ * (postal-mime reports only the first mailbox of the first From header, so the header is read here.)
+ */
+function soleSender(email: Email): { address: string; name: string } | undefined {
+  const headers = email.headers.filter((header) => header.key === "from");
+  if (headers.length !== 1) return undefined;
+  const senders = mailboxes(addressParser(headers[0]!.value));
+  return senders.length === 1 ? senders[0] : undefined;
 }
 
 /** Flattens groups such as `Team: a@example.com, b@example.com;` into their members. */
@@ -254,13 +278,17 @@ const NAMED_ENTITIES: Readonly<Record<string, string>> = {
 /**
  * Converts HTML to plain text without interpreting it: tags are removed, `script`, `style`, `head` and the like are
  * dropped with their content, block elements become line breaks, entities are decoded once, and whitespace collapses as
- * a browser would. Nothing is fetched and no attribute (link target, image source) reaches the text. One linear pass.
+ * a browser would. Nothing is fetched and no attribute (link target, image source) reaches the text. Linear in the length
+ * of the document: every search for a closing tag starts where the last one ended, and a closing tag that is known to be
+ * missing is not searched for again.
  */
 export function htmlToText(html: string): string {
   // Lowercase ASCII only, so that indexes stay aligned with `html` (toLowerCase can change a string's length).
   const lower = html.replace(/[A-Z]/g, (letter) => String.fromCharCode(letter.charCodeAt(0) + 32));
   const out: string[] = [];
   const tag = /<(\/?)([a-z][a-z0-9:-]*)/y;
+  // Dropped elements whose closing tag does not occur in the rest of the document, so searching for it again is pointless.
+  const unclosed = new Set<string>();
   // Newlines owed before the next visible text: 1 after a line boundary, 2 after a paragraph boundary.
   let owed = 0;
   let inPre = false;
@@ -312,12 +340,14 @@ export function htmlToText(html: string): string {
     position = end + 1;
 
     if (!closing && DROPPED_ELEMENTS.has(name)) {
-      const close = lower.indexOf(`</${name}`, position);
+      const close = unclosed.has(name) ? -1 : lower.indexOf(`</${name}`, position);
       if (close !== -1) {
         const closeEnd = tagEnd(html, close + name.length + 2);
         if (closeEnd === -1) break;
         position = closeEnd + 1;
-      } else if (name !== "head") {
+      } else if (name === "head") {
+        unclosed.add(name); // An unclosed head ends where the body starts, as it does in a browser; the tag alone is dropped.
+      } else {
         break; // An unclosed script or style swallows the rest of the document, as it does in a browser.
       }
     } else if (name === "br") {

@@ -164,7 +164,8 @@ const AddressList = v.pipe(v.array(v.pipe(v.string(), v.maxLength(320))), v.maxL
  * A bounded, sanitized message. `from.address` is an empty string when the message has none, and `date` and
  * `messageId` are null when absent or unparseable, so policy can review malformed mail instead of failing to parse it.
  * `malformed` is set when the content that was provided could not be understood (the parser gave up, or there is no
- * usable sender); stored messages from before the flag existed read as not malformed.
+ * usable sender: none, or an ambiguous one such as a second From header or a From naming several mailboxes); stored
+ * messages from before the flag existed read as not malformed.
  */
 export const NormalizedMail = v.object({
   messageId: v.nullable(v.pipe(v.string(), v.maxLength(998))),
