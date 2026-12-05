@@ -291,6 +291,17 @@ test("FORGET ALL asks for the same message again within two minutes, and only th
   });
 });
 
+test("migration 005 gives the settings the listing column, holding an object or nothing, and it starts empty for an owner who had settings before", { skip }, async () => {
+  await withTestSchema(async (pool) => {
+    const agent = await newAgent(pool);
+    await pool.query("insert into owner_settings (agent_id) values ($1)", [agent.id]);
+    assert.equal((await pool.query("select memory_listing from owner_settings where agent_id = $1", [agent.id])).rows[0].memory_listing, null);
+    await pool.query("update owner_settings set memory_listing = '{\"shownAt\": \"2026-12-06T10:00:00Z\", \"ids\": []}'::jsonb where agent_id = $1", [agent.id]);
+    await assert.rejects(pool.query("update owner_settings set memory_listing = '[1, 2]'::jsonb where agent_id = $1", [agent.id]), { code: "23514", constraint: "owner_settings_memory_listing_check" });
+    await assert.rejects(pool.query("update owner_settings set memory_listing = '\"text\"'::jsonb where agent_id = $1", [agent.id]), { code: "23514" });
+  });
+});
+
 test("two second messages cannot both go ahead, and a forget of nothing says so", { skip }, async () => {
   await withTestSchema(async (pool) => {
     const agent = await newAgent(pool);

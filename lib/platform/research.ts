@@ -40,6 +40,7 @@ import {
   trainItemsById,
 } from "./evidence";
 import { cancelJobs, enqueueJob, type Job } from "./jobs";
+import { interpretOwnerContext, synthesisOwnerContext } from "./owner/stage-context";
 import { freshSimulation, policyReplay, ReplayError, ReplayInterruptedError, type ReplayMetrics } from "./replay";
 import { AuthoringTransitionError, getSkill, ResearchRunNotFoundError, SkillNotFoundError, transitionAuthoring } from "./skills";
 import { ComposioError } from "./sources/composio-connect";
@@ -53,7 +54,6 @@ import {
   resolveGmailConnection,
   type GmailEvidenceSource,
 } from "./sources/gmail";
-import { interpretOwnerContext, synthesisOwnerContext } from "./owner/stage-context";
 import { carryOverImports } from "./sources/import";
 import type { EvidenceBatchInput, PlatformStages, StageResult, SynthesisInput } from "./stage-io";
 import { attachmentSnapshot } from "./subagents";
