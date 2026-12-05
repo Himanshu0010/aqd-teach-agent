@@ -45,5 +45,8 @@ export function ClassifyMail() {
 // Pinned so bundling or renaming the function never changes the agent's identity.
 ClassifyMail.agentName = "platform-classify-mail";
 ClassifyMail.initialData = ClassifyInitialData;
-// One retry if the process is interrupted mid-call; a classification that takes longer than 30 s is not worth waiting for.
-ClassifyMail.durability = { maxAttempts: 2, timeoutMs: 30_000 };
+// One retry if the process is interrupted mid-call. The stage reader waits 25 s (stages.ts), but the agent's own timeout is
+// longer on purpose: a replacement process can take over a crashed worker's submission only after Flue's 30 s lease runs
+// out, and a timeout of 30 s would already be spent by then, so the submission would settle as failed instead of being
+// recovered. 90 s leaves the replacement time to take the same submission over and finish it.
+ClassifyMail.durability = { maxAttempts: 2, timeoutMs: 90_000 };
