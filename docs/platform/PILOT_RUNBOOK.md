@@ -77,6 +77,7 @@ All mail below was real mail sent through Gmail (`himanshu@aqd.law`) to `agent@a
 | Live forward | One email, `Fwd: Invoice INV-2044 …`, delivered to `himanshu+finance@aqd.law` from `agent@agents.suomoto.law` with original-author attribution. Exactly one effect and one accepted attempt. |
 | Pause | After pause (generation 4), an invoice and a bank change arrived. Both were admitted as `paused`, with no decision and no send. |
 | Second agent, same address | User B's "Purchase order routing" feed (`sender:orders@supplies.example.net`, sent through the signed simulator into the same ingress) produced forward, review, and skip decisions in shadow. A and B each saw only their own activity. |
+| Regression after review fixes | After the final review's fixes (migration `003_question_log`, redeployed Worker, restarted app and worker), live on v2 generation 5: `Invoice INV-2047` → one forward delivered to `himanshu+finance@aqd.law`, `Change of remittance account` → review. Both skills were paused afterwards. |
 
 Not verified live:
 
