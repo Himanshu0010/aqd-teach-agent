@@ -286,10 +286,12 @@ export type ApproveVersionInput = {
  * Approves a reviewed research run as the skill's next immutable version.
  *
  * The skill is first moved `ready_for_review -> approved` with a compare and set, which also locks it: nothing can
- * change the reviewed run or start another approval until this transaction ends. The digest is then recomputed from the
- * run's proposal and recipients and the agent's current capability revision, so an approval is rejected if the manual
- * was revised or a subagent attachment changed after the owner looked. Given a client, any throw leaves the caller's
- * transaction needing a rollback.
+ * change the reviewed run or start another approval until this transaction ends. The run must be the skill's newest
+ * and must not have produced a version yet, so a stale tab or a replayed request cannot approve a superseded run or
+ * mint a second version from one. The digest is then recomputed from the run's proposal and recipients and the agent's
+ * current capability revision, so an approval is rejected if the manual was revised or a subagent attachment changed
+ * after the owner looked. A new revision of an approved skill is a new research run. Given a client, any throw leaves
+ * the caller's transaction needing a rollback.
  */
 export async function approveVersion(db: Queryable, input: ApproveVersionInput): Promise<SkillVersion> {
   const { agentId, skillId, runId, approvedBy, evaluatorVersion } = input;
@@ -299,12 +301,19 @@ export async function approveVersion(db: Queryable, input: ApproveVersionInput):
   return inTransaction(db, async (tx) => {
     const skill = await advance(tx, agentId, skillId, "approved", ["ready_for_review"]);
 
-    const runs = await tx.query<{ status: string; revision: number; proposal: unknown; recipients: unknown }>(
-      "select status, revision, proposal, recipients from research_runs where id = $1 and skill_id = $2 and agent_id = $3",
+    const runs = await tx.query<{ status: string; revision: number; proposal: unknown; recipients: unknown; newest: boolean; approved_version: number | null }>(
+      `select r.status, r.revision, r.proposal, r.recipients,
+              r.id = (select id from research_runs where skill_id = $2 and agent_id = $3 order by created_at desc, id desc limit 1) as newest,
+              (select version from skill_versions where skill_id = $2 and research_run_id = r.id) as approved_version
+       from research_runs r where r.id = $1 and r.skill_id = $2 and r.agent_id = $3`,
       [runId, skillId, agentId],
     );
     const run = runs.rows[0];
     if (!run) throw new ResearchRunNotFoundError();
+    if (run.approved_version !== null) {
+      throw new StaleApprovalError(`This research run was already approved as version ${run.approved_version}; review the skill's current run instead.`);
+    }
+    if (!run.newest) throw new StaleApprovalError("A newer research run exists for this skill; review that run before approving.");
     if (run.status !== "ready_for_review") throw new StaleApprovalError(`The research run is ${run.status}, not ready for review.`);
     if (run.revision !== input.revision) {
       throw new StaleApprovalError(`The manual is now at revision ${run.revision}, not revision ${input.revision}; review it again before approving.`);

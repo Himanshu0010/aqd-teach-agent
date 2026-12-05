@@ -403,6 +403,55 @@ test("approveVersion checks the run: status, revision, ownership, and existence"
   });
 });
 
+test("approveVersion refuses a run that already produced a version, and the run under review is approved instead", { skip }, async () => {
+  await withTestSchema(async (pool) => {
+    const { agent, skill, run: first, version: v1 } = await seedApproved(pool);
+    const second = await seedReviewedRun(pool, agent, { skill });
+    const stale = {
+      agentId: agent.id, skillId: skill.id, runId: first.runId, revision: first.revision, expectedDigest: await digestFor(pool, agent, first),
+      approvedBy: ACTOR, evaluatorVersion: EVALUATOR_VERSION,
+    };
+
+    // A stale tab or a replayed request carries the first run's id, revision, and still-matching digest.
+    await assert.rejects(approveVersion(pool, stale), (error) => error instanceof StaleApprovalError && /already approved as version 1/.test(error.message));
+    assert.equal((await getSkill(pool, agent.id, skill.id))!.authoringState, "ready_for_review", "the rejected approval changed nothing");
+    assert.deepEqual((await listVersions(pool, agent.id, skill.id)).map((version) => version.id), [v1.id]);
+
+    const v2 = await approveRun(pool, agent, second);
+    assert.equal(v2.version, 2);
+    assert.equal(v2.researchRunId, second.runId, "the run the owner reviewed is the one that was approved");
+
+    // The skill returns to review without a new run; the newest run was already approved, so it cannot be approved again.
+    await transitionAuthoring(pool, agent.id, skill.id, "researching");
+    await transitionAuthoring(pool, agent.id, skill.id, "ready_for_review");
+    await assert.rejects(approveRun(pool, agent, second), (error) => error instanceof StaleApprovalError && /already approved as version 2/.test(error.message));
+    assert.equal((await listVersions(pool, agent.id, skill.id)).length, 2);
+  });
+});
+
+test("approveVersion refuses a run that a newer run of the skill has superseded", { skip }, async () => {
+  await withTestSchema(async (pool) => {
+    const agent = await newAgent(pool);
+    const older = await seedReviewedRun(pool, agent);
+    const { rows } = await pool.query<{ id: string }>(
+      `insert into research_runs (agent_id, skill_id, revision, status, proposal, recipients)
+       select agent_id, skill_id, revision, status, proposal, recipients from research_runs where id = $1 returning id`,
+      [older.runId],
+    );
+    const newer = { ...older, runId: rows[0]!.id };
+
+    await assert.rejects(
+      approveRun(pool, agent, older),
+      (error) => error instanceof StaleApprovalError && /newer research run exists/.test(error.message),
+    );
+    assert.equal((await getSkill(pool, agent.id, older.skill.id))!.authoringState, "ready_for_review");
+    assert.deepEqual(await listVersions(pool, agent.id, older.skill.id), []);
+
+    const approved = await approveRun(pool, agent, newer);
+    assert.equal(approved.researchRunId, newer.runId);
+  });
+});
+
 test("approveVersion requires a skill in ready_for_review that belongs to the agent", { skip }, async () => {
   await withTestSchema(async (pool) => {
     const [agent, other] = await Promise.all([newAgent(pool), newAgent(pool)]);
