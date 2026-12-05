@@ -41,6 +41,7 @@ Migrations run outside request handlers: `npm run platform:migrate`.
 | `AQD_MAIL_TRANSPORT` | worker | `fake` (default), `cloudflare-worker`, or `cloudflare-rest`. |
 | `AQD_OUTBOUND_DISABLED` | worker | `1` blocks every outbound send (global stop) in addition to the database control. |
 | `COMPOSIO_API_KEY` (alias `COMPOSION_API_KEY`) | app, worker | Composio key. Accept both spellings. If both are set with different values, fail at startup with a clear error. A `ck_` key is a Composio Connect consumer key used against `https://connect.composio.dev/mcp` with header `x-consumer-api-key`. |
+| `AQD_PLATFORM_OPERATOR_PHONES` | app | Comma-separated phone numbers (international format, as in sign-in) of the operators who may flip the global outbound stop from the dashboard (`POST /api/agent/controls/outbound`). Unset means nobody. A malformed list makes nobody an operator (fails closed). |
 | `AQD_TEST_PLATFORM_DB_URL` | tests | Enables the PostgreSQL lane. Local default container: `postgresql://postgres:aqd@127.0.0.1:55432/aqd_platform`. |
 
 Add every new variable to `.env.example` with a one-line comment.
@@ -81,6 +82,8 @@ lib/platform/
   research.ts          research run commands and job handlers across stages
   replay.ts            policy replay and fresh simulation
   activity.ts          owner-scoped activity queries
+  api.ts               shared plumbing for the owner routes: session → personal agent, error mapping, JSON and multipart reading with limits, operator check
+  views.ts             owner-facing view models (plain JSON types the dashboard imports with `import type`) and their builders
   worker.ts            job loop wiring all handlers
 agents/platform/
   interpret-goal.ts    'platform-interpret-goal'
@@ -237,26 +240,27 @@ Transports return `accepted`, `rejected` (with `permanent`, and `acceptedByProvi
 
 ## Owner APIs
 
-All under `app/api/agent/`, all use `requireUser` from `lib/api-auth.ts`, and all resolve the caller's personal agent from the session. IDs from the client are only looked up inside that agent. Not found and not owned look identical (404).
+All under `app/api/agent/`, all go through `withOwner` in `lib/platform/api.ts`, which uses `requireUser` from `lib/api-auth.ts` (401 signed out; 403 for a mutation that does not come from the app), answers 503 when the platform database is not configured (body `{ error, code: 'platform_not_configured', platform }`, so the dashboard can show why), and resolves the caller's personal agent from the session (provisioning it on first use). IDs from the client are only looked up inside that agent. Not found and not owned look identical (404, same body), whether the id is in the path or in the body. Errors are `{ error, code }`: 404 for a missing resource or enrollment proof, 409 for a state conflict (stale approval, wrong run status, feed already enrolled), 400 for invalid input, 413 over a size limit, 502 when Composio fails, 503 when the platform or Gmail is not configured or the database is unreachable. Response shapes are the types in `lib/platform/views.ts` (the header of that file maps each route to its type).
 
 | Route | Methods |
 | --- | --- |
-| `/api/agent` | `GET` profile (provisions on first use), catalog summary, platform status |
-| `/api/agent/skills` | `GET` list (browser + email), `POST` create email skill `{title, goal, narration?}` |
-| `/api/agent/skills/[id]` | `GET` detail (draft, run, proposal, versions, activation), `PATCH` title/goal |
-| `/api/agent/skills/[id]/narration` | `POST` audio → transcript via existing `lib/transcribe.ts` |
-| `/api/agent/skills/[id]/research` | `POST` start or confirm scope `{source: {kind:'import'} | {kind:'gmail', connectionId, query, after, before, maxMessages}}` |
-| `/api/agent/skills/[id]/imports` | `POST` multipart `.eml` files or one CSV |
-| `/api/agent/skills/[id]/answers` | `POST` `{answers: {questionId: choiceId | text}, recipients: [{id, address, label}]}` |
-| `/api/agent/skills/[id]/approve` | `POST` `{runId, revision, digest}` → immutable version |
-| `/api/agent/skills/[id]/activation` | `POST` `{mode, versionId, allowedRecipients?, dailyCap?}` |
-| `/api/agent/skills/[id]/bindings` | `GET` (with the skill's enrollment code), `POST` enroll the feed of a captured test message `{eventId}` (never a raw identity), `DELETE` |
-| `/api/agent/subagents` | `GET` templates + attachments, `POST` attach `{templateId, displayName, allowedStages, skillIds}` |
-| `/api/agent/subagents/[id]` | `PATCH` rename/scope/enable/disable, `DELETE` remove |
-| `/api/agent/connections` | `GET`, `POST` start Composio Connect link for Gmail |
-| `/api/agent/connections/[id]` | `GET` status refresh, `DELETE` revoke |
-| `/api/agent/activity` | `GET ?skill=&status=&mode=` decisions, effects, research events |
+| `/api/agent` | `GET` profile (provisions on first use, mirrors the owner's taught browser procedures into the catalog), catalog counts, platform status `{ configured, sharedAddress, outboundDisabled, gmailAvailable, narrationAvailable, isOperator }` |
+| `/api/agent/skills` | `GET` list (browser skills with their link into the existing flow, and email skills with their stage), `POST` create email skill `{title, goal, narration?}` and start research in the same transaction |
+| `/api/agent/skills/[id]` | `GET` detail (skill, newest research run with brief, questions, proposal, replay metrics, coverage and the approval digest, versions, activation, bindings and enrollment code, open imports, recent decisions), `PATCH` title/goal |
+| `/api/agent/skills/[id]/narration` | `POST` multipart audio (field `audio`, at most 25 MB) → transcript via existing `lib/transcribe.ts`; nothing is stored. The id `new` transcribes without a skill, for the create form |
+| `/api/agent/skills/[id]/research` | `POST` `{action: 'start'}` (a new run), `{action: 'confirm_scope', runId, scope: {source: {kind:'import'} \| {kind:'gmail', connectionId, query, after, before, maxMessages}}}`, or `{action: 'cancel', runId}` |
+| `/api/agent/skills/[id]/imports` | `POST` multipart: `.eml` files (at most 200, 10 MiB in all) or one CSV; unusable files come back in `excluded` with a reason. `GET .../imports/template` is the CSV template |
+| `/api/agent/skills/[id]/answers` | `POST` `{answers: {questionId: choiceId \| text}, recipients: [{id, address, label}], runId?}`; applies to the newest run unless `runId` names one |
+| `/api/agent/skills/[id]/approve` | `POST` `{runId, revision, digest}` → immutable version. The digest is the one the research view showed; the server recomputes it and answers 409 if anything moved |
+| `/api/agent/skills/[id]/activation` | `POST` `{mode, versionId, allowedRecipients?, dailyCap?}` → activation with its generation |
+| `/api/agent/skills/[id]/bindings` | `GET` (shared address, the skill's enrollment code, the steps, captured test messages that carry the code, enrolled feeds), `POST` enroll the feed of a captured test message `{eventId}` (never a raw identity), `DELETE` `{bindingId}` (or `?bindingId=`; pauses the activation) |
+| `/api/agent/subagents` | `GET` templates + attachments (capabilities, stages, skills served), `POST` attach `{templateId, displayName, allowedStages, skillIds}` |
+| `/api/agent/subagents/[id]` | `PATCH` rename/stages/skills/enable/disable, `DELETE` remove |
+| `/api/agent/connections` | `GET`, `POST` start Composio Connect link for Gmail (503 without a Composio key: import instead) |
+| `/api/agent/connections/[id]` | `GET` status refresh through `GMAIL_GET_PROFILE`, activating a pending connection with the mailbox Composio reports, `DELETE` revoke (settles the runs that were reading through it) |
+| `/api/agent/activity` | `GET ?skill=&status=&mode=&before=&limit=` decisions, effects, research events |
 | `/api/agent/effects/[id]` | `POST` resolve unknown effect `{resolution: 'sent'|'not_sent'}` |
+| `/api/agent/controls/outbound` | `POST` `{disabled: boolean}` global outbound stop; only for operators in `AQD_PLATFORM_OPERATOR_PHONES` (403 for anyone else) |
 | `/api/platform/ingress/email` | `POST` public, signed (above) |
 
 ## Dashboard
