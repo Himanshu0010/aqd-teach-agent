@@ -1,0 +1,23 @@
+/* The "Today" card on the agent home. Colours come from globals.css; sizes follow agent.module.css. */
+.today { margin-bottom: 22px; background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius); padding: 16px 18px; display: grid; gap: 12px; min-width: 0; }
+.head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 14px; }
+.head h2 { margin: 0; font-size: 16px; font-weight: 680; letter-spacing: -.015em; }
+.date { margin: 0; color: var(--muted); font-size: 13px; }
+.periods { display: flex; flex-wrap: wrap; gap: 6px; }
+.body { display: grid; gap: 12px; min-width: 0; }
+.headline { margin: 0; font-size: 15px; font-weight: 640; overflow-wrap: anywhere; }
+.block { display: grid; gap: 5px; padding-top: 12px; border-top: 1px solid var(--line); min-width: 0; }
+.block h3 { margin: 0; font-size: 14px; font-weight: 670; overflow-wrap: anywhere; }
+.skillHead { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; }
+.open { margin-left: auto; }
+.line { margin: 0; font-size: 14px; overflow-wrap: anywhere; }
+.heldHeading { margin: 4px 0 0; font-size: 13px; font-weight: 660; }
+.held, .plain { margin: 0; padding-left: 18px; display: grid; gap: 3px; font-size: 14px; overflow-wrap: anywhere; }
+.held { color: var(--muted); }
+.held li::marker, .plain li::marker { color: var(--accent); }
+.lines { list-style: none; margin: 0; padding: 0; display: grid; gap: 8px; }
+.lines li { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 6px 12px; font-size: 14px; }
+.lines li > span { flex: 1 1 260px; min-width: 0; overflow-wrap: anywhere; }
+.muted { margin: 0; color: var(--muted); font-size: 13px; }
+.error { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; }
+.error p { margin: 0; }
