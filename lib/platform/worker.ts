@@ -38,6 +38,7 @@ import { stopPlatformFlue } from "./flue";
 import { completeJob, failJob, heartbeat, leaseJobs, type Job } from "./jobs";
 import { handleMailDecide, recordFailedDecisions } from "./decide";
 import { DEFAULT_SEND_DEADLINE_MS, handleOutboxSend, reconcileStalledEffects } from "./outbox";
+import { handleMemoryReview } from "./owner/review";
 import { createResearchHandlers, EVIDENCE_CONCURRENCY, failRunOfFailedJob, failStalledRuns, settleRevokedRuns } from "./research";
 import { freshSimulation, ReplayError, ReplayInterruptedError } from "./replay";
 import type { FlueStoreState } from "./flue-store";
@@ -673,6 +674,8 @@ class Worker implements PlatformWorker {
           ...(this.options.backoffMs === undefined ? {} : { backoffMs: this.options.backoffMs }),
         }),
       "replay.fresh": (job, context) => this.replayFresh(job, context.signal),
+      // The personal layer (docs/platform/PERSONAL_LAYER.md): what is worth remembering from something the owner said.
+      "memory.review": (job, context) => handleMemoryReview(pool, job, { stages, log: (event, fields) => this.logger.info(event, fields) }, { signal: context.signal }),
     };
     return { ...defaults, ...this.options.handlers };
   }

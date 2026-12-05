@@ -184,7 +184,7 @@ test("a skill or run that is not this agent's is stored as null: a stale id cann
   });
 });
 
-test("after a goal, answers or message turn the review hook runs, and for now it is a hook with nothing behind it", { skip }, async () => {
+test("after a goal, answers or message turn the review hook queues one memory review, and after no other kind", { skip }, async () => {
   assert.deepEqual([...REVIEWED_KINDS], ["goal", "answers", "message"]);
   await withTestSchema(async (pool) => {
     const agent = await newAgent(pool);
@@ -193,8 +193,10 @@ test("after a goal, answers or message turn the review hook runs, and for now it
       assert.ok(turn, kind);
       assert.equal(await afterOwnerTurn(pool, turn), undefined);
     }
+    const reviewed = (await pool.query<{ kind: string }>("select t.kind from jobs j join owner_turns t on t.id::text = j.ref_id where j.kind = 'memory.review' order by t.kind")).rows.map((row) => row.kind);
+    assert.deepEqual(reviewed, ["answers", "goal", "message"], "one review for each turn the review reads, however often the hook ran");
     await recordOwnerTurnSafely(pool, base(agent.id), { review: false });
-    assert.equal((await pool.query("select count(*)::int as n from jobs")).rows[0].n, 0, "no review is queued yet: the hook does nothing until the memory work gives it a body");
+    assert.equal((await pool.query("select count(*)::int as n from jobs")).rows[0].n, 3, "a turn recorded without a review queues none (the memory review itself is in platform-owner-review.test.ts)");
   });
 });
 
