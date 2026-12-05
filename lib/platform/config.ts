@@ -53,13 +53,51 @@ export function platformFlueDb(): string {
   return configured === ":memory:" ? configured : path.resolve(configured);
 }
 
-export function platformModels(): { default: string; synth: string; classify: string } {
+export function platformModels(): { default: string; synth: string; classify: string; memory: string; summary: string } {
   const fallback = optional("PLATFORM_MODEL") ?? DEFAULT_MODEL;
   return {
     default: fallback,
     synth: optional("PLATFORM_SYNTH_MODEL") ?? fallback,
     classify: optional("PLATFORM_CLASSIFY_MODEL") ?? fallback,
+    memory: optional("PLATFORM_MEMORY_MODEL") ?? fallback,
+    summary: optional("PLATFORM_SUMMARY_MODEL") ?? fallback,
   };
+}
+
+/** The zone of an owner whose profile names none (docs/platform/PERSONAL_LAYER.md, "Module layout"). */
+export const FALLBACK_TIMEZONE = "Asia/Dubai";
+
+/**
+ * AQD_DEFAULT_TIMEZONE: an IANA zone name (a city or region, never an offset, which ignores daylight saving). Unset means
+ * Asia/Dubai. Throws, naming the variable and never its value, when it is not a zone this runtime knows.
+ */
+export function defaultTimezone(): string {
+  const configured = optional("AQD_DEFAULT_TIMEZONE");
+  if (configured === undefined) return FALLBACK_TIMEZONE;
+  try {
+    // Intl accepts a zone in any letter case and also numeric offsets; a zone name has a slash, or is UTC itself.
+    if (!configured.includes("/") && configured.toUpperCase() !== "UTC") throw new RangeError("not a region/city name");
+    return new Intl.DateTimeFormat("en-US", { timeZone: configured }).resolvedOptions().timeZone;
+  } catch {
+    throw new Error("AQD_DEFAULT_TIMEZONE must be an IANA time zone name such as Asia/Dubai.");
+  }
+}
+
+/** How long the owner conversation log is kept, from AQD_OWNER_TURN_RETENTION_DAYS (default 180). The summary keeps the gist. */
+export function ownerTurnRetentionDays(): number {
+  const configured = optional("AQD_OWNER_TURN_RETENTION_DAYS");
+  if (configured === undefined) return 180;
+  const days = Number(configured);
+  if (!/^\d{1,4}$/.test(configured) || days < 1 || days > 3650) throw new Error("AQD_OWNER_TURN_RETENTION_DAYS must be a whole number of days from 1 to 3650.");
+  return days;
+}
+
+/** The post-turn memory review is on unless AQD_MEMORY_REVIEW is 0 (or false). */
+export function memoryReviewEnabled(): boolean {
+  const value = optional("AQD_MEMORY_REVIEW");
+  if (value === undefined || value === "1" || value === "true") return true;
+  if (value === "0" || value === "false") return false;
+  throw new Error("AQD_MEMORY_REVIEW must be 1 or 0.");
 }
 
 /** The shared agent address, lowercased; undefined when unset. */

@@ -67,7 +67,12 @@ const MAX_STALLED_PER_SWEEP = 100;
 /** At most this many slots are kept free of research and replay by default (fewer when `concurrency` is small). */
 const MAX_DEFAULT_RESERVED_SLOTS = 2;
 
-/** Kinds in the order they are leased: sends and decisions are short and time-sensitive, research is long. */
+/**
+ * Kinds in the order they are leased: sends and decisions are short and time-sensitive, research is long. The personal
+ * layer's kinds (docs/platform/PERSONAL_LAYER.md) come last: notices and schedules are short, memory review and summaries
+ * hold a model. A kind is leased only when the worker has a handler for it (see `leaseAndLaunch`), so listing one here before
+ * its handler exists leaves its jobs queued.
+ */
 const LEASE_ORDER: readonly JobKind[] = [
   "outbox.send",
   "mail.decide",
@@ -76,17 +81,37 @@ const LEASE_ORDER: readonly JobKind[] = [
   "research.evidence",
   "research.synthesize",
   "replay.fresh",
+  "notice.send",
+  "schedule.run",
+  "memory.review",
+  "summary.roll",
 ];
 
-/** Kinds that run for minutes on behalf of someone still setting up; together they never take the reserved slots. */
-const BACKGROUND_KINDS: ReadonlySet<JobKind> = new Set<JobKind>(["research.interpret", "research.acquire", "research.evidence", "research.synthesize", "replay.fresh"]);
+/**
+ * Kinds that run for minutes on behalf of someone still setting up, or hold a model for the owner's housekeeping (memory
+ * review, summaries); together they never take the slots reserved for sends and decisions.
+ */
+const BACKGROUND_KINDS: ReadonlySet<JobKind> = new Set<JobKind>([
+  "research.interpret",
+  "research.acquire",
+  "research.evidence",
+  "research.synthesize",
+  "replay.fresh",
+  "memory.review",
+  "summary.roll",
+]);
 
 /** Kinds that hold a model for minutes get their own cap, so a burst of them cannot take every slot. */
 const DEFAULT_KIND_LIMITS: Readonly<Partial<Record<JobKind, number>>> = Object.freeze({
   "research.interpret": 2,
   "research.synthesize": 2,
   "replay.fresh": 1,
+  "memory.review": 2,
+  "summary.roll": 1,
 });
+
+/** What runs each kind. A kind with no entry is never leased: its jobs wait in the queue until a worker that has a handler runs. */
+type HandlerMap = Partial<Record<JobKind, JobHandler>>;
 
 // ---------------------------------------------------------------------------------------------------------------
 // Public surface
@@ -144,7 +169,7 @@ export type PlatformWorkerOptions = {
   retentionIntervalMs?: number;
   /** The clock for the retention schedule and the purge. Default the current time. */
   now?: () => Date;
-  /** Caps per kind on top of `concurrency`. Defaults: research.interpret 2, research.synthesize 2, replay.fresh 1. */
+  /** Caps per kind on top of `concurrency`. Defaults: research.interpret 2, research.synthesize 2, replay.fresh 1, memory.review 2, summary.roll 1. */
   kindLimits?: Partial<Record<JobKind, number>>;
   /**
    * Slots that research and replay jobs never take, so a send or a decision always finds one free. From 0 to
@@ -157,8 +182,11 @@ export type PlatformWorkerOptions = {
    * the worker never rotates (tests, or a journal that lives in memory).
    */
   flueStore?: FlueStoreRotation;
-  /** Replaces the handler of a kind. A seam for tests of the loop itself; production wiring leaves it out. */
-  handlers?: Partial<Record<JobKind, JobHandler>>;
+  /**
+   * Replaces the handler of a kind, or supplies one for a kind that has none by default (the personal layer's kinds until
+   * their handlers land). A seam for tests of the loop itself; production wiring leaves it out.
+   */
+  handlers?: HandlerMap;
 };
 
 export type FlueStoreRotation = {
@@ -299,7 +327,7 @@ class Worker implements PlatformWorker {
   private readonly backgroundCap: number;
   /** Whether the worker itself decides if mail decisions can be leased (no handler of its own was supplied for them). */
   private readonly gatesDecisions: boolean;
-  private readonly handlers: Record<JobKind, JobHandler>;
+  private readonly handlers: HandlerMap;
   /** Every handler this process is running. A set of runs, not a map by job id: a lapsed lease can be leased to this worker again while the first handler still runs. */
   private readonly running = new Set<Running>();
   private readonly evidenceGates = new Map<string, Gate>();
@@ -450,6 +478,9 @@ class Worker implements PlatformWorker {
       if (this.stopping) break;
       const free = this.concurrency - this.running.size;
       if (free <= 0) break;
+      // A kind this worker cannot run is left in the queue untouched: leasing it would burn an attempt and fail the job for good,
+      // when the work is only waiting for the code that handles it.
+      if (this.handlers[kind] === undefined) continue;
       let room = free;
       const cap = this.kindLimits[kind];
       if (cap !== undefined) room = Math.min(room, cap - this.runningOf((other) => other === kind));
@@ -626,10 +657,10 @@ class Worker implements PlatformWorker {
 
   // -- handlers ----------------------------------------------------------------------------------------------------
 
-  private buildHandlers(): Record<JobKind, JobHandler> {
+  private buildHandlers(): HandlerMap {
     const { pool, stages, transport, gmailFor } = this.options;
     const research = createResearchHandlers({ stages, gmailFor });
-    const defaults: Record<JobKind, JobHandler> = {
+    const defaults: HandlerMap = {
       "research.interpret": (job, context) => research["research.interpret"](pool, job, { signal: context.signal }),
       "research.acquire": (job, context) => research["research.acquire"](pool, job, { signal: context.signal }),
       "research.evidence": (job, context) => research["research.evidence"](pool, job, { signal: context.signal }),

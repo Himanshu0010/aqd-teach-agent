@@ -15,6 +15,8 @@ export const PLATFORM_AGENT_NAMES = {
   research: "platform-research-evidence",
   synthesis: "platform-synthesize-manual",
   classify: "platform-classify-mail",
+  memory_review: "platform-memory-review",
+  owner_summary: "platform-owner-summary",
 } as const satisfies Record<StageName, string>;
 export type PlatformAgentName = (typeof PLATFORM_AGENT_NAMES)[StageName];
 
@@ -24,6 +26,8 @@ export const STAGE_PARTS = {
   research: "findings",
   synthesis: "manual",
   classify: "classification",
+  memory_review: "memory",
+  owner_summary: "summary",
 } as const satisfies Record<StageName, string>;
 
 /** The one terminating tool each agent mounts. */
@@ -32,6 +36,8 @@ export const RESULT_TOOLS = {
   research: "save_findings",
   synthesis: "save_manual",
   classify: "save_classification",
+  memory_review: "save_memory_review",
+  owner_summary: "save_owner_summary",
 } as const satisfies Record<StageName, string>;
 
 /**

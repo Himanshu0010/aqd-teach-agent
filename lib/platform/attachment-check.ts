@@ -4,7 +4,7 @@
 // Agent code runs inside the Flue runtime and holds no database handle, so the worker registers one function here when
 // it boots (`setAttachmentChecker`, usually built by `attachmentCheckerFor` in stages.ts). It lives in its own module so
 // agents/platform/* and lib/platform/stages.ts can both use it without importing each other.
-import type { StageName } from "./contracts";
+import type { SubagentStageName } from "./contracts";
 
 export type AttachmentCheck = {
   /** The personal agent the attachment must belong to. */
@@ -12,7 +12,7 @@ export type AttachmentCheck = {
   attachmentId: string;
   /** The attachment revision the stage attempt froze. */
   revision: number;
-  stage: StageName;
+  stage: SubagentStageName;
 };
 
 export type AttachmentChecker = (check: AttachmentCheck) => Promise<boolean>;

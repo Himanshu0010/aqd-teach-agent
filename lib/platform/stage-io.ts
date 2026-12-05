@@ -1,4 +1,4 @@
-// Inputs and outputs of the four platform Flue stages (docs/platform/ARCHITECTURE.md, "Flue stage contract").
+// Inputs and outputs of the platform Flue stages (docs/platform/ARCHITECTURE.md, "Flue stage contract").
 //
 // These are the seams between the stage runner (lib/platform/stages.ts), the research orchestration
 // (lib/platform/research.ts), and the mail decision path (lib/platform/decide.ts). Callers build a stage input
@@ -14,9 +14,15 @@ import {
   EvidenceFindings,
   EvidenceId,
   GoalBrief,
+  IsoTimestamp,
   ManualProposal,
+  MemoryReviewResult,
   NormalizedMail,
   ObservedOutcome,
+  OwnerChannel,
+  OwnerSummaryResult,
+  OwnerTurnKind,
+  ProfileKey,
   Recipient,
   Uuid,
 } from "./contracts";
@@ -49,6 +55,18 @@ export const StageScope = v.object({
   jobId: Uuid,
 });
 export type StageScope = v.InferOutput<typeof StageScope>;
+
+/**
+ * Who an owner-level stage (memory review, summary) works for: the agent and the job. `skillId` is the skill the turn belongs
+ * to when it has one; a WhatsApp message and a summary of many turns belong to the owner, not to a skill, so it may be absent.
+ * The stage runner only needs the agent and the job.
+ */
+export const OwnerStageScope = v.object({
+  agentId: Uuid,
+  jobId: Uuid,
+  skillId: v.optional(Uuid),
+});
+export type OwnerStageScope = v.InferOutput<typeof OwnerStageScope>;
 
 // ---------------------------------------------------------------------------------------------------------------
 // interpret: owner narration -> GoalBrief
@@ -150,6 +168,56 @@ export type ClassifyInput = v.InferOutput<typeof ClassifyInput>;
 export type ClassifyOutput = Classification;
 
 // ---------------------------------------------------------------------------------------------------------------
+// memory_review: one owner turn + what is already remembered -> what to remember (docs/platform/PERSONAL_LAYER.md, PR B)
+
+const MemoryEntryInput = v.object({ id: Uuid, text: text(400) });
+
+export const MemoryReviewInput = v.object({
+  scope: OwnerStageScope,
+  /** The turn being reviewed: the owner's own words, and what the agent had shown them (context, never own words). */
+  turn: v.object({
+    id: Uuid,
+    kind: v.picklist(["goal", "answers", "message"]),
+    ownerText: v.pipe(v.string(), v.minLength(1), v.maxLength(4000)),
+    contextText: v.optional(text(2000)),
+    skillTitle: v.optional(text(200)),
+  }),
+  /** The active entries only, with ids. Pending entries are never shown to a model. */
+  memory: v.object({
+    preferences: v.pipe(v.array(MemoryEntryInput), v.maxLength(40)),
+    notes: v.pipe(v.array(MemoryEntryInput), v.maxLength(40)),
+  }),
+  profile: v.pipe(v.array(v.object({ key: ProfileKey, value: text(120) })), v.maxLength(7)),
+});
+export type MemoryReviewInput = v.InferOutput<typeof MemoryReviewInput>;
+export type MemoryReviewOutput = MemoryReviewResult;
+
+// ---------------------------------------------------------------------------------------------------------------
+// owner_summary: previous summary + the turns since -> the new rolling summary
+
+export const OwnerSummaryInput = v.object({
+  scope: OwnerStageScope,
+  /** The summary this one folds in, or null for the first. */
+  previous: v.nullable(v.object({ text: text(8000), uptoAt: IsoTimestamp })),
+  turns: v.pipe(
+    v.array(
+      v.object({
+        at: IsoTimestamp,
+        channel: OwnerChannel,
+        kind: OwnerTurnKind,
+        said: text(3000),
+        context: v.optional(text(3000)),
+        replied: v.optional(text(3000)),
+      }),
+    ),
+    v.minLength(1),
+    v.maxLength(100),
+  ),
+});
+export type OwnerSummaryInput = v.InferOutput<typeof OwnerSummaryInput>;
+export type OwnerSummaryOutput = OwnerSummaryResult;
+
+// ---------------------------------------------------------------------------------------------------------------
 // The functions the stage runner exposes. research.ts and decide.ts depend on this interface, not on Flue.
 
 export type StageResult<T> =
@@ -161,6 +229,8 @@ export interface PlatformStages {
   researchBatch(input: EvidenceBatchInput): Promise<StageResult<EvidenceBatchOutput>>;
   synthesize(input: SynthesisInput): Promise<StageResult<SynthesisOutput>>;
   classify(input: ClassifyInput): Promise<StageResult<ClassifyOutput>>;
+  memoryReview(input: MemoryReviewInput): Promise<StageResult<MemoryReviewOutput>>;
+  ownerSummary(input: OwnerSummaryInput): Promise<StageResult<OwnerSummaryOutput>>;
   /** Stops the model work of a cancelled job (the real runner implements it; a test double may not). Returns how many attempts it cancelled. */
   cancelJobAttempts?(jobId: string, agentId: string): Promise<number>;
 }

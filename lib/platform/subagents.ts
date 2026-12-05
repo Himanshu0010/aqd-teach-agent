@@ -3,7 +3,7 @@
 import * as v from "valibot";
 import { audit } from "./audit";
 import { bumpAgentRevision, AgentNotFoundError } from "./agents";
-import { AttachSubagentInput, isUuid, UpdateAttachmentInput, type StageName } from "./contracts";
+import { AttachSubagentInput, isUuid, UpdateAttachmentInput, type SubagentStageName } from "./contracts";
 import { inTransaction, type Queryable } from "./db";
 
 export class AttachmentNotFoundError extends Error {
@@ -33,7 +33,7 @@ export type SubagentTemplate = {
   readonly description: string;
   /** What the subagent may do. Enforced by the tools mounted for it, never by the model. */
   readonly capabilities: readonly string[];
-  readonly allowedStages: readonly StageName[];
+  readonly allowedStages: readonly SubagentStageName[];
   /** Copied into an attachment's `scope` when it is attached. */
   readonly defaultScope: Readonly<Record<string, unknown>>;
 };
@@ -44,7 +44,7 @@ const EVIDENCE_REVIEWER: SubagentTemplate = Object.freeze({
   name: "Evidence reviewer",
   description: "Checks contradictions, missing example types, and weak rules during research.",
   capabilities: Object.freeze(["read_evidence"]),
-  allowedStages: Object.freeze<StageName[]>(["research", "synthesis"]),
+  allowedStages: Object.freeze<SubagentStageName[]>(["research", "synthesis"]),
   defaultScope: Object.freeze({ evidence: "cited_by_rules" }),
 });
 
@@ -64,7 +64,7 @@ export type SubagentAttachment = {
   templateId: string;
   templateVersion: number;
   displayName: string;
-  allowedStages: StageName[];
+  allowedStages: SubagentStageName[];
   scope: Record<string, unknown>;
   /** The skills the subagent may serve; null means every skill. */
   skillIds: string[] | null;
@@ -82,7 +82,7 @@ type AttachmentRow = {
   template_id: string;
   template_version: number;
   display_name: string;
-  allowed_stages: StageName[];
+  allowed_stages: SubagentStageName[];
   scope: Record<string, unknown>;
   skill_ids: string[] | null;
   enabled: boolean;
@@ -218,7 +218,7 @@ export type AttachmentSnapshot = {
     templateId: string;
     templateVersion: number;
     displayName: string;
-    stages: StageName[];
+    stages: SubagentStageName[];
     revision: number;
   }[];
 };
@@ -229,7 +229,7 @@ type SnapshotRow = {
   template_id: string | null;
   template_version: number | null;
   display_name: string | null;
-  allowed_stages: StageName[] | null;
+  allowed_stages: SubagentStageName[] | null;
   revision: number | null;
 };
 
@@ -237,7 +237,7 @@ type SnapshotRow = {
  * What a stage may mount: the enabled, non-removed attachments that cover the stage and the skill, with the agent
  * revision they were read at. Both come from one statement, so they are consistent. A stage attempt freezes this.
  */
-export async function attachmentSnapshot(db: Queryable, agentId: string, scope: { stage: StageName; skillId: string }): Promise<AttachmentSnapshot> {
+export async function attachmentSnapshot(db: Queryable, agentId: string, scope: { stage: SubagentStageName; skillId: string }): Promise<AttachmentSnapshot> {
   const { rows } = await db.query<SnapshotRow>(
     `select agent.revision as agent_revision, attachment.id, attachment.template_id, attachment.template_version,
             attachment.display_name, attachment.allowed_stages, attachment.revision
@@ -268,7 +268,7 @@ export async function attachmentSnapshot(db: Queryable, agentId: string, scope: 
 }
 
 /** Whether an attachment is still enabled, not removed, at the revision a stage froze, and still covers the stage. For commit-time checks. */
-export async function isAttachmentCurrent(db: Queryable, agentId: string, attachmentId: string, attachmentRevision: number, stage: StageName): Promise<boolean> {
+export async function isAttachmentCurrent(db: Queryable, agentId: string, attachmentId: string, attachmentRevision: number, stage: SubagentStageName): Promise<boolean> {
   if (!isUuid(attachmentId)) return false;
   const { rowCount } = await db.query(
     `select 1 from subagent_attachments
@@ -280,7 +280,7 @@ export async function isAttachmentCurrent(db: Queryable, agentId: string, attach
 
 // ---------------------------------------------------------------------------------------------------------------
 
-function assertStagesAllowed(template: SubagentTemplate, stages: readonly StageName[]): void {
+function assertStagesAllowed(template: SubagentTemplate, stages: readonly SubagentStageName[]): void {
   const denied = stages.filter((stage) => !template.allowedStages.includes(stage));
   if (denied.length > 0) {
     throw new SubagentValidationError(`${template.name} cannot run in ${denied.join(", ")}; it supports ${template.allowedStages.join(", ")}.`);

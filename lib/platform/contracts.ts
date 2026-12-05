@@ -26,6 +26,7 @@ const text = (min: number, max: number) => v.pipe(v.string(), v.trim(), v.minLen
 const count = (max: number) => v.pipe(v.number(), v.integer(), v.minValue(0), v.maxValue(max));
 const positiveInt = (max: number) => v.pipe(v.number(), v.integer(), v.minValue(1), v.maxValue(max));
 const isoTimestamp = v.pipe(v.string(), v.isoTimestamp());
+export const IsoTimestamp = isoTimestamp;
 
 const hasUniqueValues = (items: readonly unknown[]) => new Set(items).size === items.length;
 const uniqueBy = <T>(key: (item: T) => string, message: string) =>
@@ -75,6 +76,8 @@ export type ResearchStatus = v.InferOutput<typeof ResearchStatus>;
 export const JobKind = v.picklist([
   "research.interpret", "research.acquire", "research.evidence", "research.synthesize",
   "mail.decide", "outbox.send", "replay.fresh",
+  // The personal layer (docs/platform/PERSONAL_LAYER.md). The worker leases a kind only when it has a handler for it.
+  "memory.review", "summary.roll", "schedule.run", "notice.send",
 ]);
 export type JobKind = v.InferOutput<typeof JobKind>;
 
@@ -115,8 +118,15 @@ export type ReplayKind = v.InferOutput<typeof ReplayKind>;
 export const SourceKind = v.picklist(["list", "sender"]);
 export type SourceKind = v.InferOutput<typeof SourceKind>;
 
-/** The Flue stages of the platform; also the stages a subagent attachment may be mounted in. */
-export const StageName = v.picklist(["interpret", "research", "synthesis", "classify"]);
+/** The stages a subagent attachment may be mounted in: the four that read or classify mail. */
+export const SubagentStageName = v.picklist(["interpret", "research", "synthesis", "classify"]);
+export type SubagentStageName = v.InferOutput<typeof SubagentStageName>;
+
+/**
+ * Every Flue stage of the platform. `memory_review` and `owner_summary` work on what the owner said, never on mail, and mount
+ * no subagent, so they are not in SubagentStageName (and `subagent_attachments.allowed_stages` does not allow them).
+ */
+export const StageName = v.picklist([...SubagentStageName.options, "memory_review", "owner_summary"]);
 export type StageName = v.InferOutput<typeof StageName>;
 
 export const StageAttemptStatus = v.picklist(["frozen", "dispatched", "settled", "failed", "superseded"]);
@@ -383,6 +393,58 @@ export const Decision = v.pipe(
 export type Decision = v.InferOutput<typeof Decision>;
 
 // ---------------------------------------------------------------------------------------------------------------
+// The personal layer (docs/platform/PERSONAL_LAYER.md): enums mirror the check constraints of migration 004, and the two
+// results below are what the memory_review and owner_summary stages return.
+
+/** Where the owner said it. */
+export const OwnerChannel = v.picklist(["dashboard", "whatsapp"]);
+export type OwnerChannel = v.InferOutput<typeof OwnerChannel>;
+
+export const OwnerTurnKind = v.picklist(["goal", "answers", "approval", "activation", "message", "memory", "profile", "reminder"]);
+export type OwnerTurnKind = v.InferOutput<typeof OwnerTurnKind>;
+
+/** What the agent knows about its owner: one value per key, replaced and never appended. */
+export const ProfileKey = v.picklist(["address_as", "organisation", "role", "timezone", "language", "working_hours", "reply_style"]);
+export type ProfileKey = v.InferOutput<typeof ProfileKey>;
+
+export const ProfileSource = v.picklist(["dashboard", "review"]);
+export type ProfileSource = v.InferOutput<typeof ProfileSource>;
+
+export const NotifyChannel = v.picklist(["whatsapp", "email", "none"]);
+export type NotifyChannel = v.InferOutput<typeof NotifyChannel>;
+
+export const WEEKDAYS = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"] as const;
+export const Weekday = v.picklist(WEEKDAYS);
+export type Weekday = v.InferOutput<typeof Weekday>;
+
+export const MemoryTarget = v.picklist(["preferences", "notes"]);
+export type MemoryTarget = v.InferOutput<typeof MemoryTarget>;
+
+/**
+ * One change a memory review proposes. A review can only add or patch: it never removes, so a model that misreads a turn
+ * cannot erase what the owner told the agent. A patch names the span it replaces (free text, matched in code).
+ */
+export const MemoryOp = v.pipe(
+  v.object({
+    action: v.picklist(["add", "patch"]),
+    old_text: v.optional(text(1, 400)),
+    content: text(1, 400),
+  }),
+  v.check((op) => op.action !== "patch" || op.old_text !== undefined, "A patch needs old_text, the span it replaces."),
+);
+export type MemoryOp = v.InferOutput<typeof MemoryOp>;
+
+export const MemoryReviewResult = v.object({
+  preferences: v.pipe(v.array(MemoryOp), v.maxLength(8)),
+  notes: v.pipe(v.array(MemoryOp), v.maxLength(8)),
+  profile: v.pipe(v.array(v.object({ key: ProfileKey, value: text(1, 120) })), v.maxLength(8)),
+});
+export type MemoryReviewResult = v.InferOutput<typeof MemoryReviewResult>;
+
+export const OwnerSummaryResult = v.object({ text: text(1, 8000) });
+export type OwnerSummaryResult = v.InferOutput<typeof OwnerSummaryResult>;
+
+// ---------------------------------------------------------------------------------------------------------------
 // Email ingress and send wire bodies
 
 const base64DecodedLength = (encoded: string) =>
@@ -442,6 +504,12 @@ export const ResearchSynthesizePayload = v.strictObject({ runId: Uuid, revision:
 export const MailDecidePayload = v.strictObject({ eventId: Uuid });
 export const OutboxSendPayload = v.strictObject({ effectId: Uuid });
 export const ReplayFreshPayload = v.strictObject({ versionId: Uuid });
+// The personal layer's jobs (docs/platform/PERSONAL_LAYER.md). Ids and one timestamp, never the owner's words.
+export const MemoryReviewPayload = v.strictObject({ turnId: Uuid });
+export const SummaryRollPayload = v.strictObject({ uptoTurnId: Uuid });
+/** `occurrence` is the ISO time the schedule fired for, so one occurrence runs at most once. */
+export const ScheduleRunPayload = v.strictObject({ scheduleId: Uuid, occurrence: isoTimestamp });
+export const NoticeSendPayload = v.strictObject({ noticeId: Uuid });
 
 export const JobPayloadSchemas = {
   "research.interpret": ResearchInterpretPayload,
@@ -451,6 +519,10 @@ export const JobPayloadSchemas = {
   "mail.decide": MailDecidePayload,
   "outbox.send": OutboxSendPayload,
   "replay.fresh": ReplayFreshPayload,
+  "memory.review": MemoryReviewPayload,
+  "summary.roll": SummaryRollPayload,
+  "schedule.run": ScheduleRunPayload,
+  "notice.send": NoticeSendPayload,
 } as const satisfies Record<JobKind, v.GenericSchema>;
 
 export type JobPayloads = { [K in JobKind]: v.InferOutput<(typeof JobPayloadSchemas)[K]> };
@@ -544,7 +616,7 @@ export const SourceIdentity = v.pipe(
 export const BindingInput = v.strictObject({ eventId: Uuid });
 export type BindingInput = v.InferOutput<typeof BindingInput>;
 
-const SubagentStages = uniqueList(StageName, 4, 1);
+const SubagentStages = uniqueList(SubagentStageName, 4, 1);
 const SkillScope = v.nullable(uniqueList(Uuid, 50)); // null means every skill.
 const DisplayName = text(1, 80);
 

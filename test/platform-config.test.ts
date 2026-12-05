@@ -5,6 +5,7 @@ import {
   agentEmailAddress,
   cloudflareEmailCredentials,
   composioApiKey,
+  defaultTimezone,
   emailIngressKeyId,
   emailIngressSecret,
   emailSendKeyId,
@@ -12,7 +13,9 @@ import {
   emailSendUrl,
   gmailOwnerPhones,
   mailTransportKind,
+  memoryReviewEnabled,
   outboundDisabledByEnv,
+  ownerTurnRetentionDays,
   platformDatabaseUrl,
   platformFlueDb,
   platformModels,
@@ -49,16 +52,46 @@ test("platformFlueDb defaults under the runs directory, resolves paths, and pass
 });
 
 test("platformModels defaults, falls back to PLATFORM_MODEL, and honors per-stage overrides", () => {
-  const unset = { PLATFORM_MODEL: undefined, PLATFORM_SYNTH_MODEL: undefined, PLATFORM_CLASSIFY_MODEL: undefined };
+  const unset = { PLATFORM_MODEL: undefined, PLATFORM_SYNTH_MODEL: undefined, PLATFORM_CLASSIFY_MODEL: undefined, PLATFORM_MEMORY_MODEL: undefined, PLATFORM_SUMMARY_MODEL: undefined };
   const fallback = "anthropic/claude-sonnet-5-5";
-  assert.deepEqual(withEnv(unset, platformModels), { default: fallback, synth: fallback, classify: fallback });
+  assert.deepEqual(withEnv(unset, platformModels), { default: fallback, synth: fallback, classify: fallback, memory: fallback, summary: fallback });
   assert.deepEqual(withEnv({ ...unset, PLATFORM_MODEL: "faux/base" }, platformModels), {
-    default: "faux/base", synth: "faux/base", classify: "faux/base",
+    default: "faux/base", synth: "faux/base", classify: "faux/base", memory: "faux/base", summary: "faux/base",
   });
-  assert.deepEqual(withEnv({ PLATFORM_MODEL: "faux/base", PLATFORM_SYNTH_MODEL: "faux/synth", PLATFORM_CLASSIFY_MODEL: " faux/classify " }, platformModels), {
-    default: "faux/base", synth: "faux/synth", classify: "faux/classify",
+  assert.deepEqual(withEnv({ ...unset, PLATFORM_MODEL: "faux/base", PLATFORM_SYNTH_MODEL: "faux/synth", PLATFORM_CLASSIFY_MODEL: " faux/classify " }, platformModels), {
+    default: "faux/base", synth: "faux/synth", classify: "faux/classify", memory: "faux/base", summary: "faux/base",
   });
-  assert.deepEqual(withEnv({ ...unset, PLATFORM_MODEL: "", PLATFORM_SYNTH_MODEL: "" }, platformModels).synth, fallback);
+  assert.deepEqual(withEnv({ ...unset, PLATFORM_MODEL: "faux/base", PLATFORM_MEMORY_MODEL: "faux/memory", PLATFORM_SUMMARY_MODEL: "faux/summary" }, platformModels), {
+    default: "faux/base", synth: "faux/base", classify: "faux/base", memory: "faux/memory", summary: "faux/summary",
+  });
+  assert.deepEqual(withEnv({ ...unset, PLATFORM_MODEL: "", PLATFORM_SYNTH_MODEL: "", PLATFORM_MEMORY_MODEL: "" }, platformModels).synth, fallback);
+  assert.equal(withEnv({ ...unset, PLATFORM_MODEL: "", PLATFORM_MEMORY_MODEL: "" }, platformModels).memory, fallback);
+});
+
+test("defaultTimezone is Asia/Dubai unless AQD_DEFAULT_TIMEZONE names a zone, and an offset or a typo is an error that names the variable", () => {
+  assert.equal(withEnv({ AQD_DEFAULT_TIMEZONE: undefined }, defaultTimezone), "Asia/Dubai");
+  assert.equal(withEnv({ AQD_DEFAULT_TIMEZONE: "  " }, defaultTimezone), "Asia/Dubai");
+  assert.equal(withEnv({ AQD_DEFAULT_TIMEZONE: "Europe/London" }, defaultTimezone), "Europe/London");
+  assert.equal(withEnv({ AQD_DEFAULT_TIMEZONE: "UTC" }, defaultTimezone), "UTC");
+  for (const bad of ["GMT+4", "+04:00", "Dubayy", "Mars/Olympus", "Asia/Dubai; drop table"]) {
+    assert.throws(() => withEnv({ AQD_DEFAULT_TIMEZONE: bad }, defaultTimezone), (error: Error) => /AQD_DEFAULT_TIMEZONE must be an IANA time zone name/.test(error.message) && !error.message.includes(bad), bad);
+  }
+});
+
+test("ownerTurnRetentionDays defaults to 180 and takes a whole number of days", () => {
+  assert.equal(withEnv({ AQD_OWNER_TURN_RETENTION_DAYS: undefined }, ownerTurnRetentionDays), 180);
+  assert.equal(withEnv({ AQD_OWNER_TURN_RETENTION_DAYS: " 30 " }, ownerTurnRetentionDays), 30);
+  for (const bad of ["0", "-1", "1.5", "abc", "3651", "1e3"]) {
+    assert.throws(() => withEnv({ AQD_OWNER_TURN_RETENTION_DAYS: bad }, ownerTurnRetentionDays), /AQD_OWNER_TURN_RETENTION_DAYS must be a whole number of days/, bad);
+  }
+});
+
+test("the memory review is on unless AQD_MEMORY_REVIEW is 0", () => {
+  assert.equal(withEnv({ AQD_MEMORY_REVIEW: undefined }, memoryReviewEnabled), true);
+  assert.equal(withEnv({ AQD_MEMORY_REVIEW: "1" }, memoryReviewEnabled), true);
+  assert.equal(withEnv({ AQD_MEMORY_REVIEW: "0" }, memoryReviewEnabled), false);
+  assert.equal(withEnv({ AQD_MEMORY_REVIEW: "false" }, memoryReviewEnabled), false);
+  assert.throws(() => withEnv({ AQD_MEMORY_REVIEW: "off" }, memoryReviewEnabled), /AQD_MEMORY_REVIEW must be 1 or 0/);
 });
 
 test("agentEmailAddress is undefined when unset, lowercased when set, and rejects non-addresses", () => {

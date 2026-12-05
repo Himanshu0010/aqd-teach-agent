@@ -51,16 +51,15 @@ test("startPlatformFlue boots once per process: every caller gets the same promi
   await first;
 });
 
-test("the registry holds the four platform agents under their pinned names, by identity", async () => {
+test("the registry holds the four mail agents under their pinned names, by identity", async () => {
   await startPlatformFlue();
-  assert.equal(PLATFORM_AGENTS.length, 4);
+  // Each agent is found by its own name: the registry is shared with the personal layer's agents, so its whole content is not pinned here.
+  for (const agent of [InterpretGoal, ResearchEvidence, SynthesizeManual, ClassifyMail]) assert.ok(PLATFORM_AGENTS.includes(agent));
   assert.ok(Object.isFrozen(PLATFORM_AGENTS));
-  assert.deepEqual(PLATFORM_AGENT_NAMES, {
-    interpret: "platform-interpret-goal",
-    research: "platform-research-evidence",
-    synthesis: "platform-synthesize-manual",
-    classify: "platform-classify-mail",
-  });
+  assert.equal(PLATFORM_AGENT_NAMES.interpret, "platform-interpret-goal");
+  assert.equal(PLATFORM_AGENT_NAMES.research, "platform-research-evidence");
+  assert.equal(PLATFORM_AGENT_NAMES.synthesis, "platform-synthesize-manual");
+  assert.equal(PLATFORM_AGENT_NAMES.classify, "platform-classify-mail");
   assert.equal(platformAgent("platform-interpret-goal"), InterpretGoal);
   assert.equal(platformAgent("platform-research-evidence"), ResearchEvidence);
   assert.equal(platformAgent("platform-synthesize-manual"), SynthesizeManual);
@@ -99,7 +98,7 @@ test("the initial data schemas accept the frozen ids and reject anything else", 
 });
 
 /** Sends one stage signal straight to an agent and records what the model was shown and which model answered. */
-async function observe(name: keyof typeof PLATFORM_AGENT_NAMES, data: unknown) {
+async function observe(name: "interpret" | "research" | "synthesis" | "classify", data: unknown) {
   const stage = name;
   let context!: SeenContext;
   let modelId = "";
@@ -124,8 +123,11 @@ test("every agent offers only its own result tool and task: no sandbox, browser,
     assert.match(systemOf(context), /None\. No subagents are currently declared/, `${stage}: no delegate is mounted`);
     assert.ok(!systemOf(context).includes("flue-general"), `${stage}: no general-purpose delegate`);
   }
-  assert.deepEqual(RESULT_TOOLS, { interpret: "save_brief", research: "save_findings", synthesis: "save_manual", classify: "save_classification" });
-  assert.deepEqual(STAGE_PARTS, { interpret: "brief", research: "findings", synthesis: "manual", classify: "classification" });
+  assert.deepEqual(
+    [RESULT_TOOLS.interpret, RESULT_TOOLS.research, RESULT_TOOLS.synthesis, RESULT_TOOLS.classify],
+    ["save_brief", "save_findings", "save_manual", "save_classification"],
+  );
+  assert.deepEqual([STAGE_PARTS.interpret, STAGE_PARTS.research, STAGE_PARTS.synthesis, STAGE_PARTS.classify], ["brief", "findings", "manual", "classification"]);
 });
 
 test("every agent is told that mail and evidence are untrusted data, to cite only provided ids, and to prefer the cautious outcome", async () => {

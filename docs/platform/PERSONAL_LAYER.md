@@ -288,6 +288,36 @@ New environment variables. Add every one to `.env.example` and to the Environmen
 | `AQD_MEMORY_REVIEW` | on | `0` turns the post-turn memory review off. |
 | `PLATFORM_MEMORY_MODEL`, `PLATFORM_SUMMARY_MODEL` | `PLATFORM_MODEL` | Models for the two new stages. |
 
+### The two new Flue stages (registered end to end in PR A)
+
+PR A registers both stages everywhere the shared stage registries list them, so PRs B and C only add their agent's instructions and their job handler. The registries are `StageName` and `SubagentStageName` in `contracts.ts`, `PLATFORM_AGENT_NAMES`, `STAGE_PARTS` and `RESULT_TOOLS` in `agents/platform/common.ts`, `PLATFORM_AGENTS` in `lib/platform/flue.ts`, the budgets and specs in `lib/platform/stages.ts`, and `PlatformStages` in `lib/platform/stage-io.ts`.
+
+| | `memory_review` | `owner_summary` |
+|---|---|---|
+| Flue agent | `platform-memory-review` (`agents/platform/memory-review.ts`) | `platform-owner-summary` (`agents/platform/owner-summary.ts`) |
+| Result tool, data part | `save_memory_review`, `memory` | `save_owner_summary`, `summary` |
+| Model | `PLATFORM_MEMORY_MODEL`, else `PLATFORM_MODEL` | `PLATFORM_SUMMARY_MODEL`, else `PLATFORM_MODEL` |
+| Runner method, budget | `memoryReview(input)`, 90 s | `ownerSummary(input)`, 3 minutes |
+| Input (`stage-io.ts`) | `MemoryReviewInput` | `OwnerSummaryInput` |
+| Result (`contracts.ts`) | `MemoryReviewResult` | `OwnerSummaryResult` |
+
+- **Scope.** Both inputs carry `scope: OwnerStageScope = {agentId, jobId, skillId?}`. It is `StageScope` without a required `skillId`, because a WhatsApp turn and a summary of many turns belong to the owner, not to one skill. The runner only needs the agent and the job.
+- **`MemoryReviewInput`**:
+  - `turn {id: uuid, kind: 'goal' | 'answers' | 'message', ownerText: 1..4000, contextText?: ..2000, skillTitle?: ..200}`;
+  - `memory {preferences: {id: uuid, text}[] (<=40), notes: {id: uuid, text}[] (<=40)}`, the active entries only;
+  - `profile {key: ProfileKey, value: ..120}[] (<=7)`.
+- **`MemoryReviewResult`**:
+  - `{preferences: MemoryOp[] (<=8), notes: MemoryOp[] (<=8), profile: {key: ProfileKey, value: 1..120}[] (<=8)}`;
+  - `MemoryOp = {action: 'add' | 'patch', old_text?: 1..400, content: 1..400}`, and a patch requires `old_text`;
+  - there is no `remove`: the schema refuses it, so a review can never erase what the owner told the agent.
+- **`OwnerSummaryInput`**:
+  - `previous: {text: ..8000, uptoAt: iso} | null`;
+  - `turns {at: iso, channel, kind, said: ..3000, context?: ..3000, replied?: ..3000}[]` (1 to 100).
+- **`OwnerSummaryResult`** is `{text: 1..8000}`.
+- **Validation.** The tool refuses a result that breaks its schema (the model gets another turn, and the stage then sees `missing_result`). Beyond the schema nothing is checked against the frozen input, because it holds no ids a result may cite: a memory operation's `old_text` is free text that the writer matches in code, and a profile key is a closed set.
+- **No subagent, ever.** `SubagentStageName` stays the four mail stages (`interpret`, `research`, `synthesis`, `classify`), `subagent_attachments.allowed_stages` is checked against exactly those, and neither agent calls `useSubagent`. Both attempts freeze agent revision 0.
+- **Placeholders.** Both agents ship short placeholder instructions that say which PR writes the full ones. The worker leases no `memory.review` or `summary.roll` job until a handler is wired for it.
+
 ## PR A: foundation (`platform/10-personal-foundation`)
 
 1. **The migration above.** Also add the `JobKind` and `StageName` values in `contracts.ts`, with payload schemas:
@@ -296,7 +326,7 @@ New environment variables. Add every one to `.env.example` and to the Environmen
    - `schedule.run {scheduleId, occurrence}` (occurrence is ISO);
    - `notice.send {noticeId}`.
 
-   The handlers for these come in PRs B to D. Until then the worker must not lease a kind that has no handler: a kind with no handler stays queued, never failed.
+   The handlers for these come in PRs B to D. Until then the worker must not lease a kind that has no handler: a kind with no handler stays queued, never failed. The worker lists the four kinds in its lease order and skips any kind it has no handler for; a PR registers its handler in the worker's handler map.
 2. **`time.ts`, `refusals.ts`, `own-words.ts`, `turns.ts`, `profile.ts`, `context.ts`, `digest.ts`, `commands.ts`**, as laid out above. Each has unit tests.
 3. **Record owner turns** where the owner already acts. Recording is best-effort: a failure to record is logged by class and never fails the owner's action. The call sites:
 

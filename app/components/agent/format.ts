@@ -14,7 +14,7 @@ import type {
   Recipient,
   ResearchStatus,
   Rule,
-  StageName,
+  SubagentStageName,
 } from "@/lib/platform/contracts";
 import type {
   ConnectionView,
@@ -818,7 +818,7 @@ export function usableGmailConnections(connections: readonly ConnectionView[]): 
 // ---------------------------------------------------------------------------------------------------------------
 // Subagents
 
-export const STAGE_NAME_TEXT: Record<StageName, string> = {
+export const STAGE_NAME_TEXT: Record<SubagentStageName, string> = {
   interpret: "Reading your goal",
   research: "Studying examples",
   synthesis: "Writing the manual",

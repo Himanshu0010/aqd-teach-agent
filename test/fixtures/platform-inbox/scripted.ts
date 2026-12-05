@@ -12,6 +12,8 @@ import type {
   ClassifyInput,
   EvidenceBatchInput,
   InterpretInput,
+  MemoryReviewInput,
+  OwnerSummaryInput,
   PlatformStages,
   StageResult,
   SynthesisInput,
@@ -292,5 +294,12 @@ export class ScriptedStages implements PlatformStages {
   }
   async classify(input: ClassifyInput) {
     return ok(scriptedClassification(input));
+  }
+  // The owner-level stages have no scripted behavior yet: the memory and summary work adds it with its handlers.
+  async memoryReview(_input: MemoryReviewInput) {
+    return ok({ preferences: [], notes: [], profile: [] });
+  }
+  async ownerSummary(_input: OwnerSummaryInput) {
+    return ok({ text: "Nothing to summarise." });
   }
 }

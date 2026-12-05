@@ -66,7 +66,7 @@ import {
   type Rule,
   type SkillKind,
   type SourceKind,
-  type StageName,
+  type SubagentStageName,
 } from "./contracts";
 import type { Queryable } from "./db";
 import { isOutboundDisabled } from "./controls";
@@ -1087,7 +1087,7 @@ export type SubagentTemplateView = {
   description: string;
   /** What the subagent may read or do, enforced by the tools mounted for it. */
   capabilities: string[];
-  allowedStages: StageName[];
+  allowedStages: SubagentStageName[];
   /** The scope an attachment starts with. */
   defaultScope: Record<string, unknown>;
   /** The agent already has this template attached. */
@@ -1104,7 +1104,7 @@ export type SubagentView = {
   /** What it can read or do. */
   capabilities: string[];
   /** The stages it is mounted in. */
-  stages: StageName[];
+  stages: SubagentStageName[];
   scope: Record<string, unknown>;
   /** It serves every skill of the agent. */
   allSkills: boolean;

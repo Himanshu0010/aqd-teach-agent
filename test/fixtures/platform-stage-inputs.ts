@@ -3,7 +3,7 @@
 import { randomUUID } from "node:crypto";
 import type pg from "pg";
 import * as v from "valibot";
-import { ManualProposal, type Classification, type EvidenceFindings, type GoalBrief, type Recipient } from "../../lib/platform/contracts";
+import { ManualProposal, type Classification, type EvidenceFindings, type GoalBrief, type MemoryReviewResult, type OwnerSummaryResult, type Recipient } from "../../lib/platform/contracts";
 import { enqueueJob } from "../../lib/platform/jobs";
 import { createEmailSkill } from "../../lib/platform/skills";
 import type {
@@ -11,6 +11,9 @@ import type {
   EvidenceBatchInput,
   EvidencePacketItem,
   InterpretInput,
+  MemoryReviewInput,
+  OwnerStageScope,
+  OwnerSummaryInput,
   StageAttachments,
   StageScope,
   SynthesisInput,
@@ -132,8 +135,46 @@ export const interpretInput = (scope: StageScope, overrides: Partial<InterpretIn
   ...overrides,
 });
 
+/** The input of a memory review of one owner turn: the owner's words, what is remembered already, and the profile. */
+export const memoryReviewInput = (scope: OwnerStageScope, overrides: Partial<MemoryReviewInput> = {}): MemoryReviewInput => ({
+  scope,
+  turn: {
+    id: randomUUID(),
+    kind: "answers",
+    ownerText: "Send me questions on WhatsApp.\nFinance is finance@acme.test.",
+    contextText: "How should bank detail changes be handled?",
+    skillTitle: "Invoice triage",
+  },
+  memory: { preferences: [{ id: randomUUID(), text: "Keep manuals short." }], notes: [] },
+  profile: [{ key: "address_as", value: "Sam" }],
+  ...overrides,
+});
+
+/** The input of a summary of the owner turns since the previous summary. */
+export const ownerSummaryInput = (scope: OwnerStageScope, overrides: Partial<OwnerSummaryInput> = {}): OwnerSummaryInput => ({
+  scope,
+  previous: { text: "Sam runs finance at Acme.", uptoAt: "2026-11-09T10:00:00.000Z" },
+  turns: [
+    { at: "2026-11-10T09:00:00.000Z", channel: "dashboard", kind: "goal", said: "Triage the invoice group inbox." },
+    { at: "2026-11-10T09:30:00.000Z", channel: "whatsapp", kind: "message", said: "How is it going?", replied: "Shadow mode, 3 decisions so far." },
+  ],
+  ...overrides,
+});
+
 // ---------------------------------------------------------------------------------------------------------------
 // What a well-behaved model records
+
+export const memoryReview = (overrides: Partial<MemoryReviewResult> = {}): MemoryReviewResult => ({
+  preferences: [{ action: "add", content: "Ask me questions on WhatsApp." }],
+  notes: [{ action: "add", content: "Finance is finance@acme.test." }],
+  profile: [{ key: "address_as", value: "Sam" }],
+  ...overrides,
+});
+
+export const ownerSummary = (overrides: Partial<OwnerSummaryResult> = {}): OwnerSummaryResult => ({
+  text: "Who: Sam runs finance at Acme.\nWhat we have set up: Invoice triage in shadow mode.",
+  ...overrides,
+});
 
 export const classification = (overrides: Partial<Classification> = {}): Classification => ({
   categories: ["invoice"],

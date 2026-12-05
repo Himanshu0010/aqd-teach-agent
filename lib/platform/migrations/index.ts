@@ -3,6 +3,7 @@
 import { sql as platform001 } from "./001_platform";
 import { sql as platform002 } from "./002_research";
 import { sql as platform003 } from "./003_question_log";
+import { sql as platform004 } from "./004_personal_layer";
 
 export type Migration = { name: string; sql: string };
 
@@ -10,4 +11,5 @@ export const migrations: readonly Migration[] = [
   { name: "001_platform", sql: platform001 },
   { name: "002_research", sql: platform002 },
   { name: "003_question_log", sql: platform003 },
+  { name: "004_personal_layer", sql: platform004 },
 ];

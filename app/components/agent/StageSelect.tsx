@@ -1,7 +1,7 @@
 "use client";
 
 import { STAGE_NAME_TEXT } from "./format";
-import type { StageName } from "@/lib/platform/contracts";
+import type { SubagentStageName } from "@/lib/platform/contracts";
 import styles from "./agent.module.css";
 
 /** Which stages a subagent works in: one checkbox per stage its template allows. */
@@ -12,11 +12,11 @@ export default function StageSelect({
   onChange,
 }: {
   idPrefix: string;
-  options: readonly StageName[];
-  value: readonly StageName[];
-  onChange: (stages: StageName[]) => void;
+  options: readonly SubagentStageName[];
+  value: readonly SubagentStageName[];
+  onChange: (stages: SubagentStageName[]) => void;
 }) {
-  function toggle(stage: StageName, on: boolean) {
+  function toggle(stage: SubagentStageName, on: boolean) {
     onChange(options.filter((option) => (option === stage ? on : value.includes(option))));
   }
   return (

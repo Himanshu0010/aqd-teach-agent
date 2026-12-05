@@ -11,6 +11,8 @@ import { sqlite, start } from "@flue/runtime/node";
 import { ClassifyMail } from "../../agents/platform/classify-mail";
 import { PLATFORM_AGENT_NAMES, type PlatformAgentName } from "../../agents/platform/common";
 import { InterpretGoal } from "../../agents/platform/interpret-goal";
+import { MemoryReview } from "../../agents/platform/memory-review";
+import { OwnerSummary } from "../../agents/platform/owner-summary";
 import { ResearchEvidence } from "../../agents/platform/research-evidence";
 import { SynthesizeManual } from "../../agents/platform/synthesize-manual";
 import { platformFlueDb } from "./config";
@@ -19,7 +21,7 @@ import { markFlueStore, removeFlueStore, restrictFlueStore } from "./flue-store"
 export { PLATFORM_AGENT_NAMES, type PlatformAgentName };
 
 /** Every agent the platform runtime serves, in a fixed order. */
-export const PLATFORM_AGENTS: readonly Agent[] = Object.freeze([InterpretGoal, ResearchEvidence, SynthesizeManual, ClassifyMail]);
+export const PLATFORM_AGENTS: readonly Agent[] = Object.freeze([InterpretGoal, ResearchEvidence, SynthesizeManual, ClassifyMail, MemoryReview, OwnerSummary]);
 
 /** What the model used for one stage attempt. Numbers only: never a prompt, a reply or any mail content. */
 export type StageUsage = {

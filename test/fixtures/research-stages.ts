@@ -1,11 +1,13 @@
 // A fake PlatformStages for research tests: deterministic answers built from the stage input, with every input recorded
 // so tests can assert what a stage was (and was not) shown. Everything is synthetic.
 import * as v from "valibot";
-import { ManualProposal, type Classification, type EvidenceFindings, type GoalBrief, type Recipient } from "../../lib/platform/contracts";
+import { ManualProposal, type Classification, type EvidenceFindings, type GoalBrief, type MemoryReviewResult, type OwnerSummaryResult, type Recipient } from "../../lib/platform/contracts";
 import type {
   ClassifyInput,
   EvidenceBatchInput,
   InterpretInput,
+  MemoryReviewInput,
+  OwnerSummaryInput,
   PlatformStages,
   StageResult,
   SynthesisInput,
@@ -66,6 +68,8 @@ export type StageHooks = {
   researchBatch?: (input: EvidenceBatchInput) => StageResult<EvidenceFindings> | Promise<StageResult<EvidenceFindings>>;
   synthesize?: (input: SynthesisInput) => StageResult<ManualProposal> | Promise<StageResult<ManualProposal>>;
   classify?: (input: ClassifyInput) => StageResult<Classification> | Promise<StageResult<Classification>>;
+  memoryReview?: (input: MemoryReviewInput) => StageResult<MemoryReviewResult> | Promise<StageResult<MemoryReviewResult>>;
+  ownerSummary?: (input: OwnerSummaryInput) => StageResult<OwnerSummaryResult> | Promise<StageResult<OwnerSummaryResult>>;
   proposal?: ProposalOptions;
 };
 
@@ -75,6 +79,8 @@ export class FakeStages implements PlatformStages {
   readonly researchInputs: EvidenceBatchInput[] = [];
   readonly synthesisInputs: SynthesisInput[] = [];
   readonly classifyInputs: ClassifyInput[] = [];
+  readonly memoryReviewInputs: MemoryReviewInput[] = [];
+  readonly ownerSummaryInputs: OwnerSummaryInput[] = [];
 
   constructor(private readonly hooks: StageHooks = {}) {}
 
@@ -104,6 +110,16 @@ export class FakeStages implements PlatformStages {
     this.classifyInputs.push(structuredClone(input));
     if (this.hooks.classify) return this.hooks.classify(input);
     return ok({ categories: input.categories.slice(0, 1).map((category) => category.id), observations: [], abstain: false, reason: "Looks like an invoice." });
+  }
+
+  async memoryReview(input: MemoryReviewInput): Promise<StageResult<MemoryReviewResult>> {
+    this.memoryReviewInputs.push(structuredClone(input));
+    return this.hooks.memoryReview ? this.hooks.memoryReview(input) : ok({ preferences: [], notes: [], profile: [] });
+  }
+
+  async ownerSummary(input: OwnerSummaryInput): Promise<StageResult<OwnerSummaryResult>> {
+    this.ownerSummaryInputs.push(structuredClone(input));
+    return this.hooks.ownerSummary ? this.hooks.ownerSummary(input) : ok({ text: "Nothing to summarise." });
   }
 
   /** Everything the stages other than classify were shown, as one string, for "never saw this" assertions. */
