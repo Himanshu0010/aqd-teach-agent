@@ -2,6 +2,7 @@
 // so tests and processes can change the environment freely. Errors name the variable, never its value.
 import path from "node:path";
 import { canonicalizePhone } from "../auth";
+import { canonicalZone } from "./owner/zone";
 import { RUNS_DIR } from "../store";
 
 export type MailTransportKind = "fake" | "cloudflare-worker" | "cloudflare-rest";
@@ -74,13 +75,10 @@ export const FALLBACK_TIMEZONE = "Asia/Dubai";
 export function defaultTimezone(): string {
   const configured = optional("AQD_DEFAULT_TIMEZONE");
   if (configured === undefined) return FALLBACK_TIMEZONE;
-  try {
-    // Intl accepts a zone in any letter case and also numeric offsets; a zone name has a slash, or is UTC itself.
-    if (!configured.includes("/") && configured.toUpperCase() !== "UTC") throw new RangeError("not a region/city name");
-    return new Intl.DateTimeFormat("en-US", { timeZone: configured }).resolvedOptions().timeZone;
-  } catch {
-    throw new Error("AQD_DEFAULT_TIMEZONE must be an IANA time zone name such as Asia/Dubai.");
-  }
+  // A city or region name, with its capitals put right; a bare offset (GMT+4) is not a zone and is refused.
+  const zone = canonicalZone(configured);
+  if (zone === null) throw new Error("AQD_DEFAULT_TIMEZONE must be an IANA time zone name such as Asia/Dubai.");
+  return zone;
 }
 
 /** How long the owner conversation log is kept, from AQD_OWNER_TURN_RETENTION_DAYS (default 180). The summary keeps the gist. */

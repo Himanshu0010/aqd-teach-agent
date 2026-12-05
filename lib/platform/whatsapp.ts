@@ -43,6 +43,19 @@ export function dashboardUrl(skillId: string, runId?: string): string | undefine
   }
 }
 
+/** The dashboard's home page, when `AQD_PUBLIC_URL` is a secure URL (same rule as `dashboardUrl`); otherwise undefined and replies say to open the dashboard. */
+export function dashboardHomeUrl(): string | undefined {
+  try {
+    const url = new URL(process.env.AQD_PUBLIC_URL ?? "");
+    if (url.protocol !== "https:" || url.username || url.password) return undefined;
+    url.search = "";
+    url.hash = "";
+    return url.href;
+  } catch {
+    return undefined;
+  }
+}
+
 /**
  * The personal agent of the person who owns this verified WhatsApp number, provisioned on first use. Returns null when
  * the platform database is not configured (the legacy browser path then runs unchanged) and for a number that has no

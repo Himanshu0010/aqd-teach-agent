@@ -18,10 +18,14 @@
 //
 // This is system housekeeping: it runs for every agent at once and writes no audit event, since there is no actor and
 // nothing in an audit detail may carry mail content. The worker calls it at most once an hour (lib/platform/worker.ts).
+import { ownerTurnRetentionDays } from "./config";
 import { inTransaction, type Queryable } from "./db";
 
 /** How long the text of a received message is kept. */
 export const MAIL_RETENTION_DAYS = 7;
+
+/** How long the agent's own messages to its owner (`owner_notices`) are kept. */
+export const OWNER_NOTICE_RETENTION_DAYS = 90;
 
 export type PurgeCounts = {
   /** Expired evidence items deleted. */
@@ -148,5 +152,37 @@ export async function purgeExpiredEvidence(db: Queryable, now: Date = new Date()
       payloadsCleared: payloads.rowCount ?? 0,
       classificationsCleared: (decisions.rowCount ?? 0) + (attempts.rowCount ?? 0),
     };
+  });
+}
+
+export type OwnerPurgeCounts = {
+  /** Conversation turns older than AQD_OWNER_TURN_RETENTION_DAYS. */
+  ownerTurns: number;
+  /** Notices to the owner older than OWNER_NOTICE_RETENTION_DAYS. */
+  ownerNotices: number;
+  /** Email verification challenges past their expiry. */
+  emailChallenges: number;
+};
+
+/**
+ * Retention for the personal layer (docs/platform/PERSONAL_LAYER.md, "Retention"), in the same hourly sweep as
+ * `purgeExpiredEvidence`:
+ *
+ * - `owner_turns` older than `AQD_OWNER_TURN_RETENTION_DAYS` (default 180) are deleted. The rolling summary keeps the gist, and
+ *   what was learned from a turn (memory, profile values, schedules) stays with its pointer to the turn cleared.
+ * - `owner_notices` older than 90 days are deleted.
+ * - `email_challenges` past their expiry are deleted: a code that can no longer be used is not kept.
+ *
+ * Runs for every agent at once and writes no audit event: nothing here has an actor, and a turn's words never go in an audit
+ * detail. Running it again changes nothing.
+ */
+export async function purgeExpiredOwnerData(db: Queryable, now: Date = new Date()): Promise<OwnerPurgeCounts> {
+  if (!(now instanceof Date) || Number.isNaN(now.getTime())) throw new TypeError("purgeExpiredOwnerData needs a valid date.");
+  const turnDays = ownerTurnRetentionDays();
+  return inTransaction(db, async (tx) => {
+    const turns = await tx.query("delete from owner_turns where created_at <= $1::timestamptz - $2 * interval '1 day'", [now, turnDays]);
+    const notices = await tx.query("delete from owner_notices where created_at <= $1::timestamptz - $2 * interval '1 day'", [now, OWNER_NOTICE_RETENTION_DAYS]);
+    const challenges = await tx.query("delete from email_challenges where expires_at <= $1", [now]);
+    return { ownerTurns: turns.rowCount ?? 0, ownerNotices: notices.rowCount ?? 0, emailChallenges: challenges.rowCount ?? 0 };
   });
 }

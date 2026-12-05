@@ -116,6 +116,12 @@ export async function findUserByPhone(input: string): Promise<AuthUser | null> {
   return user ? { id: user.id, phone: user.phone } : null;
 }
 
+/** The account with this id (a personal agent's `owner_id`), or null. For work that has the agent and needs the person's phone. */
+export async function findUserById(id: string): Promise<AuthUser | null> {
+  const user = (await readData()).users.find((entry) => entry.id === id);
+  return user ? { id: user.id, phone: user.phone } : null;
+}
+
 export async function listWhatsAppPhones(): Promise<string[]> {
   return (await readData()).users.map(({ phone }) => phone);
 }

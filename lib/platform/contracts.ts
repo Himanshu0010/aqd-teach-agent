@@ -444,6 +444,24 @@ export type MemoryReviewResult = v.InferOutput<typeof MemoryReviewResult>;
 export const OwnerSummaryResult = v.object({ text: text(1, 8000) });
 export type OwnerSummaryResult = v.InferOutput<typeof OwnerSummaryResult>;
 
+/**
+ * The allowlisted record of one approved skill (`skill_recalls.recall`), built in code from the approved version and the owner's
+ * own answers, never from mail or model prose. It lets the next skill's research say "last time you said..." instead of
+ * asking from scratch. Bounds are generous so a stored record always reads back.
+ */
+export const SkillRecall = v.object({
+  title: v.pipe(v.string(), v.maxLength(200)),
+  goal: v.pipe(v.string(), v.maxLength(300)),
+  versionNumber: positiveInt(100_000),
+  mode: ActivationMode,
+  recipients: v.pipe(v.array(v.object({ label: v.pipe(v.string(), v.maxLength(120)), address: v.pipe(v.string(), v.maxLength(320)) })), v.maxLength(20)),
+  sensitiveTopics: v.pipe(v.array(v.pipe(v.string(), v.maxLength(200))), v.maxLength(20)),
+  forbiddenActions: v.pipe(v.array(v.pipe(v.string(), v.maxLength(64))), v.maxLength(10)),
+  answered: v.pipe(v.array(v.object({ prompt: v.pipe(v.string(), v.maxLength(500)), answer: v.pipe(v.string(), v.maxLength(1000)) })), v.maxLength(12)),
+  rules: v.pipe(v.array(v.object({ action: DecisionAction, does: v.pipe(v.string(), v.maxLength(300)) })), v.maxLength(12)),
+});
+export type SkillRecall = v.InferOutput<typeof SkillRecall>;
+
 // ---------------------------------------------------------------------------------------------------------------
 // Email ingress and send wire bodies
 
@@ -642,3 +660,36 @@ export type UpdateAttachmentInput = v.InferOutput<typeof UpdateAttachmentInput>;
 /** An operator's resolution of an effect whose send outcome is unknown. */
 export const ResolveEffectInput = v.strictObject({ resolution: v.picklist(["sent", "not_sent"]) });
 export type ResolveEffectInput = v.InferOutput<typeof ResolveEffectInput>;
+
+// ---------------------------------------------------------------------------------------------------------------
+// Owner API inputs: the personal layer (docs/platform/PERSONAL_LAYER.md)
+
+const Minutes = v.pipe(v.number(), v.integer(), v.minValue(0), v.maxValue(1439));
+
+/**
+ * `PATCH /api/agent/profile`: new profile values (a string sets, null clears) and notification settings. Strict: an unknown
+ * key is refused. The values are bounded again, tighter and per key, by the profile module that applies them.
+ */
+export const ProfilePatchInput = v.pipe(
+  v.strictObject({
+    fields: v.optional(v.record(ProfileKey, v.nullable(v.pipe(v.string(), v.maxLength(500))))),
+    settings: v.optional(
+      v.pipe(
+        v.strictObject({
+          notifyChannel: v.optional(NotifyChannel),
+          /** Minutes since local midnight: the quiet window runs from `quietStart` to `quietEnd`, past midnight when it is the later of the two. */
+          quietStart: v.optional(Minutes),
+          quietEnd: v.optional(Minutes),
+          weekend: v.optional(uniqueList(Weekday, 7)),
+          dailyCap: v.optional(count(20)),
+        }),
+        v.check((settings) => Object.values(settings).some((value) => value !== undefined), "Provide at least one setting."),
+      ),
+    ),
+  }),
+  v.check(
+    (input) => (input.fields !== undefined && Object.keys(input.fields).length > 0) || input.settings !== undefined,
+    "Provide a profile value or a setting to change.",
+  ),
+);
+export type ProfilePatchInput = v.InferOutput<typeof ProfilePatchInput>;

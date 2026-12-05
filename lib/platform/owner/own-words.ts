@@ -1,0 +1,224 @@
+// The own-words check (docs/platform/PERSONAL_LAYER.md, hard boundary 2): lasting memory holds what the OWNER said, and code,
+// not only a prompt, tells their words from anything else. A model that reviews a turn sees the owner's words next to what
+// the agent had shown them (the questions, the manual, a forwarded message), and nothing in its output says which of them a
+// text came from. This module does.
+//
+// A text is `pending` (kept out of every model's sight until the owner confirms it) when
+//  - it holds an email address, a link or a phone number that does not appear in the owner's own words: the `owner_text` of
+//    their goal, answers, message, memory, profile and reminder turns after their last forget, the number of their account,
+//    or the email address they verified; or
+//  - it copies two or more four-word phrases from what the agent had shown them in the turn (`context_text`) that the owner
+//    did not also say.
+//
+// The patterns are linear in the length of the text, so a pasted blob of 100,000 characters cannot stall the check. The
+// check never says what in the text was foreign: the caller reports the rule, not the value.
+import type { Queryable } from "../db";
+import { asciiDigits } from "./refusals";
+import { OWN_WORDS_KINDS } from "./turns";
+
+export type OwnWordsVerdict = "ok" | "pending";
+
+// ---------------------------------------------------------------------------------------------------------------
+// Addresses, links, numbers
+
+/**
+ * An email address. The lookbehind lets a match start only where a run of local-part characters starts: without it every
+ * position inside a long run with no blank in it (a pasted blob of 100,000 characters) is tried in turn, each one reading the
+ * rest of the run, which is quadratic and stalls the process for minutes.
+ */
+const LOCAL_CHAR = "[^\\s@<>\"'(),;:[\\]]";
+const EMAIL = new RegExp(`(?<!${LOCAL_CHAR})${LOCAL_CHAR}+@[^\\s@<>"'(),;[\\]]+\\.\\p{L}{2,}`, "giu");
+const LINK = /\bhttps?:\/\/[^\s<>"')\]]+|\bwww\.[^\s<>"')\]]+/gi;
+const ISO_DATE = /\b\d{4}[-/.]\d{1,2}[-/.]\d{1,2}\b/g;
+const SHORT_DATE = /\b\d{1,2}[-/.]\d{1,2}[-/.]\d{2,4}\b/g;
+const CLOCK_TIME = /\b\d{1,2}:\d{2}(?::\d{2})?\b/g;
+/** Digits joined by single spaces, dots, dashes or brackets, optionally after a plus: a number someone can ring. */
+const NUMBER_RUN = /\+?\d(?:[\d ().-]{5,}\d)/g;
+/** The fewest digits a phone number has here: shorter runs are references and years. */
+const PHONE_DIGITS_MIN = 8;
+const PHONE_DIGITS_MAX = 15;
+
+const trimEnd = (text: string): string => text.replace(/[.,;:!?)]+$/, "");
+/** A link as it is compared: lower case, no scheme, no "www.", no trailing slash or punctuation. */
+const linkKey = (link: string): string => trimEnd(link.toLowerCase()).replace(/^https?:\/\//, "").replace(/^www\./, "").replace(/\/+$/, "");
+
+/** The email addresses and links in a text (addresses in lower case, links normalised). */
+export function handlesIn(text: string): { emails: string[]; links: string[] } {
+  return {
+    emails: [...text.matchAll(EMAIL)].map((match) => trimEnd(match[0].toLowerCase())),
+    links: [...text.matchAll(LINK)].map((match) => linkKey(match[0])).filter(Boolean),
+  };
+}
+
+/** The phone numbers in a text, as digits only. Dates, clock times, addresses and links are set aside first. */
+export function phonesIn(text: string): string[] {
+  // A "#" in place of each, not spaces: a run of digits must not carry on across what was taken out ("10.11.2026-20.11.2026" is two dates).
+  const apart = () => "#";
+  const rest = asciiDigits(text).replace(EMAIL, apart).replace(LINK, apart).replace(SHORT_DATE, apart).replace(ISO_DATE, apart).replace(CLOCK_TIME, apart);
+  return [...rest.matchAll(NUMBER_RUN)].map((match) => match[0].replace(/\D/g, "")).filter((digits) => digits.length >= PHONE_DIGITS_MIN && digits.length <= PHONE_DIGITS_MAX);
+}
+
+/** The same number written another way ("050 123 4567" for "+971 50 123 4567": the trunk 0 and the country code differ) counts when their last 8 digits are the same. */
+const samePhone = (a: string, b: string): boolean => a === b || a.slice(-PHONE_DIGITS_MIN) === b.slice(-PHONE_DIGITS_MIN);
+
+// ---------------------------------------------------------------------------------------------------------------
+// Four-word phrases
+
+const wordsOf = (text: string): string[] =>
+  text
+    .normalize("NFKD")
+    .replace(/\p{M}/gu, "")
+    .toLowerCase()
+    .match(/[\p{L}\p{N}]+/gu) ?? [];
+
+/** Every run of four words in a text. Two texts that share two of them were copied from one another, not worded alike. */
+export function phrasesOf(text: string): Set<string> {
+  const words = wordsOf(text);
+  const phrases = new Set<string>();
+  for (let i = 0; i + 4 <= words.length; i++) phrases.add(words.slice(i, i + 4).join(" "));
+  return phrases;
+}
+
+/** Copied phrases that make a text "not in their words". */
+const COPIED_PHRASES = 2;
+/** How many of the owner's earlier turns are read for their own words (the newest first). */
+const EARLIER_TURNS = 400;
+/** How much of their earlier words is read in all. What is left out is not a reference, so the check says pending more often, never less. */
+const EARLIER_CHARS = 500_000;
+
+// ---------------------------------------------------------------------------------------------------------------
+// The reference and the judgement
+
+/** What a text is compared with. */
+export type OwnWordsReference = {
+  /** The owner's own words (this turn and earlier), lower case. */
+  ownLower: string;
+  /** The same with the scheme and "www." taken out of every link, to find a link written without them. */
+  ownLinks: string;
+  /** The phone numbers (digits) in their own words and of their account. */
+  phones: string[];
+  /** Every email address in their own words and the one they verified (lower case). */
+  emails: Set<string>;
+  /** Every link (normalised) in their own words. */
+  links: Set<string>;
+  /** The four-word phrases of their own words. */
+  said: Set<string>;
+  /** The four-word phrases of what the agent had shown them in the turn. */
+  read: Set<string>;
+};
+
+/** Builds the reference from the owner's words, what they were shown, and the handles that are theirs without their saying so. */
+export function buildReference(input: { ownWords: readonly string[]; shown?: string; phones?: readonly string[]; emails?: readonly string[] }): OwnWordsReference {
+  const own = input.ownWords.join("\n");
+  const mine = handlesIn(own);
+  return {
+    ownLower: own.toLowerCase(),
+    ownLinks: own.toLowerCase().replace(/https?:\/\//g, "").replace(/www\./g, ""),
+    phones: [...phonesIn(own), ...(input.phones ?? []).flatMap((phone) => phonesIn(phone))],
+    emails: new Set([...mine.emails, ...(input.emails ?? []).map((email) => email.toLowerCase())]),
+    links: new Set(mine.links),
+    said: phrasesOf(own),
+    read: phrasesOf(input.shown ?? ""),
+  };
+}
+
+/** Whether a text holds a handle or copied wording that is not the owner's own, judged against a reference. */
+export function judgeText(reference: OwnWordsReference, text: string): OwnWordsVerdict {
+  const found = handlesIn(text);
+  const numbers = phonesIn(text);
+  const foreign =
+    found.emails.some((email) => !reference.emails.has(email) && !reference.ownLower.includes(email)) ||
+    found.links.some((link) => !reference.links.has(link) && !reference.ownLinks.includes(link)) ||
+    numbers.some((number) => !reference.phones.some((phone) => samePhone(phone, number)));
+  if (foreign) return "pending";
+  const wanted = phrasesOf(text);
+  if (wanted.size >= COPIED_PHRASES) {
+    let copied = 0;
+    for (const phrase of wanted) if (!reference.said.has(phrase) && reference.read.has(phrase) && ++copied >= COPIED_PHRASES) return "pending";
+  }
+  return "ok";
+}
+
+/** True when a text has anything that needs comparing, so a plain sentence never costs a database read. Wording is only compared when there is a turn to compare it with. */
+function needsReference(text: string, withTurn: boolean): boolean {
+  if (withTurn && phrasesOf(text).size >= COPIED_PHRASES) return true;
+  const found = handlesIn(text);
+  return found.emails.length > 0 || found.links.length > 0 || phonesIn(text).length > 0;
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// From the database
+
+export type OwnWordsOptions = {
+  /**
+   * The turn whose words are the reference: its own words count as the owner's, and its `context_text` (what the agent had
+   * shown them) is what copied wording is looked for in. Without it only handles are checked.
+   */
+  turnId?: string;
+  /** The phone number of the owner's account (their sign-in number): it is theirs without their saying so in a turn. */
+  phone?: string;
+};
+
+type TurnRow = { owner_text: string };
+
+/** Reads the owner's words, scoped to the agent and to after their last forget. */
+async function loadReference(db: Queryable, agentId: string, options: OwnWordsOptions): Promise<OwnWordsReference> {
+  const agent = await db.query<{ forgot_at: Date | null }>("select forgot_at from personal_agents where id = $1", [agentId]);
+  const forgotAt = agent.rows[0]?.forgot_at ?? null;
+  const kinds = [...OWN_WORDS_KINDS];
+
+  let shown = "";
+  const ownWords: string[] = [];
+  if (options.turnId !== undefined && /^[0-9a-f-]{36}$/i.test(options.turnId)) {
+    const turn = await db.query<{ owner_text: string; context_text: string | null; kind: string; after_forget: boolean }>(
+      "select owner_text, context_text, kind, ($3::timestamptz is null or created_at > $3) as after_forget from owner_turns where id = $1 and agent_id = $2",
+      [options.turnId, agentId, forgotAt],
+    );
+    const row = turn.rows[0];
+    if (row?.after_forget) {
+      shown = row.context_text ?? "";
+      if (kinds.includes(row.kind as (typeof kinds)[number])) ownWords.push(row.owner_text);
+    }
+  }
+
+  // Newest first, and no more than EARLIER_CHARS of it: the check can run inside a write's transaction, so what it reads is bounded.
+  const earlier = await db.query<TurnRow>(
+    `select owner_text from owner_turns
+     where agent_id = $1 and kind = any($2::text[]) and ($3::timestamptz is null or created_at > $3)
+     order by created_at desc, id desc limit $4`,
+    [agentId, kinds, forgotAt, EARLIER_TURNS],
+  );
+  let room = EARLIER_CHARS;
+  for (const row of earlier.rows) {
+    ownWords.push(row.owner_text.slice(0, room));
+    room -= row.owner_text.length;
+    if (room <= 0) break;
+  }
+
+  const settings = await db.query<{ notify_email: string }>("select notify_email from owner_settings where agent_id = $1 and notify_email is not null and notify_email_verified_at is not null", [agentId]);
+  return buildReference({
+    ownWords,
+    shown,
+    phones: options.phone === undefined ? [] : [options.phone],
+    emails: settings.rows.map((row) => row.notify_email),
+  });
+}
+
+/**
+ * A function that says, for each text the agent wants to keep, whether it is the owner's own words (`ok`) or holds something
+ * that is not (`pending`). The owner's turns are read at most once, when the first text that needs them is checked, so a batch
+ * of operations costs one read. Always scoped to `agentId`.
+ */
+export function ownWordsChecker(db: Queryable, agentId: string, options: OwnWordsOptions = {}): (text: string) => Promise<OwnWordsVerdict> {
+  let reference: Promise<OwnWordsReference> | undefined;
+  return async (text) => {
+    if (!needsReference(text, options.turnId !== undefined)) return "ok";
+    reference ??= loadReference(db, agentId, options);
+    return judgeText(await reference, text);
+  };
+}
+
+/** `ok` when `text` is in the owner's own words, `pending` when it carries an address, link or number they never wrote, or wording copied from what they were shown. */
+export async function ownWordsCheck(db: Queryable, agentId: string, text: string, options: OwnWordsOptions = {}): Promise<OwnWordsVerdict> {
+  return ownWordsChecker(db, agentId, options)(text);
+}

@@ -41,7 +41,7 @@ import { DEFAULT_SEND_DEADLINE_MS, handleOutboxSend, reconcileStalledEffects } f
 import { createResearchHandlers, EVIDENCE_CONCURRENCY, failRunOfFailedJob, failStalledRuns, settleRevokedRuns } from "./research";
 import { freshSimulation, ReplayError, ReplayInterruptedError } from "./replay";
 import type { FlueStoreState } from "./flue-store";
-import { purgeExpiredEvidence } from "./retention";
+import { purgeExpiredEvidence, purgeExpiredOwnerData } from "./retention";
 import type { PlatformStages } from "./stage-io";
 import { attachmentCheckerFor, setAttachmentChecker, StageInputError } from "./stages";
 import type { GmailEvidenceSource } from "./sources/gmail";
@@ -805,6 +805,13 @@ class Worker implements PlatformWorker {
     } catch (error) {
       this.nextRetentionAt = at.getTime() + Math.min(this.retentionIntervalMs, RETENTION_RETRY_MS);
       this.logger.error("sweep.retention_failed", { error: describeFailure(error) });
+    }
+    // The personal layer's housekeeping (old conversation turns and notices, spent email codes) shares the sweep and fails on its own.
+    try {
+      const counts = await purgeExpiredOwnerData(this.pool, at);
+      if (Object.values(counts).some((count) => count > 0)) this.logger.info("retention.owner_purged", { ...counts });
+    } catch (error) {
+      this.logger.error("sweep.owner_retention_failed", { error: describeFailure(error) });
     }
   }
 
