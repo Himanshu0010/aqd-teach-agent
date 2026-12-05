@@ -162,7 +162,46 @@ export type OwnerPurgeCounts = {
   ownerNotices: number;
   /** Email verification challenges past their expiry. */
   emailChallenges: number;
+  /** Results of finished memory-review and summary stages older than MAIL_RETENTION_DAYS, whose text was cleared. */
+  ownerStageResults: number;
 };
+
+/**
+ * What stands in for the result of a memory-review or owner-summary stage once it is cleared: a value its schema accepts that
+ * says nothing (no memory to keep; a summary that is only "(cleared)"). The row cannot go: a settled attempt must have a result.
+ */
+export const CLEARED_OWNER_STAGE_RESULTS = Object.freeze({
+  memory_review: Object.freeze({ preferences: [], notes: [], profile: [] }),
+  owner_summary: Object.freeze({ text: "(cleared)" }),
+});
+
+/**
+ * Clears the result of settled `memory_review` and `owner_summary` attempts. Those results are what the model wrote from the
+ * owner's own words: the memory it proposed, the whole rolling summary. The summary and the memory are kept (and forgotten) in
+ * their own tables, but the attempt row keeps a second copy of the text for as long as the row exists, past the retention of
+ * the turns and past a forget, so it has to be cleared too.
+ *
+ * - `agentId`: only this agent's attempts (a forget). Without it, every agent's (the retention sweep).
+ * - `finishedBefore`: only attempts last touched before this moment whose job is over (done, failed or cancelled), so a result a
+ *   job may still read back is never cleared under it. Without it, every settled attempt (a forget does not wait).
+ *
+ * Returns how many attempts it cleared; running it again clears nothing.
+ */
+export async function clearOwnerStageResults(db: Queryable, options: { agentId?: string; finishedBefore?: Date } = {}): Promise<number> {
+  const { rowCount } = await db.query(
+    `update stage_attempts a
+     set result = case a.stage when 'memory_review' then $1::jsonb else $2::jsonb end
+     where a.stage in ('memory_review', 'owner_summary') and a.status = 'settled' and a.result is not null
+       and a.result is distinct from (case a.stage when 'memory_review' then $1::jsonb else $2::jsonb end)
+       and ($3::uuid is null or a.agent_id = $3::uuid)
+       and ($4::timestamptz is null or (
+         a.updated_at <= $4::timestamptz
+         and exists (select 1 from jobs j where j.id = a.job_id and j.agent_id = a.agent_id and j.status in ('done', 'failed', 'cancelled'))
+       ))`,
+    [JSON.stringify(CLEARED_OWNER_STAGE_RESULTS.memory_review), JSON.stringify(CLEARED_OWNER_STAGE_RESULTS.owner_summary), options.agentId ?? null, options.finishedBefore ?? null],
+  );
+  return rowCount ?? 0;
+}
 
 /**
  * Retention for the personal layer (docs/platform/PERSONAL_LAYER.md, "Retention"), in the same hourly sweep as
@@ -172,6 +211,8 @@ export type OwnerPurgeCounts = {
  *   what was learned from a turn (memory, profile values, schedules) stays with its pointer to the turn cleared.
  * - `owner_notices` older than 90 days are deleted.
  * - `email_challenges` past their expiry are deleted: a code that can no longer be used is not kept.
+ * - The results of finished `memory_review` and `owner_summary` stage attempts are cleared after MAIL_RETENTION_DAYS, like what a
+ *   classifier wrote about a message: they hold the owner's words as the model reworded them (see `clearOwnerStageResults`).
  *
  * Runs for every agent at once and writes no audit event: nothing here has an actor, and a turn's words never go in an audit
  * detail. Running it again changes nothing.
@@ -183,6 +224,7 @@ export async function purgeExpiredOwnerData(db: Queryable, now: Date = new Date(
     const turns = await tx.query("delete from owner_turns where created_at <= $1::timestamptz - $2 * interval '1 day'", [now, turnDays]);
     const notices = await tx.query("delete from owner_notices where created_at <= $1::timestamptz - $2 * interval '1 day'", [now, OWNER_NOTICE_RETENTION_DAYS]);
     const challenges = await tx.query("delete from email_challenges where expires_at <= $1", [now]);
-    return { ownerTurns: turns.rowCount ?? 0, ownerNotices: notices.rowCount ?? 0, emailChallenges: challenges.rowCount ?? 0 };
+    const results = await clearOwnerStageResults(tx, { finishedBefore: new Date(now.getTime() - MAIL_RETENTION_DAYS * 86_400_000) });
+    return { ownerTurns: turns.rowCount ?? 0, ownerNotices: notices.rowCount ?? 0, emailChallenges: challenges.rowCount ?? 0, ownerStageResults: results };
   });
 }

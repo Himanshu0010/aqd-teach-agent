@@ -163,24 +163,30 @@ export type SetProfileFieldInput = {
 export async function setProfileField(db: Queryable, input: SetProfileFieldInput): Promise<ProfileField> {
   const value = normalizeProfileValue(input.key, input.value);
   const key = input.key as ProfileKey;
-  let turnId: string | null = null;
-  if (input.source === "review") {
-    if (input.turnId === undefined || !isUuid(input.turnId)) throw new ProfileError("not_own_words", "A profile value from a review needs the turn it came from.");
-    const { rows } = await db.query<{ stale: boolean }>(
+  if (input.source !== "review") {
+    return upsertField(db, input.agentId, key, value, input.source, input.turnId !== undefined && isUuid(input.turnId) ? input.turnId : null);
+  }
+  const turnId = input.turnId;
+  if (turnId === undefined || !isUuid(turnId)) throw new ProfileError("not_own_words", "A profile value from a review needs the turn it came from.");
+  // The checks and the write are one unit under a lock on the agent's row. A forget updates that row, so it waits for a write
+  // that is under way (which then lands before it and is cleared with the rest), and a write that begins after it reads the new
+  // `forgot_at` and is refused: without the lock a review whose turn was checked a moment before the forget could still write
+  // what the owner had just asked the agent to forget.
+  return inTransaction(db, async (tx) => {
+    const locked = await tx.query("select 1 from personal_agents where id = $1 for no key update", [input.agentId]);
+    if (locked.rowCount !== 1) throw new ProfileError("not_own_words", "A profile value from a review needs a turn of this owner.");
+    const { rows } = await tx.query<{ stale: boolean }>(
       `select (a.forgot_at is not null and t.created_at <= a.forgot_at) as stale
        from owner_turns t join personal_agents a on a.id = t.agent_id where t.id = $1 and t.agent_id = $2`,
-      [input.turnId, input.agentId],
+      [turnId, input.agentId],
     );
     if (!rows[0]) throw new ProfileError("not_own_words", "A profile value from a review needs a turn of this owner.");
     if (rows[0].stale) throw new ProfileError("forgotten", "That was said before the owner asked to be forgotten, so it is not kept.");
-    if ((await ownWordsCheck(db, input.agentId, value, { turnId: input.turnId, ...(input.phone === undefined ? {} : { phone: input.phone }) })) !== "ok") {
+    if ((await ownWordsCheck(tx, input.agentId, value, { turnId, ...(input.phone === undefined ? {} : { phone: input.phone }) })) !== "ok") {
       throw new ProfileError("not_own_words", `${PROFILE_LABELS[key]} has an address, link or number, or wording, that the owner did not write themselves, so it is not kept.`);
     }
-    turnId = input.turnId;
-  } else if (input.turnId !== undefined && isUuid(input.turnId)) {
-    turnId = input.turnId;
-  }
-  return upsertField(db, input.agentId, key, value, input.source, turnId);
+    return upsertField(tx, input.agentId, key, value, "review", turnId);
+  });
 }
 
 async function upsertField(db: Queryable, agentId: string, key: ProfileKey, value: string, source: ProfileSource, turnId: string | null): Promise<ProfileField> {

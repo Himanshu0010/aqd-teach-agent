@@ -233,6 +233,21 @@ test("a summary written before the owner's last forget is not read", { skip }, a
   });
 });
 
+test("a summary that was being written while the owner forgot is not read: it lands after the forget but covers turns from before it", { skip }, async () => {
+  await withTestSchema(async (pool) => {
+    const agent = await newAgent(pool);
+    await pool.query("update personal_agents set forgot_at = now() - interval '1 hour' where id = $1", [agent.id]);
+    // Written now (after the forget), from a conversation that ended two hours ago (before it).
+    await pool.query("insert into owner_summaries (agent_id, upto_turn_id, upto_at, text, model) values ($1, $2, now() - interval '2 hours', 'Said before the forget', 'm')", [agent.id, randomUUID()]);
+    const stale = await ownerContext(pool, agent.id, { purpose: "whatsapp" });
+    assert.equal(stale.summary, null);
+    assert.equal(renderOwnerContext(stale, "whatsapp"), "");
+    // One that covers what was said after the forget is read.
+    await pool.query("insert into owner_summaries (agent_id, upto_turn_id, upto_at, text, model) values ($1, $2, now() - interval '10 minutes', 'Said after the forget', 'm')", [agent.id, randomUUID()]);
+    assert.equal((await ownerContext(pool, agent.id, { purpose: "whatsapp" })).summary?.text, "Said after the forget");
+  });
+});
+
 test("an agent that does not exist has an empty context", { skip }, async () => {
   await withTestSchema(async (pool) => {
     const context = await ownerContext(pool, randomUUID(), { purpose: "whatsapp" });

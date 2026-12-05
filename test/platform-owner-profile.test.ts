@@ -163,6 +163,31 @@ test("a value from a review needs a turn of this owner, and is refused for a tur
   });
 });
 
+test("a forget that is under way gates a review write already in flight: the write waits for it, then is refused", { skip }, async () => {
+  await withTestSchema(async (pool) => {
+    const agent = await newAgent(pool);
+    const turn = await recordOwnerTurn(pool, { agentId: agent.id, channel: "whatsapp", kind: "message", ownerText: "Call me Sam" });
+    // The owner asks to be forgotten: the transaction has set `forgot_at` but has not committed yet.
+    const forget = await pool.connect();
+    try {
+      await forget.query("begin");
+      await forget.query("update personal_agents set forgot_at = now() where id = $1", [agent.id]);
+      // A review of a turn that began before the forget gets as far as writing while that transaction is still open.
+      let settled = false;
+      const write = setProfileField(pool, { agentId: agent.id, key: "address_as", value: "Sam", source: "review", turnId: turn.id }).finally(() => {
+        settled = true;
+      });
+      await new Promise((resolve) => setTimeout(resolve, 250));
+      assert.equal(settled, false, "the write waits for the forget instead of reading the old forgot_at and going ahead");
+      await forget.query("commit");
+      await assert.rejects(write, refusedWith("forgotten"));
+      assert.equal((await getProfileFields(pool, agent.id)).length, 0, "nothing the owner asked to be forgotten was written");
+    } finally {
+      forget.release();
+    }
+  });
+});
+
 test("a review's profile value is refused, not kept pending, when it holds what the owner never wrote", { skip }, async () => {
   await withTestSchema(async (pool) => {
     const agent = await newAgent(pool);

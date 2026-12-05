@@ -55,9 +55,12 @@ export async function ownerContext(db: Queryable, agentId: string, options: Owne
       "select id, target, text from agent_memories where agent_id = $1 and state = 'active' order by created_at, id",
       [agentId],
     ),
+    // A summary is read only when it was written after the forget AND covers conversation after it: one that was being written
+    // while the owner forgot (its model call began before, its row landed after) has a new `created_at` but is made of turns the
+    // owner asked to be forgotten, so `upto_at` (the newest turn it covers) has to be after the forget too.
     db.query<{ text: string; upto_at: Date }>(
       `select s.text, s.upto_at from owner_summaries s join personal_agents a on a.id = s.agent_id
-       where s.agent_id = $1 and (a.forgot_at is null or s.created_at > a.forgot_at)
+       where s.agent_id = $1 and (a.forgot_at is null or (s.created_at > a.forgot_at and s.upto_at > a.forgot_at))
        order by s.created_at desc, s.id desc limit 1`,
       [agentId],
     ),
