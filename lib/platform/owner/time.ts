@@ -245,6 +245,27 @@ export function nextOccurrence(recurrence: Recurrence, after: Date | number, zon
   throw new RangeError("No next occurrence found.");
 }
 
+/** What `recurrenceOf` reads of a schedule: whether it repeats, when, and who made it. */
+export type ScheduleShape = {
+  kind: string;
+  repeat: Recurrence["repeat"] | null;
+  /** Minutes since the owner's local midnight; null for a one-off. */
+  localTime: number | null;
+  weekday: number | null;
+  createdBy: "system" | "owner";
+};
+
+/**
+ * The recurrence of a schedule, or null for a one-off. A system weekly review follows the owner's weekend (the first working day
+ * of the week, Monday unless it is a weekend day) rather than a weekday stored once, so changing the weekend moves it.
+ */
+export function recurrenceOf(schedule: ScheduleShape, weekend: readonly Weekday[]): Recurrence | null {
+  if (schedule.repeat === null || schedule.localTime === null) return null;
+  const weekday =
+    schedule.repeat !== "weekly" ? undefined : schedule.createdBy === "system" && schedule.kind === "weekly_review" ? firstWorkingWeekday(weekend) : (schedule.weekday ?? 1);
+  return { repeat: schedule.repeat, localTime: schedule.localTime, ...(weekday === undefined ? {} : { weekday }), weekend };
+}
+
 // ---------------------------------------------------------------------------------------------------------------
 // What the owner meant: "in 2h", "tomorrow 09:00", "monday 9am", an ISO time
 

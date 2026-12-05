@@ -25,7 +25,7 @@ import { buildDigestFacts, renderDigest } from "./digest";
 import { insertNotice, queueOwnerNotice, resolveDestination, startOfLocalDay, type QueueNoticeResult } from "./notices";
 import { getOwnerSettings, ownerZone } from "./profile";
 import { buildScheduleContent } from "./schedule-content";
-import { afterQuietHours, firstWorkingWeekday, formatLocalDate, isQuiet, localParts, nextOccurrence, wallTimeToInstant, type Recurrence } from "./time";
+import { afterQuietHours, firstWorkingWeekday, formatLocalDate, isQuiet, localParts, nextOccurrence, recurrenceOf, wallTimeToInstant } from "./time";
 
 export type ScheduleKind = "daily_digest" | "weekly_review" | "review_reminder" | "shadow_check" | "reminder";
 export type SystemScheduleKind = Exclude<ScheduleKind, "reminder">;
@@ -119,16 +119,9 @@ export const MISSED_AFTER_MS = 6 * 60 * 60_000;
 const MAX_CAP_DEFER_MS = 3 * 24 * 60 * 60_000;
 const DEFAULT_SWEEP_LIMIT = 20;
 
-/**
- * The recurrence of a schedule, or null for a one-off. A system weekly review follows the owner's weekend (the first working day
- * of the week, Monday unless it is a weekend day) rather than a weekday stored once, so changing the weekend moves it.
- */
-export function recurrenceOf(schedule: Pick<Schedule, "kind" | "repeat" | "localTime" | "weekday" | "createdBy">, weekend: readonly Weekday[]): Recurrence | null {
-  if (schedule.repeat === null || schedule.localTime === null) return null;
-  const weekday =
-    schedule.repeat !== "weekly" ? undefined : schedule.createdBy === "system" && schedule.kind === "weekly_review" ? firstWorkingWeekday(weekend) : (schedule.weekday ?? 1);
-  return { repeat: schedule.repeat, localTime: schedule.localTime, ...(weekday === undefined ? {} : { weekday }), weekend };
-}
+// `recurrenceOf` lives in time.ts (the profile re-times schedules when the owner's zone changes, and schedules.ts imports the profile);
+// it is re-exported here, where it was first defined.
+export { recurrenceOf };
 
 // ---------------------------------------------------------------------------------------------------------------
 // Reading

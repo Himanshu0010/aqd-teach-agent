@@ -17,6 +17,7 @@ import { inTransaction, type Queryable } from "../db";
 import { cancelJobs } from "../jobs";
 import { clearOwnerStageResults } from "../retention";
 import { CODE_REMOVED } from "./notices";
+import { ownerZone, retimeIfZoneChanged } from "./profile";
 import { cancelOwnerReminders, FORGOTTEN_REMINDER_BODY } from "./reminders";
 
 export type ForgetCounts = {
@@ -45,8 +46,11 @@ export async function forgetEverything(db: Queryable, agentId: string, actor: st
     // The lock every writer of this agent's memory takes (and the one the update below takes anyway): a write in flight finishes first.
     await tx.query("select 1 from personal_agents where id = $1 for no key update", [agentId]);
 
+    const zoneBefore = await ownerZone(tx, agentId);
     const memories = await tx.query("delete from agent_memories where agent_id = $1", [agentId]);
     const profile = await tx.query("delete from owner_profile_fields where agent_id = $1", [agentId]);
+    // The profile held the owner's zone; without it they are read in the deployment's default, and the schedules follow (profile.ts).
+    await retimeIfZoneChanged(tx, agentId, zoneBefore);
     const summaries = await tx.query("delete from owner_summaries where agent_id = $1", [agentId]);
     const recalls = await tx.query("delete from skill_recalls where agent_id = $1", [agentId]);
     const turns = await tx.query("delete from owner_turns where agent_id = $1", [agentId]);
