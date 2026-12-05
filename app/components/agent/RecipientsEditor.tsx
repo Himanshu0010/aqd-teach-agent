@@ -1,0 +1,109 @@
+"use client";
+
+import { blankRecipientRow, suggestRecipientId, MAX_RECIPIENTS, type RecipientErrors, type RecipientRow } from "./format";
+import styles from "./skill-page.module.css";
+
+/**
+ * The destinations the agent may forward to: a name, an address, and an id the rules use. Rows that came with the manual
+ * keep their id (the rules refer to it). Nothing is forwarded to an address that is not listed and approved here.
+ */
+export default function RecipientsEditor({
+  rows,
+  errors,
+  missing,
+  onChange,
+  idPrefix,
+}: {
+  rows: RecipientRow[];
+  errors: RecipientErrors[];
+  /** Ids that rules forward to but that are not in the list. */
+  missing: string[];
+  onChange: (rows: RecipientRow[]) => void;
+  idPrefix: string;
+}) {
+  const update = (key: string, patch: Partial<RecipientRow>) => onChange(rows.map((row) => (row.key === key ? { ...row, ...patch } : row)));
+  const taken = (except: string) => new Set(rows.filter((row) => row.key !== except).map((row) => row.id.trim()));
+  const nextKey = () => `new-${Date.now().toString(36)}-${rows.length}`;
+
+  return (
+    <fieldset className={styles.recipients}>
+      <legend>Approved destinations</legend>
+      <p className={styles.hint}>Where the agent may forward mail. In shadow mode it only logs what it would send.</p>
+      {rows.length === 0 && <p className={styles.muted}>No destinations yet. The agent will not forward anything until you add one.</p>}
+      <ul className={styles.recipientList}>
+        {rows.map((row, index) => {
+          const error = errors[index] ?? {};
+          const base = `${idPrefix}-${row.key}`;
+          return (
+            <li key={row.key} className={styles.recipientRow}>
+              <div className={styles.group}>
+                <label htmlFor={`${base}-label`}>Name</label>
+                <input
+                  id={`${base}-label`}
+                  className="input"
+                  value={row.label}
+                  maxLength={120}
+                  placeholder="Legal team"
+                  aria-invalid={!!error.label}
+                  onChange={(event) => update(row.key, { label: event.target.value })}
+                  onBlur={() => {
+                    if (!row.locked && row.id.trim() === "" && row.label.trim() !== "") update(row.key, { id: suggestRecipientId(row.label, taken(row.key)) });
+                  }}
+                />
+                {error.label && <p className={styles.fieldError} role="alert">{error.label}</p>}
+              </div>
+              <div className={styles.group}>
+                <label htmlFor={`${base}-address`}>Email address</label>
+                <input
+                  id={`${base}-address`}
+                  className="input"
+                  type="email"
+                  inputMode="email"
+                  autoCapitalize="none"
+                  spellCheck={false}
+                  value={row.address}
+                  maxLength={254}
+                  placeholder="legal@example.com"
+                  aria-invalid={!!error.address}
+                  onChange={(event) => update(row.key, { address: event.target.value })}
+                />
+                {error.address && <p className={styles.fieldError} role="alert">{error.address}</p>}
+              </div>
+              <div className={styles.group}>
+                <label htmlFor={`${base}-id`}>Id</label>
+                <input
+                  id={`${base}-id`}
+                  className={`input ${styles.mono}`}
+                  value={row.id}
+                  maxLength={64}
+                  readOnly={row.locked}
+                  spellCheck={false}
+                  autoCapitalize="none"
+                  placeholder="legal-team"
+                  aria-invalid={!!error.id}
+                  aria-describedby={row.locked ? `${base}-locked` : undefined}
+                  onChange={(event) => update(row.key, { id: event.target.value })}
+                />
+                {row.locked && <span id={`${base}-locked`} className={styles.hint}>Used by the rules</span>}
+                {error.id && <p className={styles.fieldError} role="alert">{error.id}</p>}
+              </div>
+              <button type="button" className="btn secondary compact" onClick={() => onChange(rows.filter((candidate) => candidate.key !== row.key))} aria-label={`Remove destination ${index + 1}`}>
+                Remove
+              </button>
+            </li>
+          );
+        })}
+      </ul>
+      {missing.length > 0 && (
+        <p className="notice warn" role="alert">
+          A rule forwards to {missing.map((id) => `“${id}”`).join(", ")}, which is not in this list. Add a destination with that id, or the manual cannot be approved.
+        </p>
+      )}
+      <div className={styles.actions}>
+        <button type="button" className="btn secondary compact" onClick={() => onChange([...rows, blankRecipientRow(nextKey())])} disabled={rows.length >= MAX_RECIPIENTS}>
+          Add a destination
+        </button>
+      </div>
+    </fieldset>
+  );
+}
