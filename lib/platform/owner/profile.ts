@@ -330,7 +330,7 @@ export async function updateOwnerSettings(db: Queryable, agentId: string, patch:
     if (next.notifyChannel === "email") {
       const verified = await tx.query("select 1 from owner_settings where agent_id = $1 and notify_email is not null and notify_email_verified_at is not null for update", [agentId]);
       if (verified.rowCount !== 1) {
-        throw new ProfileError("email_unverified", "Email notices need an email address you have verified, and there is no way to verify one yet. Choose WhatsApp or none.");
+        throw new ProfileError("email_unverified", "Email notices need an email address you have verified. Verify one in the Updates tab first, or choose WhatsApp or none.");
       }
     }
     const weekend = next.weekend === undefined ? null : [...new Set(next.weekend)].sort((a, b) => WEEKDAYS.indexOf(a) - WEEKDAYS.indexOf(b));

@@ -1038,7 +1038,7 @@ export function settingsDraftOf(settings: OwnerSettingsView): SettingsDraft {
 export function settingsProblem(draft: SettingsDraft, settings: Pick<OwnerSettingsView, "notifyEmailVerified" | "maxDailyCap">): string | null {
   if (timeToMinutes(draft.quietStart) === null || timeToMinutes(draft.quietEnd) === null) return "Give the quiet hours as times of day.";
   if (!/^\d{1,2}$/.test(draft.dailyCap.trim()) || Number(draft.dailyCap) > settings.maxDailyCap) return `The most messages a day must be a whole number from 0 to ${settings.maxDailyCap}.`;
-  if (draft.notifyChannel === "email" && !settings.notifyEmailVerified) return "Email needs an address you have verified, and there is no way to verify one yet. Choose WhatsApp or nowhere.";
+  if (draft.notifyChannel === "email" && !settings.notifyEmailVerified) return "Email needs an address you have verified. Verify one in the Updates tab first, or choose WhatsApp or nowhere.";
   return null;
 }
 
