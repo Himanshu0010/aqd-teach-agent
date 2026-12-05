@@ -5,9 +5,11 @@ import type pg from "pg";
 import * as v from "valibot";
 import { ensurePersonalAgent, getAgent, type PersonalAgent } from "../../lib/platform/agents";
 import { ManualProposal, type Recipient } from "../../lib/platform/contracts";
+import { EVALUATOR_VERSION } from "../../lib/platform/policy";
 import { approveVersion, createEmailSkill, getSkill, proposalDigest, transitionAuthoring, type Skill, type SkillVersion } from "../../lib/platform/skills";
 
-export const EVALUATOR_VERSION = "policy-1";
+// Approvals in these fixtures record the real evaluator version, as the dashboard will.
+export { EVALUATOR_VERSION };
 
 export const FINANCE: Recipient = { id: "finance", address: "finance@example.com", label: "Finance", source: "owner" };
 export const AUDIT: Recipient = { id: "audit", address: "audit@example.com", label: "Audit", source: "historical" };

@@ -16,7 +16,7 @@ import {
   type SetActivationInput,
 } from "../lib/platform/activations";
 import { syncLegacySkills } from "../lib/platform/agents";
-import { createEmailSkill, SkillNotFoundError } from "../lib/platform/skills";
+import { SkillNotFoundError } from "../lib/platform/skills";
 import { testDatabaseUrl, withTestSchema } from "./helpers/platform-db";
 import { approveRun, AUDIT, FINANCE, seedApproved, seedReviewedRun } from "./helpers/platform-fixtures";
 
