@@ -127,7 +127,7 @@ async function ownerClock(side: OwnerSide): Promise<string | undefined> {
  * code reads the time in the owner's zone and keeps or refuses it (a time that is past, too soon, or beyond 90 days gets a reply that says so).
  * It never fails the turn: whatever cannot be done is a plain reply.
  */
-async function setReminder(side: OwnerSide | null, turn: OwnerTurn | null, decision: RemindDecision, ask: { phone: string; startedAt: Date }): Promise<ChatDecision> {
+async function setReminder(side: OwnerSide | null, turn: OwnerTurn | null, decision: RemindDecision, ask: { phone: string; startedAt: Date; message: string }): Promise<ChatDecision> {
   if (!side) return { kind: "reply", text: "I can't set reminders right now." };
   try {
     // `startedAt` and the owner's phone let the reminder be refused when the owner forgot while the model was answering, and when its note
@@ -140,6 +140,8 @@ async function setReminder(side: OwnerSide | null, turn: OwnerTurn | null, decis
       sourceTurnId: turn?.id ?? null,
       phone: ask.phone,
       startedAt: ask.startedAt,
+      // The message in hand, so that the own-words check runs against it even when the turn for it could not be recorded.
+      message: ask.message,
     });
     const channelNote = await undeliverableNote(side.db, side.agent.id);
     return { kind: "reply", text: reminderReply(result, channelNote === undefined ? {} : { channelNote }) };
@@ -273,7 +275,7 @@ export const whatsappServer: WhatsAppBackend = {
     const { owner: _sent, localTime: _clock, ...asked } = context;
     const proposed = await respondToWhatsApp({ ...asked, ...(known === undefined ? {} : { owner: known }), ...(localTime === undefined ? {} : { localTime }) }, catalog);
     // A reminder the model proposed is made (or refused) here, and the bot only ever sees the reply.
-    const decision = proposed.kind === "remind" ? await setReminder(side, turn, proposed, { phone, startedAt }) : proposed;
+    const decision = proposed.kind === "remind" ? await setReminder(side, turn, proposed, { phone, startedAt, message: context.message }) : proposed;
     if (side && turn) await setTurnReply(side.db, side.agent.id, turn.id, renderedReply(decision, catalog));
     return decision;
   },

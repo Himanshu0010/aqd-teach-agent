@@ -73,8 +73,14 @@ export type CreateReminderInput = {
    * never wrote is refused (`not_own_words`): a reminder is said later, in the agent's own voice, and must not carry one of those in.
    */
   sourceTurnId?: string | null;
-  /** The owner's own account phone, which counts as theirs without their saying it (see ownWordsCheck). Only read with `sourceTurnId`. */
+  /** The owner's own account phone, which counts as theirs without their saying it (see ownWordsCheck). Read when the note is checked. */
   phone?: string;
+  /**
+   * The message the note was worded from, as it arrived. When the turn for it could not be recorded (`sourceTurnId` is missing) this is
+   * what the owner said, and the note is still checked against it: a failure to log a message must not be a way past the check. A note
+   * with neither a turn nor a message is the owner's own typing (the dashboard) and is not checked.
+   */
+  message?: string;
   /**
    * When the request that asked for this began. A forget that happened at or after it refuses the reminder, whether or not a turn
    * was recorded for it (the dashboard records none until the reminder is made).
@@ -143,7 +149,9 @@ export async function createOwnerReminder(db: Queryable, input: CreateReminderIn
     );
     if (locked.rowCount !== 1) throw new ReminderError("not_found", "I couldn't find your agent.");
     if (locked.rows[0]!.stale) throw new ReminderError("forgotten", "You asked me to forget everything after you said that, so I did not keep the reminder. Ask me again if you still want it.");
-    if (sourceTurnId !== null && (await ownWordsCheck(tx, input.agentId, note, { turnId: sourceTurnId, ...(input.phone === undefined ? {} : { phone: input.phone }) })) !== "ok") {
+    const wordedFromMessage = sourceTurnId !== null || input.message !== undefined;
+    const said = { ...(sourceTurnId === null ? {} : { turnId: sourceTurnId }), ...(input.message === undefined ? {} : { ownWords: [input.message.slice(0, 8000)] }), ...(input.phone === undefined ? {} : { phone: input.phone }) };
+    if (wordedFromMessage && (await ownWordsCheck(tx, input.agentId, note, said)) !== "ok") {
       throw new ReminderError("not_own_words", "I can't keep that as a reminder: it has an address, link or phone number that you did not write. Say it in your own words and ask again.");
     }
 

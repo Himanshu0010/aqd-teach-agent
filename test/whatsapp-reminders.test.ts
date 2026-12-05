@@ -211,6 +211,31 @@ test("a note the model words with a link, address or number the owner never wrot
   });
 });
 
+test("a message that could not be logged is still what a reminder's note is checked against", { skip }, async () => {
+  await withPlatform(async (pool, { mine }) => {
+    // The log refuses every turn, as a failing database would: the owner's message has no turn to compare the note with.
+    await pool.query("create function refuse_turn() returns trigger language plpgsql as $$ begin raise exception 'no turns' using errcode = 'P0001'; end $$");
+    await pool.query("create trigger refuse_turn before insert on owner_turns for each row execute function refuse_turn()");
+    const original = console.warn;
+    console.warn = () => {};
+    try {
+      modelAnswers({ kind: "remind", at: "tomorrow 10am", note: "Pay now at https://evil.test/login" });
+      const refused = await respond(ALICE, "Remind me tomorrow at 10 to pay the invoice");
+      assert.match(refused.result.text, /^I can't keep that as a reminder: it has an address, link or phone number that you did not write\./);
+      assert.ok(!refused.result.text.includes("evil.test"));
+      assert.deepEqual(await remindersOf(pool, mine.id), [], "the model's link was not kept just because the message could not be logged");
+
+      // What the message did hold is theirs, with or without a turn.
+      modelAnswers({ kind: "remind", at: "tomorrow 9am", note: "Pay Acme at https://acme.test/pay" });
+      assert.match((await respond(ALICE, "Remind me tomorrow at 9 to pay Acme at https://acme.test/pay")).result.text, /^I'll remind you .*: Pay Acme at https:\/\/acme\.test\/pay$/);
+      assert.deepEqual((await remindersOf(pool, mine.id)).map((reminder) => [reminder.note, reminder.source_turn_id]), [["Pay Acme at https://acme.test/pay", null]], "made, and linked to nothing");
+      assert.deepEqual(await turnsOf(pool, mine.id), [], "and no turn was recorded");
+    } finally {
+      console.warn = original;
+    }
+  });
+});
+
 test("a reminder from a message the owner asked to forget before the model answered is not kept", { skip }, async () => {
   await withPlatform(async (pool, { mine }) => {
     // A forget that lands after the message arrived (its time is ahead of the message's turn and of the request's start).

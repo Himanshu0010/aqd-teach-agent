@@ -184,6 +184,17 @@ test("an address the owner never wrote is pending until they say it", { skip }, 
   });
 });
 
+test("words in hand that are not in the log (a message whose turn could not be recorded) count as the owner's own words, and nothing else does", { skip }, async () => {
+  await withTestSchema(async (pool) => {
+    const agent = await newAgent(pool);
+    const said = ["Remind me to write to finance@acme.test tomorrow"];
+    assert.equal(await ownWordsCheck(pool, agent.id, "Write to finance@acme.test", { ownWords: said }), "ok");
+    assert.equal(await ownWordsCheck(pool, agent.id, "Write to finance@evil.test", { ownWords: said }), "pending", "an address the words in hand do not hold");
+    assert.equal(await ownWordsCheck(pool, agent.id, "Write to finance@acme.test"), "pending", "the words in hand are for this check only: nothing was stored");
+    assert.equal(await ownWordsCheck(pool, agent.id, "Write to finance@acme.test", { ownWords: [] }), "pending");
+  });
+});
+
 test("words from before the owner's last forget do not count", { skip }, async () => {
   await withTestSchema(async (pool) => {
     const agent = await newAgent(pool);

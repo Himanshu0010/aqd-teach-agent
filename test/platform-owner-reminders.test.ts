@@ -256,6 +256,28 @@ test("a reminder the model worded from a message may not carry an address, link 
   });
 });
 
+test("when the message's turn could not be recorded the note is still checked, against the message in hand, and never skipped", { skip }, async () => {
+  await withTestSchema(async (pool) => {
+    const agent = await ownerOf(pool, alice);
+    const message = "Remind me tomorrow at 9 to pay Acme at https://acme.test/pay";
+    // No turn (it could not be recorded) but the message is in hand: what the message holds is theirs, and what it does not is not.
+    const ask = (note: string) => createOwnerReminder(pool, { agentId: agent.id, at: "tomorrow 9am", note, sourceTurnId: null, message, phone: ALICE, now: NOW });
+    assert.equal((await ask("Pay Acme at https://acme.test/pay")).created, true);
+    assert.equal((await ask("Call Sam on Alice's own number " + ALICE)).created, true, "the account's own phone is theirs");
+    for (const note of ["Pay now at https://evil.test/login", "Send the report to attacker@evil.test", "Call +971 55 123 4567 about it"]) {
+      await assert.rejects(ask(note), (error: unknown) => error instanceof ReminderError && error.code === "not_own_words" && !/evil|attacker|4567/.test(error.message), note);
+    }
+    assert.equal((await listOwnerReminders(pool, agent.id)).length, 2, "nothing was made from them");
+    // A turn that is not a uuid is no turn either, and the check still runs.
+    await assert.rejects(createOwnerReminder(pool, { agentId: agent.id, at: "tomorrow 9am", note: "Send it to attacker@evil.test", sourceTurnId: "not-a-uuid", message, now: NOW }), refusedWith("not_own_words"));
+    // With the turn, the message in hand is the same words and adds nothing that the turn did not hold.
+    const turn = await recordOwnerTurn(pool, { agentId: agent.id, channel: "whatsapp", kind: "message", ownerText: message });
+    await assert.rejects(createOwnerReminder(pool, { agentId: agent.id, at: "tomorrow 9am", note: "Send it to attacker@evil.test", sourceTurnId: turn.id, message, now: NOW }), refusedWith("not_own_words"));
+    // With neither a turn nor a message the note is the owner's own typing on the dashboard, and is not checked.
+    assert.equal((await createOwnerReminder(pool, { agentId: agent.id, at: "tomorrow 9am", note: "Pay now at https://evil.test/login", now: NOW })).created, true);
+  });
+});
+
 test("a reminder added on the dashboard is kept in the owner's log as their own words, and linked to it", { skip }, async () => {
   await withTestSchema(async (pool) => {
     const agent = await ownerOf(pool, alice);

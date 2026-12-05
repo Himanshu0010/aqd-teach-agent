@@ -272,6 +272,11 @@ export type OwnWordsOptions = {
   /** The phone number of the owner's account (their sign-in number): it is theirs without their saying so in a turn. */
   phone?: string;
   /**
+   * Words of the owner's that are in hand and are not in the log: the WhatsApp message a reminder was worded from when its turn could not
+   * be recorded. They count as the owner's own words, like the `owner_text` of a turn, so the check still runs against what they said.
+   */
+  ownWords?: readonly string[];
+  /**
    * With `turnId`: a text, usually the value itself, that must also not be only words the agent showed the owner in that turn
    * (its `context_text`) and that they never said. For a value that is used directly, such as a profile value, where "pending"
    * is not an option and one that only the page held is not the owner's.
@@ -288,7 +293,7 @@ async function loadReference(db: Queryable, agentId: string, options: OwnWordsOp
   const kinds = [...OWN_WORDS_KINDS];
 
   let shown = "";
-  const ownWords: string[] = [];
+  const ownWords: string[] = [...(options.ownWords ?? [])];
   if (options.turnId !== undefined && /^[0-9a-f-]{36}$/i.test(options.turnId)) {
     const turn = await db.query<{ owner_text: string; context_text: string | null; kind: string; after_forget: boolean }>(
       "select owner_text, context_text, kind, ($3::timestamptz is null or created_at > $3) as after_forget from owner_turns where id = $1 and agent_id = $2",
