@@ -35,9 +35,11 @@ export type Envelope = {
  *   A DKIM pass for the list's own domain is not enough: nothing in the verified results says the signature covers
  *   `List-Id`.
  * - `sender:<From address>` when a DKIM pass is aligned with the From domain (the signing domain is the From domain or
- *   a parent of it) and DMARC passed for that same From domain. The DMARC verdict ties the DKIM pass to the From header
- *   that was read: a message with a second From header, or a replayed one, does not get one. A message with no single
- *   From mailbox has an empty `from.address` and so no sender identity from it.
+ *   a parent of it) and DMARC passed for that same From domain, or, when the From domain publishes no DMARC policy
+ *   (`dmarc=none`), when a DKIM pass is strictly aligned (the signing domain IS the From domain). RFC 6376 requires
+ *   every signature to cover From, and the parser refuses a message with more than one From header or mailbox (it has
+ *   an empty `from.address`), so a strictly aligned pass covers the From that was read. A failing or errored DMARC
+ *   verdict always wins over a DKIM pass.
  * - `sender:<envelope sender>` when SPF passed for the envelope sender's domain.
  *
  * The shared address is never offered as a source. Every identity returned satisfies the `SourceIdentity` schema.
@@ -65,9 +67,7 @@ export function sourceCandidates(mail: NormalizedMail, envelope: Envelope, optio
   if (
     fromDomain !== null &&
     fromAddress !== shared &&
-    dkimDomains.some((domain) => isSameOrParentDomain(domain, fromDomain)) &&
-    auth.dmarc?.result === "pass" &&
-    auth.dmarc.domain === fromDomain
+    fromIsAuthenticated(auth, dkimDomains, fromDomain)
   ) {
     offer(`sender:${fromAddress}`);
   }
@@ -78,6 +78,19 @@ export function sourceCandidates(mail: NormalizedMail, envelope: Envelope, optio
     offer(`sender:${envelopeAddress}`);
   }
   return candidates;
+}
+
+/**
+ * The From domain is authenticated: DMARC passed for it, or the domain has no DMARC policy and a DKIM signature by that
+ * exact domain passed. Cloudflare reports `dmarc=none` for a domain without a DMARC record (many Google Workspace domains),
+ * which would otherwise leave such senders unenrollable.
+ */
+function fromIsAuthenticated(auth: NonNullable<NormalizedMail["authResults"]>, dkimDomains: string[], fromDomain: string): boolean {
+  const dmarc = auth.dmarc;
+  if (dmarc === null || dmarc.domain !== fromDomain) return false;
+  if (dmarc.result === "pass") return dkimDomains.some((domain) => isSameOrParentDomain(domain, fromDomain));
+  if (dmarc.result === "none") return dkimDomains.includes(fromDomain);
+  return false;
 }
 
 /** `domain` is `ancestor` or one of its subdomains. `vendor.com` covers `a.vendor.com` but not `evilvendor.com`. */
