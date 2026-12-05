@@ -1,29 +1,25 @@
 "use client";
 
 import { useCallback, useEffect, useState } from "react";
+import { AgentApiProvider } from "./components/agent/api-context";
+import AgentHome, { type HomeTarget } from "./components/agent/AgentHome";
+import CreateEmailSkill from "./components/agent/CreateEmailSkill";
+import EmailSkillPage from "./components/agent/EmailSkillPage";
+import { useAgentCatalog } from "./components/agent/useAgentCatalog";
+import { runStatusText } from "./components/agent/WhatsAppRuns";
 import LoginPanel from "./components/LoginPanel";
 import ProcedureView from "./components/ProcedureView";
 import TeachPanel from "./components/TeachPanel";
 import type { WhatsAppRunSummary } from "@/lib/run-feed";
-import { FINISHED, type ProcedureSummary, type RunStatus } from "@/lib/types";
+import { FINISHED, type ProcedureSummary } from "@/lib/types";
 import styles from "./workspace.module.css";
 
 type User = { id: string; phone: string };
 type Health = { steel: boolean; anthropic: boolean; openai: boolean };
 
-const dateFormat = new Intl.DateTimeFormat(undefined, { month: "short", day: "numeric", year: "numeric" });
-const runDateFormat = new Intl.DateTimeFormat(undefined, { dateStyle: "medium", timeStyle: "short" });
 const linkId = (value: string | null) => value && /^[\w-]{8,80}$/.test(value) ? value : undefined;
-const runStatus: Record<RunStatus, string> = {
-  starting: "Opening browser",
-  running: "Live",
-  waiting_approval: "Approval needed",
-  waiting_person: "Help needed",
-  succeeded: "Completed",
-  failed: "Failed",
-  stopped: "Stopped",
-  error: "Error",
-};
+const uuid = (value: string | null) => value && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(value) ? value.toLowerCase() : undefined;
+const EMAIL_PREFIX = "email:";
 
 export default function Home() {
   const [user, setUser] = useState<User | null>();
@@ -61,7 +57,11 @@ export default function Home() {
   }
   if (user === undefined) return <main className={styles.sessionState}><p role="status">Checking sign-in…</p></main>;
   if (!user) return <LoginPanel onLogin={setUser} />;
-  return <Workspace key={user.id} user={user} onSignedOut={signedOut} />;
+  return (
+    <AgentApiProvider onSignedOut={signedOut}>
+      <Workspace key={user.id} user={user} onSignedOut={signedOut} />
+    </AgentApiProvider>
+  );
 }
 
 function Workspace({ user, onSignedOut }: { user: User; onSignedOut: () => void }) {
@@ -70,12 +70,15 @@ function Workspace({ user, onSignedOut }: { user: User; onSignedOut: () => void 
   const [whatsAppRuns, setWhatsAppRuns] = useState<WhatsAppRunSummary[]>();
   const [runsUnavailable, setRunsUnavailable] = useState(false);
   const [listError, setListError] = useState(false);
+  // "workspace" (the agent home), "teaching", "email-new", "email:<skill id>", or the id of a taught browser skill.
   const [selected, setSelected] = useState("workspace");
   const [linkedRun, setLinkedRun] = useState<string>();
+  const [homeTarget, setHomeTarget] = useState<HomeTarget>();
   const [teachingActive, setTeachingActive] = useState(false);
   const [skillDirty, setSkillDirty] = useState(false);
   const [signingOut, setSigningOut] = useState(false);
   const [accountError, setAccountError] = useState<string>();
+  const { catalog, reload: reloadCatalog } = useAgentCatalog();
 
   const refresh = useCallback(async () => {
     setListError(false);
@@ -127,8 +130,11 @@ function Workspace({ user, onSignedOut }: { user: User; onSignedOut: () => void 
 
   useEffect(() => {
     const query = new URLSearchParams(window.location.search);
+    const email = uuid(query.get("email"));
     const skill = linkId(query.get("skill"));
-    if (skill) {
+    if (email) {
+      setSelected(`${EMAIL_PREFIX}${email}`);
+    } else if (skill) {
       setSelected(skill);
       setLinkedRun(linkId(query.get("run")));
     }
@@ -144,12 +150,16 @@ function Workspace({ user, onSignedOut }: { user: User; onSignedOut: () => void 
     return () => window.removeEventListener("beforeunload", protectDraft);
   }, [skillDirty]);
 
-  function select(target: string, run?: string) {
-    if (target === selected && run === linkedRun) return;
-    if (skillDirty && !window.confirm("Leave this skill and discard your unsaved changes?")) return;
+  // Moves to a page without asking; `select` and `openHome` ask first when something would be lost.
+  const go = useCallback((target: string, run?: string) => {
     setSkillDirty(false);
     const url = new URL(window.location.href);
-    if (run) {
+    url.searchParams.delete("email");
+    if (target.startsWith(EMAIL_PREFIX)) {
+      url.searchParams.delete("skill");
+      url.searchParams.delete("run");
+      url.searchParams.set("email", target.slice(EMAIL_PREFIX.length));
+    } else if (run) {
       url.searchParams.set("skill", target);
       url.searchParams.set("run", run);
     } else {
@@ -157,8 +167,25 @@ function Workspace({ user, onSignedOut }: { user: User; onSignedOut: () => void 
       url.searchParams.delete("run");
     }
     window.history.replaceState(null, "", url);
+    if (target === "workspace") {
+      setHomeTarget(undefined);
+      void reloadCatalog();
+    }
     setSelected(target);
     setLinkedRun(run);
+  }, [reloadCatalog]);
+
+  function select(target: string, run?: string) {
+    if (target === selected && run === linkedRun) return;
+    if (skillDirty && !window.confirm("Leave this skill and discard your unsaved changes?")) return;
+    go(target, run);
+  }
+
+  // Opens the agent home on a tab (and, for Activity, with filters), from a page that is not the home.
+  function openHome(target: HomeTarget) {
+    if (skillDirty && !window.confirm("Leave this skill and discard your unsaved changes?")) return;
+    go("workspace");
+    setHomeTarget(target);
   }
 
   async function signOut() {
@@ -181,9 +208,16 @@ function Workspace({ user, onSignedOut }: { user: User; onSignedOut: () => void 
     if (compiled) setSelected((current) => current === "teaching" ? id : current);
   }, [refresh]);
 
+  const emailSkillId = selected.startsWith(EMAIL_PREFIX) ? selected.slice(EMAIL_PREFIX.length) : undefined;
   const newTeachingLabel = teachingActive ? "Return to browser" : "Open browser";
-  const openSkill = selected !== "workspace" && selected !== "teaching";
-  const current = selected === "teaching" ? newTeachingLabel : procedures?.find((item) => item.id === selected)?.title ?? "Skill";
+  const openSkill = selected !== "workspace" && selected !== "teaching" && selected !== "email-new" && emailSkillId === undefined;
+  const emailSkills = catalog.status === "ready" ? catalog.emailSkills : [];
+  const platform = catalog.status === "ready" ? catalog.agent.platform : catalog.status === "unconfigured" ? catalog.platform : undefined;
+  const current =
+    selected === "teaching" ? newTeachingLabel
+    : selected === "email-new" ? "New email skill"
+    : emailSkillId !== undefined ? emailSkills.find((item) => item.id === emailSkillId)?.title ?? "Email skill"
+    : procedures?.find((item) => item.id === selected)?.title ?? "Skill";
   const missing = health && [!health.steel && "STEEL_API_KEY", !health.anthropic && "ANTHROPIC_API_KEY"].filter(Boolean);
   const foregroundRun = whatsAppRuns?.find((run) => !FINISHED.includes(run.status));
 
@@ -201,9 +235,25 @@ function Workspace({ user, onSignedOut }: { user: User; onSignedOut: () => void 
             <span aria-hidden="true">{teachingActive ? "↗" : "+"}</span>{newTeachingLabel}
           </button>
           <button className={styles.navItem} aria-current={selected === "workspace" ? "page" : undefined} onClick={() => select("workspace")}>
-            <span className={styles.gridIcon} aria-hidden="true" /> Workspace
+            <span className={styles.gridIcon} aria-hidden="true" /> Your agent
           </button>
         </nav>
+
+        {!!emailSkills.length && (
+          <nav className={styles.shortcuts} aria-label="Email skills">
+            <h2>Email skills</h2>
+            <ul>
+              {emailSkills.slice(0, 6).map((item) => (
+                <li key={item.id}>
+                  <button className={styles.navItem} aria-current={emailSkillId === item.id ? "page" : undefined} onClick={() => select(`${EMAIL_PREFIX}${item.id}`)} title={item.title}>
+                    <span className={styles.fileIcon} aria-hidden="true" />
+                    <span>{item.title}</span>
+                  </button>
+                </li>
+              ))}
+            </ul>
+          </nav>
+        )}
 
         {!!procedures?.length && (
           <nav className={styles.shortcuts} aria-label="Recent skills">
@@ -225,9 +275,9 @@ function Workspace({ user, onSignedOut }: { user: User; onSignedOut: () => void 
       <div className={styles.mainPane}>
         <header className={styles.topbar}>
           <nav className={styles.breadcrumb} aria-label="Breadcrumb">
-            {selected === "workspace" ? <span aria-current="page">Workspace</span> : (
+            {selected === "workspace" ? <span aria-current="page">Your agent</span> : (
               <>
-                <button onClick={() => select("workspace")}>Workspace</button>
+                <button onClick={() => select("workspace")}>Your agent</button>
                 <span className={styles.separator} aria-hidden="true">/</span>
                 <span aria-current="page" title={current}>{current}</span>
               </>
@@ -248,21 +298,46 @@ function Workspace({ user, onSignedOut }: { user: User; onSignedOut: () => void 
           )}
           {foregroundRun && selected !== "workspace" && linkedRun !== foregroundRun.id && (
             <div className={styles.activeRunNotice}>
-              <span><strong>WhatsApp run</strong> · {runStatus[foregroundRun.status]}</span>
+              <span><strong>WhatsApp run</strong> · {runStatusText[foregroundRun.status]}</span>
               <button className="btn secondary compact" onClick={() => select(foregroundRun.procedureId, foregroundRun.id)}>
                 Watch browser
               </button>
             </div>
           )}
           {selected === "workspace" && (
-            <SkillLibrary
+            <AgentHome
+              catalog={catalog}
+              onReloadCatalog={() => void reloadCatalog()}
               procedures={procedures}
               listError={listError}
-              onRetry={refresh}
+              onRetryProcedures={refresh}
               onSelect={select}
-              teachingLabel={newTeachingLabel}
+              teachingActive={teachingActive}
               whatsAppRuns={whatsAppRuns}
               runsUnavailable={runsUnavailable}
+              target={homeTarget}
+            />
+          )}
+          {selected === "email-new" && (
+            <CreateEmailSkill
+              platform={platform}
+              onCreated={(id) => {
+                void reloadCatalog();
+                go(`${EMAIL_PREFIX}${id}`);
+              }}
+              onCancel={() => select("workspace")}
+              onDirtyChange={setSkillDirty}
+            />
+          )}
+          {emailSkillId !== undefined && (
+            <EmailSkillPage
+              key={emailSkillId}
+              skillId={emailSkillId}
+              platform={platform}
+              onBack={() => select("workspace")}
+              onOpenConnections={() => openHome({ tab: "connections" })}
+              onOpenActivity={(id) => openHome({ tab: "activity", activity: { skill: id } })}
+              onDirtyChange={setSkillDirty}
             />
           )}
           <div hidden={selected !== "teaching"}>
@@ -272,125 +347,5 @@ function Workspace({ user, onSignedOut }: { user: User; onSignedOut: () => void 
         </main>
       </div>
     </div>
-  );
-}
-
-function SkillLibrary({
-  procedures,
-  listError,
-  onRetry,
-  onSelect,
-  teachingLabel,
-  whatsAppRuns,
-  runsUnavailable,
-}: {
-  procedures?: ProcedureSummary[];
-  listError: boolean;
-  onRetry: () => void;
-  onSelect: (id: string, run?: string) => void;
-  teachingLabel: string;
-  whatsAppRuns?: WhatsAppRunSummary[];
-  runsUnavailable: boolean;
-}) {
-  const [query, setQuery] = useState("");
-  const search = query.trim().toLowerCase();
-  const visible = procedures?.filter((skill) => `${skill.title} ${skill.goal}`.toLowerCase().includes(search));
-
-  return (
-    <>
-      <div className={`page-heading ${styles.libraryHeading}`}>
-        <div>
-          <h1>Your skills</h1>
-          <p>Manage your recorded workflows, edit their instructions, and run them again.</p>
-        </div>
-        {!!procedures?.length && (
-          <button className="btn" onClick={() => onSelect("teaching")}>
-            <span aria-hidden="true">{teachingLabel === "New teaching" ? "+" : "↗"}</span> {teachingLabel}
-          </button>
-        )}
-      </div>
-
-      <section className={styles.whatsAppRuns} aria-labelledby="whatsapp-runs-title">
-        <div className={styles.whatsAppRunsHeading}>
-          <h2 id="whatsapp-runs-title">WhatsApp runs</h2>
-          <p>Watch the browser and review results from tasks you started in WhatsApp.</p>
-        </div>
-        {runsUnavailable && (
-          <p className={styles.runsEmpty} role="status">Could not refresh WhatsApp runs. Retrying automatically.</p>
-        )}
-        {!runsUnavailable && !whatsAppRuns && <p className={styles.runsEmpty} role="status">Loading WhatsApp runs…</p>}
-        {!runsUnavailable && whatsAppRuns?.length === 0 && <p className={styles.runsEmpty}>No recent WhatsApp runs.</p>}
-        {!!whatsAppRuns?.length && (
-          <ul className={styles.runList}>
-            {whatsAppRuns.map((run) => {
-              const active = !FINISHED.includes(run.status);
-              const title = procedures?.find((skill) => skill.id === run.procedureId)?.title ?? "Saved skill";
-              return (
-                <li className={styles.runRow} key={run.id}>
-                  <div>
-                    <strong>{title}</strong>
-                    <span className={styles.runDate}>{runDateFormat.format(run.startedAt)}</span>
-                  </div>
-                  <span className={active ? styles.activeRunStatus : styles.runStatus} aria-live="polite">{runStatus[run.status]}</span>
-                  <button className={active ? "btn compact" : "btn secondary compact"} onClick={() => onSelect(run.procedureId, run.id)}>
-                    {active ? "Watch browser" : "View run"}
-                  </button>
-                </li>
-              );
-            })}
-          </ul>
-        )}
-      </section>
-
-      {listError && (
-        <div className={styles.loadError} role="alert">
-          <p>Could not load your skills.</p>
-          <button className="btn secondary compact" onClick={onRetry}>Try again</button>
-        </div>
-      )}
-      {!procedures && !listError && <div className={styles.empty}><p role="status">Loading your skills…</p></div>}
-      {procedures?.length === 0 && (
-        <section className={styles.empty} aria-labelledby="empty-title">
-          <span className={styles.emptyIcon} aria-hidden="true"><span className={styles.fileIcon} /></span>
-          <h2 id="empty-title">No skills yet</h2>
-          <p>Demonstrate a task in the live browser. After you stop recording, your skill will appear here.</p>
-          <button className="btn secondary" onClick={() => onSelect("teaching")}>{teachingLabel}</button>
-        </section>
-      )}
-      {!!procedures?.length && (
-        <section className={styles.library} aria-label="Saved skills">
-          <div className={styles.libraryTools}>
-            <span>{procedures.length} {procedures.length === 1 ? "skill" : "skills"}</span>
-            <label className={styles.search}>
-              <span aria-hidden="true" className={styles.searchIcon} />
-              <input type="search" value={query} onChange={(event) => setQuery(event.target.value)} placeholder="Search skills" aria-label="Search skills" />
-            </label>
-          </div>
-          {visible?.length === 0 ? (
-            <p className={styles.noResults}>No skills match your search.</p>
-          ) : (
-            <ul className={styles.skillList}>
-              {visible?.map((item) => (
-                <li key={item.id}>
-                  <button className={styles.skillRow} onClick={() => onSelect(item.id)}>
-                    <span className={styles.rowIcon} aria-hidden="true"><span className={styles.fileIcon} /></span>
-                    <span className={styles.rowText}>
-                      <strong>{item.title}</strong>
-                      {item.goal && <span>{item.goal}</span>}
-                    </span>
-                    {item.error ? (
-                      <span className={styles.attention}>Needs attention</span>
-                    ) : (
-                      <span className={styles.rowDate}>{item.createdAt ? dateFormat.format(item.createdAt) : ""}</span>
-                    )}
-                    <span className={styles.chevron} aria-hidden="true">›</span>
-                  </button>
-                </li>
-              ))}
-            </ul>
-          )}
-        </section>
-      )}
-    </>
   );
 }

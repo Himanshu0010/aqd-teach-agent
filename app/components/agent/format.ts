@@ -1,0 +1,817 @@
+// Plain-words formatting and small decisions for the personal agent dashboard. Pure: no React, no DOM, no fetch, so every
+// function can be unit-tested (test/agent-ui-format.test.ts). Types come from lib/platform with `import type` only: those
+// modules pull in server code, and a value import would drag it into the client bundle.
+import type {
+  ActivationMode,
+  AuthoringState,
+  Category,
+  DecisionAction,
+  EffectStatus,
+  GoalBrief,
+  ObservedOutcome,
+  Predicate,
+  Question,
+  Recipient,
+  ResearchStatus,
+  Rule,
+  StageName,
+} from "@/lib/platform/contracts";
+import type {
+  ConnectionView,
+  EmailSkillDetail,
+  ResearchSourceView,
+  ResearchView,
+  SkillStage,
+  SubagentView,
+  VersionView,
+} from "@/lib/platform/views";
+
+// ---------------------------------------------------------------------------------------------------------------
+// Chips: status and activation
+
+export type Tone = "ok" | "warn" | "bad" | "info" | "muted";
+export type Chip = { label: string; tone: Tone };
+
+const AUTHORING_CHIP: Record<AuthoringState, Chip> = {
+  draft: { label: "Drafting", tone: "muted" },
+  researching: { label: "Researching", tone: "info" },
+  needs_answers: { label: "Needs answers", tone: "warn" },
+  ready_for_review: { label: "Ready for review", tone: "warn" },
+  approved: { label: "Approved", tone: "ok" },
+};
+
+/**
+ * The status chip of an email skill in a list. The five authoring states say where the skill is; a skill that is waiting
+ * for its examples, or whose research failed or was cancelled, says so instead. Browser skills (no authoring state) get none.
+ */
+export function skillStatusChip(item: { authoringState: AuthoringState | null; stage: SkillStage | null }): Chip | null {
+  if (item.authoringState === null) return null;
+  switch (item.stage) {
+    case "failed":
+      return { label: "Research failed", tone: "bad" };
+    case "cancelled":
+      return { label: "Cancelled", tone: "muted" };
+    case "choose_examples":
+      return { label: "Needs examples", tone: "warn" };
+    default:
+      return AUTHORING_CHIP[item.authoringState];
+  }
+}
+
+const ACTIVATION_CHIP: Record<ActivationMode, Chip> = {
+  paused: { label: "Paused", tone: "muted" },
+  shadow: { label: "Shadow", tone: "info" },
+  live: { label: "Live", tone: "ok" },
+};
+
+/** Paused, Shadow, or Live; null for a skill that was never started. */
+export function activationChip(activation: { mode: ActivationMode } | null): Chip | null {
+  return activation === null ? null : ACTIVATION_CHIP[activation.mode];
+}
+
+export const ACTIVATION_MODES: readonly ActivationMode[] = ["paused", "shadow", "live"];
+
+export const MODE_TEXT: Record<ActivationMode, string> = {
+  paused: "Paused",
+  shadow: "Shadow",
+  live: "Live",
+};
+
+export const STAGE_TEXT: Record<SkillStage, string> = {
+  not_started: "Not started",
+  interpreting: "Reading your description",
+  choose_examples: "Choose examples",
+  researching: "Researching",
+  answer_questions: "Needs your answers",
+  review: "Ready for your review",
+  failed: "Research failed",
+  cancelled: "Research cancelled",
+  ready_to_start: "Approved, not started",
+  shadow: "Running in shadow mode",
+  live: "Live",
+  paused: "Paused",
+};
+
+export const RESEARCH_TEXT: Record<ResearchStatus, string> = {
+  queued: "Waiting to start",
+  interpreting: "Reading your description",
+  awaiting_scope: "Waiting for you to choose examples",
+  acquiring: "Collecting example messages",
+  researching: "Studying the examples",
+  synthesizing: "Writing the manual",
+  needs_answers: "Needs your answers",
+  ready_for_review: "Ready for review",
+  failed: "Failed",
+  cancelled: "Cancelled",
+};
+
+export const RESEARCH_STATUSES = Object.keys(RESEARCH_TEXT) as ResearchStatus[];
+
+export const EFFECT_TEXT: Record<EffectStatus, string> = {
+  pending: "Queued to send",
+  authorized: "Ready to send",
+  sent: "Sent",
+  unknown: "Outcome unknown",
+  failed: "Failed",
+  suppressed: "Not sent (blocked)",
+  cancelled: "Cancelled",
+};
+
+export const EFFECT_STATUSES = Object.keys(EFFECT_TEXT) as EffectStatus[];
+
+const EFFECT_TONE: Record<EffectStatus, Tone> = {
+  pending: "info",
+  authorized: "info",
+  sent: "ok",
+  unknown: "warn",
+  failed: "bad",
+  suppressed: "muted",
+  cancelled: "muted",
+};
+
+export function effectChip(status: EffectStatus): Chip {
+  return { label: EFFECT_TEXT[status], tone: EFFECT_TONE[status] };
+}
+
+/**
+ * What a decision says. In live mode the agent did it; in shadow (or paused) mode it only logged what it would have done,
+ * and the wording must never suggest otherwise.
+ */
+export function decisionLabel(action: DecisionAction, mode: ActivationMode): string {
+  if (mode === "live") return action === "forward" ? "Forwarded" : action === "review" ? "Flagged for review" : "Skipped";
+  return action === "forward" ? "Would forward" : action === "review" ? "Would flag for review" : "Would skip";
+}
+
+/** The action of a rule, as one word. */
+export const RULE_ACTION_TEXT: Record<DecisionAction, string> = { forward: "Forward", review: "Review", skip: "Skip" };
+
+export const DECISION_TONE: Record<DecisionAction, Tone> = { forward: "info", review: "warn", skip: "muted" };
+
+// ---------------------------------------------------------------------------------------------------------------
+// Counting and sizes
+
+export const plural = (count: number, one: string, many = `${one}s`): string => `${count} ${count === 1 ? one : many}`;
+
+export function humanBytes(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return "0 B";
+  if (bytes < 1024) return `${Math.round(bytes)} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(bytes < 10 * 1024 ? 1 : 0)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+/** 0.8734 becomes "87%"; a rate with nothing behind it (null) is "n/a". */
+export function percent(rate: number | null | undefined): string {
+  return typeof rate === "number" && Number.isFinite(rate) ? `${Math.round(rate * 100)}%` : "n/a";
+}
+
+/** "a", "a or b", "a, b or c". */
+export function joinWords(items: readonly string[], conjunction = "or"): string {
+  if (items.length <= 1) return items[0] ?? "";
+  return `${items.slice(0, -1).join(", ")} ${conjunction} ${items[items.length - 1]}`;
+}
+
+/** "invoice-from-vendor" becomes "Invoice from vendor". */
+export function humanizeId(id: string): string {
+  const words = id.replace(/[-_]+/g, " ").trim();
+  return words === "" ? id : words.charAt(0).toUpperCase() + words.slice(1);
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Time
+
+const dateTime = new Intl.DateTimeFormat(undefined, { dateStyle: "medium", timeStyle: "short" });
+const dateOnly = new Intl.DateTimeFormat(undefined, { month: "short", day: "numeric", year: "numeric" });
+
+export function formatDateTime(iso: string): string {
+  const date = new Date(iso);
+  return Number.isNaN(date.getTime()) ? "" : dateTime.format(date);
+}
+
+export function formatDate(iso: string): string {
+  const date = new Date(iso);
+  return Number.isNaN(date.getTime()) ? "" : dateOnly.format(date);
+}
+
+/** "just now", "5 min ago", "3 h ago", "2 d ago", and a date after a week. */
+export function relativeTime(iso: string, now: Date = new Date()): string {
+  const then = new Date(iso);
+  if (Number.isNaN(then.getTime())) return "";
+  const seconds = Math.round((now.getTime() - then.getTime()) / 1000);
+  if (seconds < 45) return "just now";
+  const minutes = Math.round(seconds / 60);
+  if (minutes < 60) return `${minutes} min ago`;
+  const hours = Math.round(minutes / 60);
+  if (hours < 24) return `${hours} h ago`;
+  const days = Math.round(hours / 24);
+  if (days < 7) return `${days} d ago`;
+  return dateOnly.format(then);
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Rules in plain words
+
+type HeaderName = Extract<Predicate, { type: "header_present" }>["name"];
+
+const HEADER_WORDS: Record<HeaderName, string> = {
+  "list-id": "a List-Id header (it came through a mailing list)",
+  "list-post": "a List-Post header (it came through a mailing list)",
+  "x-google-group-id": "a Google Groups header",
+  "auto-submitted": "an Auto-Submitted header (sent by a machine)",
+  "x-auto-response-suppress": "a header that asks for no automatic replies",
+  precedence: "a Precedence header (bulk or list mail)",
+  "x-aqd-effect": "the agent's own forwarding marker",
+  "in-reply-to": "an In-Reply-To header (part of a conversation)",
+  references: "a References header (part of a conversation)",
+  "return-path": "a Return-Path header",
+  "delivered-to": "a Delivered-To header",
+  "x-original-from": "an X-Original-From header (relayed by a list)",
+};
+
+const quoted = (terms: readonly string[]): string => joinWords(terms.map((term) => `"${term}"`));
+
+/** One condition of a rule, as a sentence fragment the owner can read without knowing the schema. */
+export function describePredicate(predicate: Predicate, categories: readonly Pick<Category, "id" | "description">[] = []): string {
+  switch (predicate.type) {
+    case "from_domain":
+      return `Sent from the ${predicate.domains.length === 1 ? "domain" : "domains"} ${joinWords(predicate.domains)}`;
+    case "from_address":
+      return `Sent by ${joinWords(predicate.addresses)}`;
+    case "subject_contains":
+      return `The subject contains ${quoted(predicate.terms)}`;
+    case "body_contains":
+      return `The message text contains ${quoted(predicate.terms)}`;
+    case "has_attachment":
+      return predicate.value ? "Has an attachment" : "Has no attachment";
+    case "header_present":
+      return `Has ${HEADER_WORDS[predicate.name]}`;
+    case "auto_generated":
+      return "Looks automatically generated (a notification or a bot)";
+    case "category": {
+      const category = categories.find((candidate) => candidate.id === predicate.id);
+      return `Looks like: ${category?.description ?? humanizeId(predicate.id)}`;
+    }
+  }
+}
+
+/** Every condition of a rule (all of them must hold). */
+export function describeConditions(rule: Pick<Rule, "all">, categories: readonly Pick<Category, "id" | "description">[] = []): string[] {
+  return rule.all.map((predicate) => describePredicate(predicate, categories));
+}
+
+export type Destination = Pick<Recipient, "id" | "label" | "address">;
+
+/** The destination a forward rule names, or undefined when the rule does not forward or the destination is not known. */
+export function recipientFor(rule: Pick<Rule, "recipientId">, recipients: readonly Destination[]): Destination | undefined {
+  return rule.recipientId === undefined ? undefined : recipients.find((recipient) => recipient.id === rule.recipientId);
+}
+
+export function describeAction(rule: Pick<Rule, "action" | "recipientId">, recipients: readonly Destination[]): string {
+  if (rule.action === "skip") return "Skip it";
+  if (rule.action === "review") return "Flag for a person to review";
+  const destination = recipientFor(rule, recipients);
+  if (destination) return `Forward to ${destination.label} (${destination.address})`;
+  return rule.recipientId === undefined ? "Forward" : `Forward to ${humanizeId(rule.recipientId)}`;
+}
+
+/** How many messages back a rule: the support, the cited examples, and the ones that go against it. */
+export function ruleEvidence(rule: Pick<Rule, "support" | "evidenceIds" | "counterexampleIds">): { support: number; cited: number; against: number } {
+  return { support: rule.support, cited: rule.evidenceIds.length, against: rule.counterexampleIds.length };
+}
+
+export function ruleEvidenceText(rule: Pick<Rule, "support" | "evidenceIds" | "counterexampleIds">): string {
+  const { support, against } = ruleEvidence(rule);
+  return against > 0 ? `${plural(support, "message")}, ${against} against` : plural(support, "message");
+}
+
+/** What the agent may do, in words, from the brief's permitted actions. */
+export const PERMITTED_TEXT: Record<DecisionAction, string> = {
+  forward: "forward to a destination you approved",
+  review: "flag for a person to review",
+  skip: "skip",
+};
+
+export function permittedActionsText(actions: GoalBrief["permittedActions"]): string {
+  return joinWords(actions.map((action) => PERMITTED_TEXT[action]), "and");
+}
+
+/** What a person historically did with a message, as the manual's evidence records it. */
+export function observedText(observed: Pick<ObservedOutcome, "action" | "destination" | "basis">): string {
+  if (observed.action === null) return "What was done with it is not known";
+  const what =
+    observed.action === "forward"
+      ? `Forwarded${observed.destination ? ` to ${observed.destination}` : ""}`
+      : observed.action === "review"
+        ? "Kept for review"
+        : "Skipped";
+  if (observed.basis === "inferred") return `${what} (guessed from context)`;
+  if (observed.basis === "unknown") return `${what} (unconfirmed)`;
+  return what;
+}
+
+export const QUESTION_DEFAULT_TEXT: Record<DecisionAction, string> = {
+  forward: "forward it",
+  review: "flag it for review",
+  skip: "skip it",
+};
+
+// ---------------------------------------------------------------------------------------------------------------
+// Research: progress, sources, coverage
+
+export type ResearchProgressInfo = { percent: number | null; label: string };
+
+/** A bar value and a sentence for a run in progress. Percent is null until the evidence batches are planned. */
+export function researchProgress(research: Pick<ResearchView, "status" | "progress">): ResearchProgressInfo {
+  const base = RESEARCH_TEXT[research.status];
+  const progress = research.progress;
+  if (progress === null || progress.batches <= 0) return { percent: null, label: base };
+  const done = Math.min(Math.max(progress.done, 0), progress.batches);
+  return { percent: Math.round((done / progress.batches) * 100), label: `${base}: ${done} of ${plural(progress.batches, "batch", "batches")} done` };
+}
+
+const COUNTER_TEXT: ReadonlyArray<readonly [key: string, label: string]> = [
+  ["listed", "Messages found"],
+  ["fetched", "Messages read"],
+  ["accepted", "Kept as examples"],
+  ["excluded", "Left out"],
+  ["skipped", "Skipped"],
+  ["errored", "Could not read"],
+  ["carried", "Carried over from earlier examples"],
+];
+
+/** The counts the platform kept for a source, with plain labels, in a fixed order. Unknown counters are not shown. */
+export function sourceCounterItems(source: Pick<ResearchSourceView, "counters"> | null): { key: string; label: string; value: string }[] {
+  if (source === null) return [];
+  const items = COUNTER_TEXT.flatMap(([key, label]) => (typeof source.counters[key] === "number" ? [{ key, label, value: String(source.counters[key]) }] : []));
+  const bytes = source.counters.importedBytes;
+  if (typeof bytes === "number" && bytes > 0) items.push({ key: "importedBytes", label: "Imported size", value: humanBytes(bytes) });
+  return items;
+}
+
+export type CoverageInput = { acquired: number; eligible: number; labelled: number; unmatched: number; excluded: number };
+
+const COVERAGE_TEXT: ReadonlyArray<readonly [key: keyof CoverageInput, label: string, hint: string]> = [
+  ["acquired", "Messages read", "Everything the agent collected."],
+  ["eligible", "Usable examples", "Messages it could learn from."],
+  ["labelled", "With a known outcome", "Messages where what you did with them is known."],
+  ["unmatched", "Not covered by a rule", "No rule decides these yet."],
+  ["excluded", "Left out", "Not used for the manual."],
+];
+
+export function coverageItems(coverage: CoverageInput): { key: string; label: string; hint: string; value: number }[] {
+  return COVERAGE_TEXT.map(([key, label, hint]) => ({ key, label, hint, value: coverage[key] }));
+}
+
+/** Where a failed run stopped: reading the goal (0 = goal), choosing examples (1), or studying them (2). */
+function failedStepIndex(research: Pick<ResearchView, "brief" | "source"> | null): number {
+  return research?.source ? 2 : research?.brief ? 1 : 0;
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// The guided flow
+
+export type StepId = "goal" | "examples" | "research" | "questions" | "manual" | "feed" | "run";
+export type StepState = "done" | "current" | "upcoming" | "failed";
+export type StepInfo = { id: StepId; label: string; state: StepState };
+
+export const STEP_ORDER: readonly StepId[] = ["goal", "examples", "research", "questions", "manual", "feed", "run"];
+
+export const STEP_LABEL: Record<StepId, string> = {
+  goal: "Goal",
+  examples: "Examples",
+  research: "Research",
+  questions: "Questions",
+  manual: "Manual",
+  feed: "Connect the feed",
+  run: "Run",
+};
+
+const OPERATING: readonly SkillStage[] = ["ready_to_start", "shadow", "live", "paused"];
+
+/**
+ * The seven steps of an email skill and where the owner is in them. After the manual is approved the skill is operating:
+ * connecting a feed and running are both open (a person may start in shadow before adding the address, or the other way
+ * round), the feed step is done once a feed is enrolled, and the run step stays the current one.
+ *
+ * A new research run on a skill that already has an approved version moves the stage back to the research steps, but the
+ * approved version keeps running. Its feed and run steps stay reachable then (`hasVersion`, `activated`), so the owner can
+ * always see how it runs and pause it.
+ */
+export function skillSteps(input: {
+  stage: SkillStage;
+  research: Pick<ResearchView, "brief" | "source"> | null;
+  feeds: number;
+  /** An approved version exists. */
+  hasVersion?: boolean;
+  /** The skill has an activation (paused, shadow, or live). */
+  activated?: boolean;
+}): StepInfo[] {
+  const at = (id: StepId) => STEP_ORDER.indexOf(id);
+  if (OPERATING.includes(input.stage)) {
+    return STEP_ORDER.map((id) => ({
+      id,
+      label: STEP_LABEL[id],
+      state: id === "run" ? "current" : id === "feed" ? (input.feeds > 0 ? "done" : "current") : "done",
+    }));
+  }
+  let current: number;
+  let failed = false;
+  switch (input.stage) {
+    case "interpreting":
+      current = at("goal");
+      break;
+    case "choose_examples":
+      current = at("examples");
+      break;
+    case "researching":
+      current = at("research");
+      break;
+    case "answer_questions":
+      current = at("questions");
+      break;
+    case "review":
+      current = at("manual");
+      break;
+    case "failed":
+      current = failedStepIndex(input.research);
+      failed = true;
+      break;
+    default:
+      current = at("goal"); // not_started and cancelled: begin again
+  }
+  return STEP_ORDER.map((id, index) => {
+    const state: StepState = index < current ? "done" : index === current ? (failed ? "failed" : "current") : "upcoming";
+    const reachable = state === "upcoming" && ((id === "feed" && input.hasVersion === true) || (id === "run" && input.activated === true));
+    return { id, label: STEP_LABEL[id], state: reachable ? "done" : state };
+  });
+}
+
+/**
+ * How often the skill page should refresh: quickly while the agent works, slowly while mail may arrive, never when it is the
+ * owner's turn. Mail is decided on only in shadow and live, so those poll. An approved skill that is not started, or is
+ * paused, has one thing that can arrive from outside: the test message that enrolls a feed. It polls only while no feed
+ * is connected; once one is, nothing changes there except by the owner's own actions, which reload the page themselves.
+ */
+export function pollIntervalMs(
+  detail: Pick<EmailSkillDetail, "stage"> & {
+    research: Pick<ResearchView, "status" | "inFlight"> | null;
+    bindings: { bindings: readonly { enabled: boolean }[] };
+  },
+): number | null {
+  if (detail.research?.inFlight && detail.research.status !== "awaiting_scope") return 2500;
+  if (detail.stage === "shadow" || detail.stage === "live") return 6000;
+  if ((detail.stage === "ready_to_start" || detail.stage === "paused") && !detail.bindings.bindings.some((binding) => binding.enabled)) return 6000;
+  return null;
+}
+
+/** The notice under the run status when the approved version that runs is not the newest one. Says how it runs, never "running" for a paused skill. */
+export function newerVersionText(activation: { mode: ActivationMode; version: number }, latestVersion: number): string {
+  const state = activation.mode === "paused" ? "paused" : activation.mode === "shadow" ? "running in shadow mode" : "live";
+  const next = activation.mode === "paused" ? "start" : "switch to";
+  return `Version ${activation.version} is ${state}, but version ${latestVersion} is newer. Choose Shadow or Live to ${next} version ${latestVersion}.`;
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Examples: imports and Gmail
+
+export type ImportExclusionReason = "empty" | "oversize" | "duplicate" | "malformed" | "limit" | "unsupported";
+
+export const EXCLUSION_TEXT: Record<ImportExclusionReason, string> = {
+  empty: "The file is empty",
+  oversize: "The file is too large",
+  duplicate: "Already added",
+  malformed: "Could not be read as an email",
+  limit: "Over the limit for one import",
+  unsupported: "Only .eml files and one .csv can be imported",
+};
+
+export const IMPORT_MAX_EML_FILES = 200;
+export const IMPORT_MAX_BYTES = 10 * 1024 * 1024;
+
+/**
+ * Checks the picked files before they are sent: .eml files (a limited number, a limited total size) or exactly one .csv,
+ * never both. Returns the sentence to show, or null when the selection can be uploaded.
+ */
+export function importSelectionProblem(files: readonly { name: string; size: number }[]): string | null {
+  if (files.length === 0) return "Choose some .eml files or one .csv file.";
+  const csv = files.filter((file) => /\.csv$/i.test(file.name));
+  if (csv.length > 0) {
+    if (files.length > 1) return "Import either .eml files or a single .csv file, not both.";
+  } else if (files.length > IMPORT_MAX_EML_FILES) {
+    return `Import at most ${IMPORT_MAX_EML_FILES} files at a time.`;
+  }
+  if (files.reduce((sum, file) => sum + file.size, 0) > IMPORT_MAX_BYTES) return `The files together may be at most ${humanBytes(IMPORT_MAX_BYTES)}.`;
+  return null;
+}
+
+export const GMAIL_MAX_MESSAGES = 500;
+export const GMAIL_DEFAULT_MESSAGES = 200;
+export const GMAIL_DEFAULT_QUERY = "in:anywhere";
+
+const isoDay = (date: Date) => date.toISOString().slice(0, 10);
+
+/** The default Gmail window: the last 90 days up to today (UTC dates, as the API expects). */
+export function defaultGmailWindow(now: Date = new Date()): { after: string; before: string } {
+  const before = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate()));
+  const after = new Date(before.getTime() - 90 * 24 * 60 * 60 * 1000);
+  return { after: isoDay(after), before: isoDay(before) };
+}
+
+export type GmailScopeDraft = { connectionId: string; query: string; after: string; before: string; maxMessages: string };
+export type GmailScopeErrors = Partial<Record<keyof GmailScopeDraft, string>>;
+
+const ISO_DAY = /^\d{4}-\d{2}-\d{2}$/;
+
+export function validateGmailScope(draft: GmailScopeDraft): GmailScopeErrors {
+  const errors: GmailScopeErrors = {};
+  if (draft.connectionId === "") errors.connectionId = "Choose a connected Gmail account.";
+  const query = draft.query.trim();
+  if (query === "") errors.query = "Enter a Gmail search, for example in:inbox.";
+  else if (query.length > 500) errors.query = "The search may be at most 500 characters.";
+  if (!ISO_DAY.test(draft.after)) errors.after = "Choose a start date.";
+  if (!ISO_DAY.test(draft.before)) errors.before = "Choose an end date.";
+  if (!errors.after && !errors.before && draft.after >= draft.before) errors.before = "The end date must be after the start date.";
+  const max = Number(draft.maxMessages);
+  if (!Number.isInteger(max) || max < 1 || max > GMAIL_MAX_MESSAGES) errors.maxMessages = `Enter a whole number from 1 to ${GMAIL_MAX_MESSAGES}.`;
+  return errors;
+}
+
+/** The scope body the research route takes for a Gmail source. Call only when validateGmailScope found nothing. */
+export function gmailScope(draft: GmailScopeDraft) {
+  return {
+    source: {
+      kind: "gmail" as const,
+      connectionId: draft.connectionId,
+      query: draft.query.trim(),
+      after: draft.after,
+      before: draft.before,
+      maxMessages: Number(draft.maxMessages),
+    },
+  };
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Questions and destinations
+
+export type AnswerDraft = { choice?: string; text?: string };
+
+/**
+ * The answers to send: for each question, the free text if the owner wrote some, else the choice they picked. Questions
+ * left alone are not sent (the manual then uses the question's default outcome).
+ */
+export function buildAnswers(questions: readonly Pick<Question, "id">[], drafts: Readonly<Record<string, AnswerDraft | undefined>>): Record<string, string> {
+  const answers: Record<string, string> = {};
+  for (const question of questions) {
+    const draft = drafts[question.id];
+    const text = draft?.text?.trim();
+    if (text) answers[question.id] = text;
+    else if (draft?.choice) answers[question.id] = draft.choice;
+  }
+  return answers;
+}
+
+const KEBAB_ID = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
+const EMAIL = /^[^\s@<>()[\]\\,;:"]+@[^\s@<>()[\]\\,;:"]+\.[^\s@<>()[\]\\,;:"]+$/;
+
+export const isKebabId = (value: string): boolean => value.length <= 64 && KEBAB_ID.test(value);
+export const isEmailAddress = (value: string): boolean => value.length <= 254 && EMAIL.test(value);
+
+/** One row of the destinations editor. `locked` rows come from the manual, which refers to their ids, so the id cannot change. */
+export type RecipientRow = { key: string; id: string; address: string; label: string; locked: boolean };
+export type RecipientErrors = { id?: string; address?: string; label?: string };
+
+export const MAX_RECIPIENTS = 20;
+
+export const blankRecipientRow = (key: string): RecipientRow => ({ key, id: "", address: "", label: "", locked: false });
+const isBlank = (row: RecipientRow) => row.id.trim() === "" && row.address.trim() === "" && row.label.trim() === "";
+
+/** The rows to start from: the destinations the owner already approved, else the ones the manual proposes. */
+export function initialRecipientRows(research: Pick<ResearchView, "recipients"> & { proposal: { recipients: readonly Recipient[] } | null }): RecipientRow[] {
+  const source = research.recipients.length > 0 ? research.recipients : (research.proposal?.recipients ?? []);
+  return source.map((recipient, index) => ({ key: `initial-${index}`, id: recipient.id, address: recipient.address, label: recipient.label, locked: true }));
+}
+
+/** A kebab-case id from a label that is not in `taken`. */
+export function suggestRecipientId(label: string, taken: ReadonlySet<string>): string {
+  const base =
+    label
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, "-")
+      .replace(/^-+|-+$/g, "")
+      .slice(0, 56)
+      .replace(/-+$/g, "") || "destination";
+  let candidate = base;
+  for (let n = 2; taken.has(candidate); n++) candidate = `${base}-${n}`;
+  return candidate;
+}
+
+/** Problems per row (by index) and overall. Blank rows are ignored. */
+export function validateRecipients(rows: readonly RecipientRow[]): { ok: boolean; errors: RecipientErrors[]; message?: string } {
+  const errors: RecipientErrors[] = rows.map(() => ({}));
+  const ids = new Map<string, number>();
+  const addresses = new Map<string, number>();
+  let used = 0;
+  rows.forEach((row, index) => {
+    if (isBlank(row)) return;
+    used++;
+    const id = row.id.trim();
+    const address = row.address.trim().toLowerCase();
+    const label = row.label.trim();
+    if (!isKebabId(id)) errors[index]!.id = "Use lowercase letters, numbers and hyphens, like finance-team.";
+    else if (ids.has(id)) errors[index]!.id = "This id is already used.";
+    else ids.set(id, index);
+    if (!isEmailAddress(address)) errors[index]!.address = "Enter a full email address.";
+    else if (addresses.has(address)) errors[index]!.address = "This address is already listed.";
+    else addresses.set(address, index);
+    if (label === "" || label.length > 120) errors[index]!.label = "Give it a short name (up to 120 characters).";
+  });
+  const tooMany = used > MAX_RECIPIENTS;
+  const ok = !tooMany && errors.every((entry) => Object.keys(entry).length === 0);
+  return { ok, errors, ...(tooMany ? { message: `At most ${MAX_RECIPIENTS} destinations.` } : {}) };
+}
+
+/** The destinations to send with the answers: trimmed, addresses lowercased, blank rows dropped. */
+export function toRecipientInput(rows: readonly RecipientRow[]): { id: string; address: string; label: string }[] {
+  return rows.filter((row) => !isBlank(row)).map((row) => ({ id: row.id.trim(), address: row.address.trim().toLowerCase(), label: row.label.trim() }));
+}
+
+/**
+ * What the owner changed when revising answers at review: each answer whose new text is not blank and differs from the one
+ * on record. Answers merge on the platform and are never removed, so a blank box keeps the earlier answer.
+ */
+export function changedAnswers(current: Readonly<Record<string, string>>, drafts: Readonly<Record<string, string | undefined>>): Record<string, string> {
+  const changed: Record<string, string> = {};
+  for (const id of Object.keys(current)) {
+    const text = drafts[id]?.trim();
+    if (text && text !== current[id]) changed[id] = text;
+  }
+  return changed;
+}
+
+/**
+ * Whether the destinations in the editor differ from the approved ones (id, address, name; order does not matter). An empty
+ * list is never a change: the platform keeps the approved destinations when none are sent.
+ */
+export function recipientsChanged(current: readonly Pick<Recipient, "id" | "address" | "label">[], next: readonly Pick<Recipient, "id" | "address" | "label">[]): boolean {
+  if (next.length === 0) return false;
+  const key = (recipient: Pick<Recipient, "id" | "address" | "label">) => JSON.stringify([recipient.id, recipient.address.toLowerCase(), recipient.label]);
+  const before = new Set(current.map(key));
+  return next.length !== before.size || next.some((recipient) => !before.has(key(recipient)));
+}
+
+/** Ids that forward rules send to but that are not among `recipients`: the manual cannot be approved while any are missing. */
+export function missingDestinations(rules: readonly Pick<Rule, "action" | "recipientId">[], recipients: readonly Pick<Recipient, "id">[]): string[] {
+  const known = new Set(recipients.map((recipient) => recipient.id));
+  const missing: string[] = [];
+  for (const rule of rules) {
+    if (rule.action === "forward" && rule.recipientId !== undefined && !known.has(rule.recipientId) && !missing.includes(rule.recipientId)) missing.push(rule.recipientId);
+  }
+  return missing;
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Running: live confirmation
+
+export const DEFAULT_DAILY_CAP = 10;
+export const MAX_DAILY_CAP = 100;
+
+/** The daily cap typed by the owner, or null when it is not a whole number from 1 to 100. */
+export function parseDailyCap(value: string): number | null {
+  if (!/^\d{1,3}$/.test(value.trim())) return null;
+  const cap = Number(value);
+  return cap >= 1 && cap <= MAX_DAILY_CAP ? cap : null;
+}
+
+/** Why going live cannot be confirmed yet, or null when it can: at least one of the version's own destinations, and a valid cap. */
+export function liveProblem(version: Pick<VersionView, "recipients">, selected: readonly string[], cap: string): string | null {
+  if (version.recipients.length === 0) return "This version does not forward anywhere, so it can only run in shadow mode.";
+  if (selected.length === 0) return "Choose at least one destination the agent may send to.";
+  const approved = new Set(version.recipients.map((recipient) => recipient.address.toLowerCase()));
+  if (selected.some((address) => !approved.has(address.toLowerCase()))) return "A destination you chose is not one this version approved.";
+  if (parseDailyCap(cap) === null) return `The daily limit must be a whole number from 1 to ${MAX_DAILY_CAP}.`;
+  return null;
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Feeds and connections
+
+/** "list:team@groups.example" becomes "Mailing list team@groups.example"; "sender:a@b.example" becomes "Sender a@b.example". */
+export function describeIdentity(identity: string | null): string {
+  if (identity === null) return "Not identified";
+  if (identity.startsWith("list:")) return `Mailing list ${identity.slice(5)}`;
+  if (identity.startsWith("sender:")) return `Sender ${identity.slice(7)}`;
+  return identity;
+}
+
+/** The link only if it is an https URL, so a redirect from a service can never be a script or data URL. */
+export function safeHttpsUrl(value: string | null | undefined): string | null {
+  if (!value) return null;
+  try {
+    const url = new URL(value);
+    return url.protocol === "https:" && !url.username && !url.password ? url.href : null;
+  } catch {
+    return null;
+  }
+}
+
+export const CONNECTION_CHIP: Record<ConnectionView["status"], Chip> = {
+  pending: { label: "Waiting for you", tone: "warn" },
+  active: { label: "Connected", tone: "ok" },
+  revoked: { label: "Disconnected", tone: "muted" },
+};
+
+/** Active Gmail connections an examples search can read through. */
+export function usableGmailConnections(connections: readonly ConnectionView[]): ConnectionView[] {
+  return connections.filter((connection) => connection.vendor === "composio_connect" && connection.status === "active" && connection.mailbox !== null);
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Subagents
+
+export const STAGE_NAME_TEXT: Record<StageName, string> = {
+  interpret: "Reading your goal",
+  research: "Studying examples",
+  synthesis: "Writing the manual",
+  classify: "Sorting live mail",
+};
+
+const CAPABILITY_TEXT: Record<string, string> = {
+  read_evidence: "Read the example messages your rules cite.",
+};
+
+/** What a capability lets a subagent read or do, in words. */
+export function capabilityText(capability: string): string {
+  return CAPABILITY_TEXT[capability] ?? `Uses the "${capability}" capability.`;
+}
+
+export function subagentScopeText(subagent: Pick<SubagentView, "allSkills" | "skills">): string {
+  if (subagent.allSkills) return "All your email skills";
+  return subagent.skills.length === 0 ? "No skills yet" : joinWords(subagent.skills.map((skill) => skill.title), "and");
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// The summary above the tabs
+
+export type Attention = { key: "awaiting" | "effects"; text: string; tone: Tone; target: "skills" | "activity" };
+
+/** What needs the owner right now. */
+export function attentionItems(counts: { awaitingOwner: number; unknownEffects: number }): Attention[] {
+  const items: Attention[] = [];
+  if (counts.awaitingOwner > 0) {
+    items.push({ key: "awaiting", text: `${plural(counts.awaitingOwner, "email skill")} waiting for you`, tone: "warn", target: "skills" });
+  }
+  if (counts.unknownEffects > 0) {
+    items.push({ key: "effects", text: `${plural(counts.unknownEffects, "send")} to check: did the mail go out?`, tone: "warn", target: "activity" });
+  }
+  return items;
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Activity
+
+export type ActivityFilters = { skill: string; mode: string; status: string };
+
+const EFFECT_PREFIX = "effect:";
+const RUN_PREFIX = "run:";
+
+/**
+ * The value of a Status option. A send and a research run can both be failed or cancelled, so the value says which one
+ * the owner chose: `effect:failed` or `run:failed`.
+ */
+export const effectStatusValue = (status: EffectStatus): string => `${EFFECT_PREFIX}${status}`;
+export const runStatusValue = (status: ResearchStatus): string => `${RUN_PREFIX}${status}`;
+
+/** A Status value as the route's `status` and `kind`. A bare status (no prefix) means either kind. */
+export function parseStatusFilter(value: string): { status?: string; kind?: "decision" | "research" } {
+  if (value === "") return {};
+  if (value.startsWith(EFFECT_PREFIX)) return { status: value.slice(EFFECT_PREFIX.length), kind: "decision" };
+  if (value.startsWith(RUN_PREFIX)) return { status: value.slice(RUN_PREFIX.length), kind: "research" };
+  return { status: value };
+}
+
+/** The activity filters an attention item opens the Activity tab with: the sends to check are the effects of unknown outcome. */
+export function attentionActivityFilters(key: Attention["key"]): Partial<ActivityFilters> | undefined {
+  return key === "effects" ? { status: effectStatusValue("unknown") } : undefined;
+}
+
+/** The query string for the activity route: empty filters are left out. */
+export function activityQuery(filters: ActivityFilters, before?: string | null, limit = 50): string {
+  const params = new URLSearchParams();
+  if (filters.skill !== "") params.set("skill", filters.skill);
+  if (filters.mode !== "") params.set("mode", filters.mode);
+  const { status, kind } = parseStatusFilter(filters.status);
+  if (status !== undefined) params.set("status", status);
+  if (kind !== undefined) params.set("kind", kind);
+  if (before) params.set("before", before);
+  params.set("limit", String(limit));
+  return params.toString();
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Narration
+
+export const NO_SPEECH_TEXT = "We could not hear anything in that recording. Try again, or type the description.";
+
+/** Why a transcript cannot be used, or null when it has words: a silent or inaudible recording comes back blank. */
+export function transcriptProblem(transcript: string | null | undefined): string | null {
+  return typeof transcript === "string" && transcript.trim() !== "" ? null : NO_SPEECH_TEXT;
+}

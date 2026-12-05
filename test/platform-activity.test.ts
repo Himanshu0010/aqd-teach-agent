@@ -254,6 +254,39 @@ test("listActivity filters by effect status for decisions and by status for rese
   });
 });
 
+test("listActivity tells a failed send from a failed research run by kind", { skip }, async () => {
+  await withTestSchema(async (pool) => {
+    const seed = await seedQuiet(pool);
+    const failedSend = await seedDecision(pool, seed, { mode: "live", action: "forward", effects: [{ status: "failed" }] });
+    const cancelledSend = await seedDecision(pool, seed, { mode: "live", action: "forward", effects: [{ status: "cancelled" }] });
+    const sent = await seedDecision(pool, seed, { mode: "live", action: "forward", effects: [{ status: "sent" }] });
+    const failedRun = await seedRun(pool, seed, { status: "failed" });
+    const cancelledRun = await seedRun(pool, seed, { status: "cancelled" });
+
+    // The status alone matches both kinds, which is why the filter carries a kind.
+    assert.deepEqual(new Set(ids(await listActivity(pool, seed.agent.id, { status: "failed" }))), new Set([failedSend.decisionId, failedRun]));
+    assert.deepEqual(ids(await listActivity(pool, seed.agent.id, { status: "failed", kind: "decision" })), [failedSend.decisionId]);
+    assert.deepEqual(ids(await listActivity(pool, seed.agent.id, { status: "failed", kind: "research" })), [failedRun]);
+    assert.deepEqual(ids(await listActivity(pool, seed.agent.id, { status: "cancelled", kind: "decision" })), [cancelledSend.decisionId]);
+    assert.deepEqual(ids(await listActivity(pool, seed.agent.id, { status: "cancelled", kind: "research" })), [cancelledRun]);
+
+    // A kind on its own lists just that kind, and one that cannot have the status finds nothing.
+    assert.equal((await listActivity(pool, seed.agent.id, { kind: "decision" })).every((item) => item.kind === "decision"), true);
+    assert.deepEqual(new Set(ids(await listActivity(pool, seed.agent.id, { kind: "decision" }))), new Set([failedSend.decisionId, cancelledSend.decisionId, sent.decisionId]));
+    assert.deepEqual(new Set(ids(await listActivity(pool, seed.agent.id, { kind: "research" }))), new Set([failedRun, cancelledRun, seed.run.runId]));
+    assert.deepEqual(await listActivity(pool, seed.agent.id, { status: "sent", kind: "research" }), []);
+    assert.deepEqual(await listActivity(pool, seed.agent.id, { status: "needs_answers", kind: "decision" }), []);
+    assert.deepEqual(await listActivity(pool, seed.agent.id, { mode: "live", kind: "research" }), [], "research runs have no mode");
+
+    // Paging with a kind keeps its pages to that kind.
+    const first = await listActivity(pool, seed.agent.id, { kind: "decision", limit: 2 });
+    const rest = await listActivity(pool, seed.agent.id, { kind: "decision", limit: 2, before: first[first.length - 1]!.cursor });
+    assert.equal(first.length, 2);
+    assert.equal(rest.length, 1);
+    assert.deepEqual(new Set([...ids(first), ...ids(rest)]), new Set([failedSend.decisionId, cancelledSend.decisionId, sent.decisionId]));
+  });
+});
+
 test("listActivity combines filters", { skip }, async () => {
   await withTestSchema(async (pool) => {
     const first = await seedQuiet(pool);
@@ -322,6 +355,7 @@ test("listActivity rejects bad limits, cursors, modes, and statuses", { skip }, 
     }
     await assert.rejects(listActivity(pool, seed.agent.id, { mode: "armed" as never }), /Unknown mode "armed"/);
     await assert.rejects(listActivity(pool, seed.agent.id, { status: "done" as never }), /Unknown status "done"/);
+    await assert.rejects(listActivity(pool, seed.agent.id, { kind: "send" as never }), /Unknown kind "send"/);
   });
 });
 

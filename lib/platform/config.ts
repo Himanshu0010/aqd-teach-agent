@@ -1,6 +1,7 @@
 // Environment parsing for the personal agent platform. Every function reads process.env when called,
 // so tests and processes can change the environment freely. Errors name the variable, never its value.
 import path from "node:path";
+import { canonicalizePhone } from "../auth";
 import { RUNS_DIR } from "../store";
 
 export type MailTransportKind = "fake" | "cloudflare-worker" | "cloudflare-rest";
@@ -96,6 +97,25 @@ export function composioApiKey(): string | undefined {
     throw new Error("COMPOSIO_API_KEY and COMPOSION_API_KEY are both set with different values. Set only one; COMPOSION_API_KEY is an accepted alias.");
   }
   return primary ?? alias;
+}
+
+/**
+ * Phone numbers (international format, comma separated) of the people who may flip the global outbound stop, from
+ * AQD_PLATFORM_OPERATOR_PHONES. Canonicalized the way sign-in does, so they compare equal to `AuthUser.phone`. Unset or
+ * blank means nobody is an operator. A malformed entry throws instead of being skipped, so a typo cannot silently drop
+ * (or widen) the list; the error names the variable, never its value.
+ */
+export function platformOperatorPhones(): string[] {
+  const configured = optional("AQD_PLATFORM_OPERATOR_PHONES");
+  if (configured === undefined) return [];
+  const phones: string[] = [];
+  for (const entry of configured.split(",")) {
+    if (entry.trim() === "") continue;
+    const phone = canonicalizePhone(entry);
+    if (phone === null) throw new Error("AQD_PLATFORM_OPERATOR_PHONES must be a comma-separated list of phone numbers in international format, for example +12025550100.");
+    if (!phones.includes(phone)) phones.push(phone);
+  }
+  return phones;
 }
 
 export function mailTransportKind(): MailTransportKind {
