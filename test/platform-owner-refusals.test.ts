@@ -133,6 +133,27 @@ test("dates and times are set aside before long numbers are looked for, so a dat
   assert.equal(refusalFor("ref 123456789012")?.code, undefined, "12 digits are not");
 });
 
+test("a card number is found beside what is written next to it: an expiry joined by a space, or a short number before it", () => {
+  const written = [
+    "card 4111 1111 1111 1111 12/26",
+    "card 4111 1111 1111 1111 12/2026",
+    "4111 1111 1111 1111 12 26 123",
+    "Visa 12/26 4111 1111 1111 1111",
+    "5500 0000 0000 0004 07/29 cvv 123",
+    "Card number is 5 4111 1111 1111 1111",
+    "Use card 07 4111 1111 1111 1111 for it",
+    "x12 3456 7890 1234 5678",
+  ];
+  for (const text of written) {
+    assert.equal(refusalFor(text)?.code, "card_number", text);
+    assert.ok(!/\d{4} \d{4}/.test(scrub(text)), `scrub leaves the number in ${JSON.stringify(text)}: ${scrub(text)}`);
+  }
+  // What stays: short numbers, a phone number and dates are not cards, however they are joined.
+  for (const text of ["Pages 1 2 3 4 5 6 7 8 9 10 11 12 13", "Room 12 and my number is 050 123 4567", "Expires 12/26, ref 4410", "Open 12 34 56 78 90 12 34 56"]) {
+    assert.equal(refusalFor(text), null, text);
+  }
+});
+
 test("a link into the dashboard itself is not a card, because of a long numeric id in it", () => {
   const previous = process.env.AQD_PUBLIC_URL;
   process.env.AQD_PUBLIC_URL = "https://agent.acme.test/";
@@ -212,6 +233,27 @@ test("scrub drops what cannot be stored or can hide text: NUL, lone surrogates, 
 test("scrub is idempotent", () => {
   for (const text of ["my password is hunter22! 4111 1111 1111 1111", "plain text", "a\u0000b", `${HEX_KEY} and ${SK}`, "٤١١١ ١١١١ ١١١١ ١١١١"]) {
     assert.equal(scrub(scrub(text)), scrub(text), text);
+  }
+  // Taking one secret out can uncover another that it had hidden (here a JWT swallows the "AB12" that the card hid behind), so
+  // a single pass is not enough: what scrub returns is what it would return again.
+  const joined = "eyJabcde.abcdef.abcdef\u0000AB12 3456 7890 1234 5678";
+  assert.ok(!/3456/.test(scrub(joined)), "the card number is not left behind: " + scrub(joined));
+  assert.equal(scrub(scrub(joined)), scrub(joined));
+});
+
+test("scrub is idempotent on text put together from every secret shape, in any order", () => {
+  const pieces = [
+    "password", ": ", "is ", "x7!Kq", "4111 1111 1111 1111", "٤١١١", "１２３４", "\ud83d", "\ude00", "😀", "​", "‍", "‮", "\n", " ",
+    "https://login.example.com/verify?token=", "aaaaaaaaaaaaaaaaaaaaaaaaaaaa", "@", "a@b.test", "+971 50 123 4567", "2026-11-10", "12:30", "api key", "secret", "=",
+    "Bearer ", "eyJabcde.abcdef.abcdef", "AB12 3456 7890 1234 5678", "code", "the code is 482913", "\u0000", "é", "۱۲۳۴", "𝟏𝟐𝟑𝟒", "12/26 ",
+  ];
+  let state = 20260101;
+  const next = () => (state = (state * 1103515245 + 12345) & 0x7fffffff) / 0x7fffffff;
+  for (let i = 0; i < 4000; i++) {
+    let text = "";
+    for (let k = 1 + Math.floor(next() * 14); k > 0; k--) text += pieces[Math.floor(next() * pieces.length)];
+    const once = scrub(text);
+    assert.equal(scrub(once), once, JSON.stringify(text));
   }
 });
 

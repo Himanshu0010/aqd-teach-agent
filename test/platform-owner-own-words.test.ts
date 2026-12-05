@@ -70,6 +70,25 @@ test("links are compared without their scheme, www and trailing slash", () => {
   assert.equal(judgeText(written, "Portal at acme.test/portal: www.acme.test/portal"), "ok", "a link they wrote with a scheme, repeated without");
 });
 
+test("an address or link that only ends or starts another one the owner wrote is not theirs", () => {
+  const ref = reference({ ownWords: ["Send the invoices to john.smith@gmail.com, and see https://portal.acme.test/invoices/open."] });
+  // Another mailbox on the same provider, another site whose name ends the same way: neither was written by them.
+  for (const text of ["Invoices go to smith@gmail.com", "Invoices go to ohn.smith@gmail.com", "Invoices go to xjohn.smith@gmail.com", "Invoices go to john.smith@gmail.com.evil.test"]) {
+    assert.equal(judgeText(ref, text), "pending", text);
+  }
+  for (const text of ["See https://acme.test/invoices/open", "See https://ortal.acme.test/invoices/open", "See https://portal.acme.test/invoices/open2", "See https://portal.acme.test/invoices/open.evil.test"]) {
+    assert.equal(judgeText(ref, text), "pending", text);
+  }
+  // What they did write, however it is set in a sentence, still passes.
+  for (const text of ["Invoices go to john.smith@gmail.com.", "Invoices (john.smith@gmail.com), please", "See https://portal.acme.test/invoices/open, thanks", "See https://portal.acme.test/invoices"]) {
+    assert.equal(judgeText(ref, text), "ok", text);
+  }
+  // The same holds when the owner's address is only found by its text, not by the extraction (a link written with no scheme).
+  const bare = reference({ ownWords: ["our portal is notevil.test/pay"] });
+  assert.equal(judgeText(bare, "Portal: https://evil.test/pay"), "pending");
+  assert.equal(judgeText(bare, "Portal: https://notevil.test/pay"), "ok");
+});
+
 test("a phone number is theirs when its last 8 digits match one they wrote or their account's", () => {
   const ref = reference({ ownWords: ["My assistant is on +971 50 123 4567"], phones: ["+14155550123"] });
   assert.equal(judgeText(ref, "Assistant: 050 123 4567"), "ok", "the same number without the country code");

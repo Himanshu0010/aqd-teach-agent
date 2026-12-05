@@ -122,13 +122,33 @@ export function buildReference(input: { ownWords: readonly string[]; shown?: str
   };
 }
 
+/** A character that can be part of an address or a host name. */
+const HANDLE_CHAR = /[\p{L}\p{N}_@+-]/u;
+
+/**
+ * Whether `handle` is written in `text` as a whole: not as the tail or the head of a longer address or host name. "smith@gmail.com"
+ * is inside "john.smith@gmail.com" and is another mailbox, and "evil.test" is inside "notevil.test" and is another site, so a
+ * plain substring test would call a handle the owner never wrote theirs. The text before it must not run on into it, and the
+ * text after it must not carry on as more of the name (a full stop that ends a sentence does not).
+ */
+function writtenWhole(text: string, handle: string): boolean {
+  for (let at = text.indexOf(handle); at !== -1; at = text.indexOf(handle, at + 1)) {
+    const before = text[at - 1];
+    const after = text[at + handle.length];
+    if (before !== undefined && (HANDLE_CHAR.test(before) || before === ".")) continue;
+    if (after !== undefined && (HANDLE_CHAR.test(after) || (after === "." && HANDLE_CHAR.test(text[at + handle.length + 1] ?? "")))) continue;
+    return true;
+  }
+  return false;
+}
+
 /** Whether a text holds a handle or copied wording that is not the owner's own, judged against a reference. */
 export function judgeText(reference: OwnWordsReference, text: string): OwnWordsVerdict {
   const found = handlesIn(text);
   const numbers = phonesIn(text);
   const foreign =
-    found.emails.some((email) => !reference.emails.has(email) && !reference.ownLower.includes(email)) ||
-    found.links.some((link) => !reference.links.has(link) && !reference.ownLinks.includes(link)) ||
+    found.emails.some((email) => !reference.emails.has(email) && !writtenWhole(reference.ownLower, email)) ||
+    found.links.some((link) => !reference.links.has(link) && !writtenWhole(reference.ownLinks, link)) ||
     numbers.some((number) => !reference.phones.some((phone) => samePhone(phone, number)));
   if (foreign) return "pending";
   const wanted = phrasesOf(text);

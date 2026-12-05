@@ -128,6 +128,11 @@ function luhn(digits: string): boolean {
  * and either pass the Luhn check or run to 15 digits, so a date range, a list of short numbers or a phone number is not one.
  * Dates, times and phone numbers with their prefix are set aside first (blanked out, so the spans stay where they are in
  * `plain`). Each span is [start, end) in `plain`.
+ *
+ * The groups are searched for a card, not judged as a whole: what is written beside a card ("4111 1111 1111 1111 12/26", an
+ * expiry joined to it by one space, or "5 4111 1111 1111 1111") must not hide it. A card starts at a group of 3 to 8 digits and
+ * runs through groups of that length, and a shorter group can only end it. The search is linear: a chain that is not a card is
+ * at most a few groups long, and one that is a card is skipped whole.
  */
 function cardNumberSpans(plain: string): [number, number][] {
   const blank = (match: string) => " ".repeat(match.length);
@@ -138,12 +143,32 @@ function cardNumberSpans(plain: string): [number, number][] {
   const spans: [number, number][] = [];
   for (const match of rest.matchAll(DIGIT_RUN)) {
     const run = match[0];
-    const groups = run.split(/[ .,/_-]/);
-    const digits = groups.join("");
-    // Every group but the last has 3 to 8 digits (the last may be short: "4222 2222 2222 2", "1234 5678 9012 3456 78").
-    const cardLike = groups.every((g, i) => g.length <= 8 && (i === groups.length - 1 || g.length >= 3));
-    const card = groups.some((g) => g.length >= 13) || (groups.length > 1 && digits.length >= 13 && cardLike && (digits.length >= 15 || luhn(digits)));
-    if (card) spans.push([match.index, match.index + run.length]);
+    const groups = [...run.matchAll(/\d+/g)].map((group) => ({ at: group.index, text: group[0] }));
+    // 13 or more digits unbroken are a number someone can pay to, whatever is written beside them.
+    if (groups.some((group) => group.text.length >= 13)) {
+      spans.push([match.index, match.index + run.length]);
+      continue;
+    }
+    for (let from = 0; from < groups.length; ) {
+      // Every group of a card but the last has 3 to 8 digits (the last may be short: "4222 2222 2222 2", "1234 5678 9012 3456 78").
+      if (groups[from]!.text.length < 3 || groups[from]!.text.length > 8) {
+        from++;
+        continue;
+      }
+      let to = from;
+      let digits = "";
+      while (to < groups.length && groups[to]!.text.length <= 8) {
+        digits += groups[to]!.text;
+        to++;
+        if (groups[to - 1]!.text.length < 3) break;
+      }
+      if (digits.length >= 13 && (digits.length >= 15 || luhn(digits))) {
+        spans.push([match.index + groups[from]!.at, match.index + groups[to - 1]!.at + groups[to - 1]!.text.length]);
+        from = to;
+      } else {
+        from++;
+      }
+    }
   }
   return spans;
 }
@@ -246,8 +271,24 @@ function stripUnsafe(text: string): string {
  * other long digit runs) is replaced by `[removed]`. Dates, times, phone numbers, UUIDs and references are left alone, and
  * so is a text with nothing in it: it is returned as it is, apart from the dropped characters. Run it on what a model wrote
  * (a summary) and on what an owner said, before it is stored.
+ *
+ * It runs until nothing is left to take out, so what it returns is what it would return again (it is idempotent): taking one
+ * secret out can bring the two halves of another together, or uncover a number that a longer one had hidden.
  */
 export function scrub(text: string): string {
+  let out = scrubOnce(text);
+  for (let pass = 1; pass < MAX_SCRUB_PASSES; pass++) {
+    const next = scrubOnce(out);
+    if (next === out) break;
+    out = next;
+  }
+  return out;
+}
+
+/** Far more than any text needs: each pass only takes spans out, so the text settles within two or three. */
+const MAX_SCRUB_PASSES = 8;
+
+function scrubOnce(text: string): string {
   const safe = stripUnsafe(text);
   const { ascii, start, end } = asciiView(safe);
   const spans = secretSpans(ascii)
