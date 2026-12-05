@@ -1,0 +1,21 @@
+// Email Worker for the personal agent platform. See README.md for setup. Secrets are NOT in this file:
+//   wrangler secret put INGRESS_SECRET   (Worker -> app HMAC secret, at least 32 bytes)
+//   wrangler secret put SEND_SECRET      (app -> Worker HMAC secret, at least 32 bytes, different from INGRESS_SECRET)
+// The values below are placeholders. Set them for your zone and app before deploying.
+{
+  "name": "aqd-agent-email",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-06-01",
+  // The email() handler and the send_email binding need no compatibility flags, and the Worker imports no Node modules.
+  "observability": { "enabled": true },
+  "send_email": [{ "name": "SEND_EMAIL" }],
+  "vars": {
+    // Signed POST target for inbound mail: the app's /api/platform/ingress/email route.
+    "INGRESS_URL": "https://app.example.com/api/platform/ingress/email",
+    // Key ids the two HMAC credentials are known by. They must match AQD_EMAIL_INGRESS_KEY_ID and AQD_EMAIL_SEND_KEY_ID in the app.
+    "INGRESS_KEY_ID": "ingress-2026",
+    "SEND_KEY_ID": "send-2026",
+    // The one address mail may be sent from; the same value as AQD_AGENT_EMAIL_ADDRESS in the app.
+    "AGENT_ADDRESS": "agent@agents.example.com"
+  }
+}
