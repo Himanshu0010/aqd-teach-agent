@@ -8,6 +8,7 @@ import type {
   DecisionAction,
   EffectStatus,
   GoalBrief,
+  MemoryTarget,
   NotifyChannel,
   ObservedOutcome,
   OwnerChannel,
@@ -24,6 +25,8 @@ import type {
 import type {
   ConnectionView,
   EmailSkillDetail,
+  ForgetResponse,
+  KnownDestination,
   OwnerSettingsView,
   ProfileFieldView,
   ResearchSourceView,
@@ -1079,4 +1082,75 @@ export function turnsQuery(search: string, before?: string | null, limit = 30): 
   if (before) params.set("before", before);
   params.set("limit", String(limit));
   return params.toString();
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Memory: what the agent remembers, and the answers and destinations it offers from it
+
+/** What each list of memory is called, what it is for, and an example of an entry. */
+export const MEMORY_TARGET_TEXT: Record<MemoryTarget, { title: string; hint: string; placeholder: string }> = {
+  preferences: { title: "How you like me to work", hint: "Lasting preferences, as short instructions to the agent.", placeholder: "Ask me questions on WhatsApp" },
+  notes: { title: "What I should know about your work", hint: "Facts that will still be true for your next skill.", placeholder: "Finance is finance@example.com" },
+};
+
+/** "420 of 1,500 characters used". */
+export function memoryUsageText(used: number, limit: number): string {
+  return `${used.toLocaleString("en-US")} of ${limit.toLocaleString("en-US")} characters used`;
+}
+
+/** What is wrong with an entry before it is sent, or null: nothing to save, or past the most one entry may hold. The server checks the rest (secrets, room). */
+export function memoryDraftProblem(text: string, limit: number): string | null {
+  const length = Array.from(text.replace(/\s+/g, " ").trim()).length;
+  if (length === 0) return "Write something to save.";
+  if (length > limit) return `At most ${limit} characters (this is ${length}). Shorten it, or save it as two entries.`;
+  return null;
+}
+
+/** Why a suggestion is waiting instead of being in force: it carries something the owner never wrote themselves. */
+export const PENDING_MEMORY_TEXT = "It has an address, link or number, or wording, that you did not write yourself, so no one has used it. Confirm it only if it is right.";
+
+/** What the owner is told about adding something, or about adding something that was already there. */
+export const MEMORY_OUTCOME_TEXT: Record<"added" | "pending" | "confirmed" | "duplicate" | "already_pending", string> = {
+  added: "Saved.",
+  pending: "Kept as a suggestion until you confirm it.",
+  confirmed: "That was waiting for you. It is saved now.",
+  duplicate: "That is already saved.",
+  already_pending: "That is already waiting for you to confirm.",
+};
+
+/** What a forget cleared, in a sentence: only the parts that were not empty. */
+export function clearedText(cleared: ForgetResponse["cleared"]): string {
+  const parts = [
+    cleared.memories > 0 && plural(cleared.memories, "saved entry", "saved entries"),
+    cleared.profileFields > 0 && plural(cleared.profileFields, "profile detail"),
+    cleared.summaries > 0 && plural(cleared.summaries, "summary", "summaries"),
+    cleared.turns > 0 && `${plural(cleared.turns, "message")} of history`,
+    cleared.reminders > 0 && `${plural(cleared.reminders, "reminder")} cancelled`,
+  ].filter((part): part is string => part !== false);
+  return parts.length === 0 ? "There was nothing saved." : `Cleared ${parts.join(", ")}.`;
+}
+
+/** The drafts a batch of questions starts with: the choice the agent remembered the owner making, preselected. They still submit the batch. */
+export function initialAnswerDrafts(questions: readonly Pick<Question, "id" | "choices" | "remembered">[]): Record<string, AnswerDraft> {
+  const drafts: Record<string, AnswerDraft> = {};
+  for (const question of questions) {
+    const choiceId = question.remembered?.choiceId;
+    if (choiceId !== undefined && question.choices.some((choice) => choice.id === choiceId)) drafts[question.id] = { choice: choiceId };
+  }
+  return drafts;
+}
+
+/** The note shown beside a question whose answer was remembered, or null. */
+export const rememberedNote = (question: Pick<Question, "remembered">): string | null => question.remembered?.note ?? null;
+
+/** The destinations from the owner's other skills that are not already listed (by address), so a chip disappears once it is added. */
+export function offeredDestinations(known: readonly KnownDestination[], rows: readonly Pick<RecipientRow, "address">[]): KnownDestination[] {
+  const listed = new Set(rows.map((row) => row.address.trim().toLowerCase()));
+  return known.filter((destination) => !listed.has(destination.address.toLowerCase()));
+}
+
+/** A new row for one of those destinations, with an id that is not used yet. Not locked: the rules refer to no id of it. */
+export function rowFromKnown(known: Pick<KnownDestination, "label" | "address">, rows: readonly Pick<RecipientRow, "id">[], key: string): RecipientRow {
+  const taken = new Set(rows.map((row) => row.id.trim()));
+  return { key, id: suggestRecipientId(known.label, taken), address: known.address.toLowerCase(), label: known.label, locked: false };
 }

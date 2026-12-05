@@ -39,10 +39,11 @@ import { stopPlatformFlue } from "./flue";
 import { completeJob, failJob, heartbeat, leaseJobs, type Job } from "./jobs";
 import { handleMailDecide, recordFailedDecisions } from "./decide";
 import { DEFAULT_SEND_DEADLINE_MS, handleOutboxSend, reconcileStalledEffects } from "./outbox";
+import { handleMemoryReview } from "./owner/review";
+import { enqueueIdleSummaries, handleSummaryRoll, SUMMARY_SWEEP_INTERVAL_MS } from "./owner/summary";
 import { createResearchHandlers, EVIDENCE_CONCURRENCY, failRunOfFailedJob, failStalledRuns, settleRevokedRuns } from "./research";
 import { freshSimulation, ReplayError, ReplayInterruptedError } from "./replay";
 import type { FlueStoreState } from "./flue-store";
-import { enqueueIdleSummaries, handleSummaryRoll, SUMMARY_SWEEP_INTERVAL_MS } from "./owner/summary";
 import { purgeExpiredEvidence, purgeExpiredOwnerData } from "./retention";
 import type { PlatformStages } from "./stage-io";
 import { attachmentCheckerFor, setAttachmentChecker, StageInputError } from "./stages";
@@ -676,7 +677,9 @@ class Worker implements PlatformWorker {
           ...(this.options.backoffMs === undefined ? {} : { backoffMs: this.options.backoffMs }),
         }),
       "replay.fresh": (job, context) => this.replayFresh(job, context.signal),
-      // The personal layer (PR C): the rolling summary of the owner's conversation (lib/platform/owner/summary.ts).
+      // The personal layer (docs/platform/PERSONAL_LAYER.md): what is worth remembering from something the owner said.
+      "memory.review": (job, context) => handleMemoryReview(pool, job, { stages, log: (event, fields) => this.logger.info(event, fields) }, { signal: context.signal }),
+      // The personal layer (docs/platform/PERSONAL_LAYER.md): the rolling summary of the owner's conversation, once they go quiet.
       "summary.roll": (job, context) =>
         handleSummaryRoll(pool, job, {
           stages,

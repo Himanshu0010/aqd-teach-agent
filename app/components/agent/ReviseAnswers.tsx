@@ -81,7 +81,7 @@ function ReviseForm({ skillId, research, reload, onCancel }: { skillId: string; 
         </div>
         );
       })}
-      <RecipientsEditor idPrefix="revise" rows={rows} errors={validation.errors} missing={missing} onChange={setRows} />
+      <RecipientsEditor idPrefix="revise" rows={rows} errors={validation.errors} missing={missing} suggestions={research.knownDestinations} onChange={setRows} />
       {validation.message && <p className="notice bad" role="alert">{validation.message}</p>}
       {action.error && <p className="notice bad" role="alert">{action.error}</p>}
       <div className={styles.actions}>
