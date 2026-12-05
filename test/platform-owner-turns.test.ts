@@ -188,7 +188,8 @@ test("after a goal, answers or message turn the review hook queues one memory re
   assert.deepEqual([...REVIEWED_KINDS], ["goal", "answers", "message"]);
   await withTestSchema(async (pool) => {
     const agent = await newAgent(pool);
-    for (const kind of ["goal", "answers", "message", "approval", "activation", "memory", "profile", "reminder"] as const) {
+    // `command` is a kind the database takes since migration 006: a WhatsApp command is not a message, and no review reads it.
+    for (const kind of ["goal", "answers", "message", "approval", "activation", "memory", "profile", "reminder", "command"] as const) {
       const turn = await recordOwnerTurnSafely(pool, base(agent.id, { kind }));
       assert.ok(turn, kind);
       assert.equal(await afterOwnerTurn(pool, turn), undefined);

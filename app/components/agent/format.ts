@@ -1071,6 +1071,7 @@ export const TURN_KIND_TEXT: Record<OwnerTurnKind, string> = {
   memory: "Memory note",
   profile: "About you",
   reminder: "Reminder",
+  command: "Command",
 };
 
 export const TURN_CHANNEL_TEXT: Record<OwnerChannel, string> = { dashboard: "Dashboard", whatsapp: "WhatsApp" };

@@ -269,6 +269,15 @@ test("REMINDERS and CANCEL REMINDERS are answered by code, and a message that on
     assert.equal((await remindersOf(pool, theirs.id)).length, 1, "Bob's reminder is still there");
     assert.equal((await remindersOf(pool, mine.id)).length, 0);
 
+    // The commands are kept in the log as commands. The list shows what is stored, so its reply is a marker; the owner's note is in the
+    // `message` turn that asked for the reminder (their own words), and nowhere else. CANCEL REMINDERS echoes nothing and is kept as sent.
+    const commands = (await pool.query("select owner_text, reply_text from owner_turns where agent_id = $1 and kind = 'command' order by created_at, id", [mine.id])).rows;
+    assert.deepEqual(commands, [
+      { owner_text: "reminders", reply_text: "[reminders shown]" },
+      { owner_text: "/Cancel Reminders", reply_text: "Cancelled 1 reminder." },
+      { owner_text: "REMINDERS", reply_text: "[reminders shown]" },
+    ]);
+
     // Only the whole message is a command.
     modelAnswers({ kind: "reply", text: "You have no reminders.", clarify: false });
     await respond(ALICE, "what reminders do I have?");

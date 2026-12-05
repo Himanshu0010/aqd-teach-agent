@@ -326,6 +326,7 @@ export const remindersCommand: OwnerCommand = {
   name: "reminders",
   match: (text) => text === "REMINDERS",
   help: "REMINDERS: list what I will remind you about.",
+  logAs: "[reminders shown]",
   async run({ db, agent }) {
     return remindersText(await listOwnerReminders(db, agent.id), await ownerZone(db, agent.id));
   },

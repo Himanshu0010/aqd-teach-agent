@@ -24,6 +24,10 @@ export const LISTING_TTL_MS = 24 * 60 * 60 * 1000;
 export const FORGET_ALL_WINDOW_MS = 2 * 60 * 1000;
 
 const EMPTY = "I don't have anything saved about you yet.";
+/** How the reply to a FORGET <n> that went ahead begins (`logAs` tells it from a refusal by it). */
+const FORGOT_PREFIX = "Forgot: ";
+/** Forgetting one entry does not rewrite the conversation, and the owner is told so. */
+export const FORGET_ONE_NOTE = "Earlier messages and my summary of them may still mention it. Send FORGET ALL to clear everything.";
 const FAILED_LIST = "Send MEMORY first, so I can show you the numbered list, then send FORGET and the number.";
 
 type Listing = { shownAt: string; ids: string[] };
@@ -67,6 +71,8 @@ export const memoryCommand: OwnerCommand = {
   name: "memory",
   match: (text) => text === "MEMORY",
   help: "MEMORY: show what I remember about you, numbered.",
+  // The list is a view of the entries: the log keeps that it was shown, not a second copy of them that a later forget would leave behind.
+  logAs: "[memory list shown]",
   async run({ db, agent }) {
     const all = await listMemory(db, agent.id);
     const entries = all.filter((entry) => entry.state === "active");
@@ -97,6 +103,8 @@ export const forgetOneCommand: OwnerCommand = {
   name: "forget-one",
   match: (text) => /^FORGET \d{1,3}$/.test(text),
   help: "FORGET <number>: remove one thing I remember (the numbers are in MEMORY).",
+  // The reply quotes the entry that was removed; the log says which entry went, never what it said. A refusal quotes nothing and is kept as it is.
+  logAs: ({ text, reply }) => (reply.startsWith(FORGOT_PREFIX) ? `[forgot entry ${Number(/^FORGET (\d+)$/.exec(commandText(text))?.[1])}]` : undefined),
   async run({ db, agent, text, now }) {
     const number = Number(/^FORGET (\d+)$/.exec(commandText(text))?.[1]);
     return inTransaction(db, async (tx) => {
@@ -113,8 +121,10 @@ export const forgetOneCommand: OwnerCommand = {
       const left = current.filter((candidate) => candidate.id !== entry.id);
       const changed = listChanged(listing, left);
       return [
-        `Forgot: ${cutText(oneLine(entry.text), 160)}`,
+        `${FORGOT_PREFIX}${cutText(oneLine(entry.text), 160)}`,
         changed ? "The list has changed since I showed it, so send MEMORY again before you forget another." : left.length === 0 ? "I have nothing saved about you now." : `${plural(left.length, "entry", "entries")} left.`,
+        // The conversation is left as it is (the clerk's choice too): what was said before still stands in the history and in the summary of it.
+        FORGET_ONE_NOTE,
       ].join("\n");
     });
   },

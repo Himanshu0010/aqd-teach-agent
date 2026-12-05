@@ -29,6 +29,8 @@ const run = (pool: pg.Pool, agent: PersonalAgent, text: string, now = new Date()
   return command.run({ db: pool, agent, phone: "+12025550100", text, now });
 };
 const pause = (ms = 5) => new Promise<void>((resolve) => setTimeout(resolve, ms));
+/** What every FORGET <n> that went ahead ends with: the conversation is left as it is, and the owner is told where the rest is cleared. */
+const FORGET_NOTE = "Earlier messages and my summary of them may still mention it. Send FORGET ALL to clear everything.";
 
 const turnFor = (pool: pg.Pool, agentId: string, ownerText: string) => recordOwnerTurn(pool, { agentId, channel: "whatsapp", kind: "message", ownerText });
 const count = async (pool: pg.Pool, sql: string, params: unknown[]) => (await pool.query<{ n: number }>(sql, params)).rows[0]!.n;
@@ -271,9 +273,9 @@ test("FORGET <n> removes the entry MEMORY numbered n, by what it showed, and say
     for (const [index, text] of texts.entries()) await addMemoryFromDashboard(pool, agent.id, index < 2 ? "preferences" : "notes", text);
     assert.match(await run(pool, agent, "FORGET 1"), /^Send MEMORY first/, "no list was shown");
     await run(pool, agent, "MEMORY");
-    assert.equal(await run(pool, agent, "FORGET 3"), "Forgot: Finance is finance@acme.test.\n3 entries left.");
+    assert.equal(await run(pool, agent, "FORGET 3"), `Forgot: Finance is finance@acme.test.\n3 entries left.\n${FORGET_NOTE}`);
     // The numbering is the one that was shown, not the one there is now: 4 is still payroll.
-    assert.equal(await run(pool, agent, "forget 4"), "Forgot: Payroll is HR-only.\n2 entries left.");
+    assert.equal(await run(pool, agent, "forget 4"), `Forgot: Payroll is HR-only.\n2 entries left.\n${FORGET_NOTE}`);
     assert.match(await run(pool, agent, "FORGET 3"), /changed since I showed you the list, so I did not remove anything/, "that one is gone");
     assert.match(await run(pool, agent, "FORGET 9"), /There is no entry 9 in the list I showed you/);
     assert.match(await run(pool, agent, "FORGET 0"), /There is no entry 0/);
@@ -282,7 +284,7 @@ test("FORGET <n> removes the entry MEMORY numbered n, by what it showed, and say
     // An entry added since it was shown: the owner is told the numbers may be off.
     await run(pool, agent, "MEMORY");
     await addMemoryFromDashboard(pool, agent.id, "notes", "Added after the list.");
-    assert.equal(await run(pool, agent, "FORGET 2"), "Forgot: Keep manuals short.\nThe list has changed since I showed it, so send MEMORY again before you forget another.");
+    assert.equal(await run(pool, agent, "FORGET 2"), `Forgot: Keep manuals short.\nThe list has changed since I showed it, so send MEMORY again before you forget another.\n${FORGET_NOTE}`);
     // An entry rewritten since it was shown is not removed under its old number.
     await run(pool, agent, "MEMORY");
     const [first] = await listMemory(pool, agent.id, { state: "active" });
@@ -294,7 +296,7 @@ test("FORGET <n> removes the entry MEMORY numbered n, by what it showed, and say
     await run(pool, agent, "MEMORY");
     await pool.query("delete from agent_memories where agent_id = $1 and text = 'Added after the list.'", [agent.id]);
     await run(pool, agent, "MEMORY");
-    assert.equal(await run(pool, agent, "FORGET 1"), "Forgot: Something else now.\nI have nothing saved about you now.");
+    assert.equal(await run(pool, agent, "FORGET 1"), `Forgot: Something else now.\nI have nothing saved about you now.\n${FORGET_NOTE}`);
   });
 });
 

@@ -4,14 +4,16 @@
 // `owner_summaries` is current; it already holds the earlier ones.
 //
 // Two pieces:
-// - `enqueueIdleSummaries`, the worker's sweep: one `summary.roll` job per resting point (an agent's last turn, once it is more
+// - `enqueueIdleSummaries`, the worker's sweep: one `summary.roll` job per resting point (an agent's last turn that is not a command, once it is more
 //   than 30 minutes old and no summary reaches it). The job's `ref_id` is `<agent>:<last turn>`, so the queue itself makes a
 //   resting point at most one job, however many times the sweep looks, and none is queued while the owner is mid-conversation.
 // - `handleSummaryRoll`, the job: reads the previous summary and the owner's turns after it, asks the `owner_summary` stage for
 //   the new text, makes it safe and stores it. A failure or a refusal changes nothing: the previous summary stays.
 //
 // What this module guarantees (hard boundaries 2, 3 and 5):
-// - The input is this agent's own turns that came after its last forget, and nothing else. A forget that lands while the model
+// - The input is this agent's own turns that came after its last forget, and nothing else. A WhatsApp command (`command` turn: MEMORY,
+//   PROFILE, REMINDERS, FORGET 2) is left out: its reply is a view of what the agent stored, kept in the log as a marker only, and
+//   nothing the owner said belongs in a summary because they asked to see it. A forget that lands while the model
 //   is writing discards what it wrote: the commit re-reads `forgot_at` under the lock a forget has to wait for.
 // - What the model wrote is scrubbed (a secret becomes `[removed]`), freed of lone surrogates and cut to the column before it is
 //   stored, whatever the prompt asked of it. An email address, link or phone number in it that the owner never wrote is taken out
@@ -94,7 +96,7 @@ export async function enqueueIdleSummaries(
      from personal_agents a
      cross join lateral (
        select t.id, t.created_at from owner_turns t
-       where t.agent_id = a.id and (a.forgot_at is null or t.created_at > a.forgot_at)
+       where t.agent_id = a.id and (a.forgot_at is null or t.created_at > a.forgot_at) and t.kind <> 'command'
        order by t.created_at desc, t.id desc
        limit 1
      ) last
@@ -211,7 +213,7 @@ async function rollOnce(db: Queryable, job: Pick<Job, "id" | "agentId">, uptoTur
   const { rows } = await db.query<TurnRow>(
     `select t.id, t.channel, t.kind, t.owner_text, t.context_text, t.reply_text, t.created_at
      from owner_turns t
-     where t.agent_id = $1
+     where t.agent_id = $1 and t.kind <> 'command'
        and t.created_at > coalesce((select a.forgot_at from personal_agents a where a.id = $1), '-infinity'::timestamptz)
        and ($2::uuid is null or (t.created_at, t.id) > (select s.upto_at, s.upto_turn_id from owner_summaries s where s.id = $2 and s.agent_id = $1))
        and (t.created_at, t.id) <= (select r.created_at, r.id from owner_turns r where r.id = $3 and r.agent_id = $1)

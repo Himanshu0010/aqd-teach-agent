@@ -348,6 +348,17 @@ test("another owner's actions never show in this owner's log, and nobody can nam
   });
 });
 
+test("a WhatsApp command is in the owner's log as a `command` turn, which they typed (their words) and which can be listed by kind", { skip }, async () => {
+  await withApi(async (api) => {
+    assert.equal((await getTurns(api)).status, 200, "the first request gives the owner their agent");
+    const agent = (await api.pool.query<{ id: string }>("select id from personal_agents where owner_id = $1", [api.alice.user.id])).rows[0]!;
+    await api.pool.query("insert into owner_turns (agent_id, channel, kind, owner_text, reply_text) values ($1, 'whatsapp', 'command', 'MEMORY', '[memory list shown]')", [agent.id]);
+    await api.pool.query("insert into owner_turns (agent_id, channel, kind, owner_text, reply_text) values ($1, 'whatsapp', 'message', 'Hello', 'Hi')", [agent.id]);
+    const listed = (await getTurns(api, "kind=command")).body as TurnsResponse;
+    assert.deepEqual(listed.items.map((item) => [item.kind, item.ownerText, item.replyText, item.ownWords]), [["command", "MEMORY", "[memory list shown]", true]]);
+  });
+});
+
 test("a failure to record a turn never fails the owner's action", { skip }, async () => {
   await withApi(async (api) => {
     const { alice } = api;

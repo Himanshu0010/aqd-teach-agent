@@ -35,7 +35,21 @@ export type OwnerCommand = {
   help: string;
   /** The reply. Deterministic: no model. */
   run(context: OwnerCommandContext): Promise<string>;
+  /**
+   * What the conversation log keeps as the reply, in place of the reply itself: a short marker such as "[memory list shown]". A command
+   * whose reply echoes what the agent stored about the owner (MEMORY, PROFILE, REMINDERS, FORGET <n>) must set it. The reply is a view the
+   * system renders, so the log has no need of it, and a copy there would outlive the entry the owner later forgets. A function may keep the
+   * reply as it is by answering undefined (a refusal that echoes nothing stored). Absent: the reply is kept as it is, which is right only
+   * for a command whose reply holds nothing of the owner's (HELP).
+   */
+  logAs?: string | ((context: { text: string; reply: string }) => string | undefined);
 };
+
+/** The reply as the conversation log keeps it: the command's marker when it has one, else the reply itself. */
+export function loggedReply(command: OwnerCommand, context: { text: string; reply: string }): string {
+  const marker = typeof command.logAs === "function" ? command.logAs(context) : command.logAs;
+  return marker ?? context.reply;
+}
 
 /** A message as a command sees it: whitespace collapsed, upper case, one leading "/" and trailing "." or "!" dropped. */
 export function commandText(text: string): string {
@@ -89,6 +103,7 @@ export const profileCommand: OwnerCommand = {
   name: "profile",
   match: (text) => text === "PROFILE",
   help: "PROFILE: show what I know about you and how I reach you.",
+  logAs: "[profile shown]",
   async run({ db, agent }) {
     const [fields, settings, zone] = await Promise.all([getProfileFields(db, agent.id), getOwnerSettings(db, agent.id), ownerZone(db, agent.id)]);
     const known = new Map(fields.map((field) => [field.key, field.value] as const));

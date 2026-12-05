@@ -6,7 +6,7 @@ import { BrowserProfileError } from "../browser-profile";
 import { isOwner } from "../ownership";
 import type { PersonalAgent } from "../platform/agents";
 import { getPlatformPool, isPlatformConfigured, type Queryable } from "../platform/db";
-import { findOwnerCommand } from "../platform/owner/commands";
+import { findOwnerCommand, loggedReply } from "../platform/owner/commands";
 import { ownerContext, renderOwnerContext } from "../platform/owner/context";
 // Registers MEMORY, FORGET <n> and FORGET ALL in the command registry (long-term memory, docs/platform/PERSONAL_LAYER.md).
 import "../platform/owner/memory-commands";
@@ -80,20 +80,24 @@ const COMMAND_FAILED = "I couldn't do that just now. Try again in a moment.";
 
 /**
  * A message that is exactly a registered owner command (HELP, PROFILE, ...) is answered here, by code, before any model is
- * asked: the reply is the command's own text, so it is the same every time and works while the model is down. The message and
- * its reply are kept in the owner's conversation log, but a command is nothing for the memory review to read.
+ * asked: the reply is the command's own text, so it is the same every time and works while the model is down. The message is kept in
+ * the owner's conversation log as a `command` turn (nothing for the memory review or the summary to read), with a short marker in place
+ * of the reply when the reply is a view of what the agent stored about them (`logAs`): a copy of it in the log would outlive the entry
+ * the owner forgets with FORGET <n>.
  */
 async function answerCommand(side: OwnerSide, phone: string, message: string): Promise<ChatDecision | undefined> {
   const command = findOwnerCommand(message);
   if (!command) return undefined;
   let text: string;
+  let logged: string;
   try {
     text = await command.run({ db: side.db, agent: side.agent, phone, text: message.trim(), now: new Date() });
+    logged = loggedReply(command, { text: message.trim(), reply: text });
   } catch (error) {
     console.warn(`The WhatsApp command ${command.name} failed: ${describeError(error)}.`);
-    text = COMMAND_FAILED;
+    text = logged = COMMAND_FAILED;
   }
-  await recordOwnerTurnSafely(side.db, { agentId: side.agent.id, channel: "whatsapp", kind: "message", ownerText: message, replyText: text }, { review: false });
+  await recordOwnerTurnSafely(side.db, { agentId: side.agent.id, channel: "whatsapp", kind: "command", ownerText: message, replyText: logged }, { review: false });
   return { kind: "reply", text };
 }
 
