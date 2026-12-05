@@ -2,9 +2,10 @@
 //
 // It applies pending migrations (idempotent), boots the platform's own Flue runtime, and runs the job loop: research stages,
 // mail decisions, outbox sends, and replay. SIGINT and SIGTERM stop it gracefully (no new jobs, running ones finish within a
-// deadline), and a second signal exits at once. Once a minute it prints one health line.
+// deadline of 60 s by default, so give the process at least that much before it is killed), and a second signal exits at
+// once. Once a minute it prints one health line.
 //
-// Environment (see .env.example): AQD_PLATFORM_DATABASE_URL (required), AQD_AGENT_EMAIL_ADDRESS, PLATFORM_MODEL and its
+// Environment (see .env.example): AQD_PLATFORM_DATABASE_URL and AQD_AGENT_EMAIL_ADDRESS (both required), PLATFORM_MODEL and its
 // overrides, PLATFORM_FLUE_DB, COMPOSIO_API_KEY, AQD_MAIL_TRANSPORT and the credentials of the chosen transport,
 // AQD_OUTBOUND_DISABLED.
 import path from "node:path";
@@ -55,8 +56,9 @@ export async function startWorkerProcess(logger: WorkerLogger = consoleLogger(),
   composioApiKey();
   const kind = mailTransportKind();
   const transport = createTransport();
+  // The ingress route and the activation flow need the shared address too; without it here, mail they admit would never be decided.
   const sharedAddress = agentEmailAddress();
-  if (sharedAddress === undefined) logger.warn("config.no_shared_address", { variable: "AQD_AGENT_EMAIL_ADDRESS" });
+  if (sharedAddress === undefined) throw new Error("AQD_AGENT_EMAIL_ADDRESS is not set; the platform worker needs the shared agent address to decide mail.");
 
   const pool = getPlatformPool();
   const applied = await migrate(pool);
@@ -74,7 +76,7 @@ export async function startWorkerProcess(logger: WorkerLogger = consoleLogger(),
     gmailFor,
     owner: "platform-worker",
     logger,
-    ...(sharedAddress === undefined ? {} : { sharedAddress }),
+    sharedAddress,
   });
   await worker.start();
   log(`Platform worker started as ${worker.owner} (mail transport: ${kind}).`);

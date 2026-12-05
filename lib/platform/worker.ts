@@ -9,16 +9,23 @@
 //   and attempt number).
 // - A handler's `done` completes the job; `retry` fails it as retryable with an exponential backoff; a thrown error does
 //   the same, except that a validation error (a payload or input that can never be valid) fails it for good.
+// - A research job that fails for good takes its run with it (failRunOfFailedJob), so the owner reads why research
+//   stopped instead of watching a spinner that never ends.
 // - Nothing here logs or stores mail content. A failure is described by its class and database code, never its message,
 //   since a database error can quote the row it refused, and the row can be mail.
 //
 // Between jobs, each tick sweeps: stalled sends are made `unknown` (reconcileStalledEffects), research runs whose Gmail
-// connection was revoked are failed (settleRevokedRuns, for a revocation whose caller died before settling them), and, at
-// most hourly, expired evidence and old mail text are purged (retention.ts).
+// connection was revoked are failed (settleRevokedRuns, for a revocation whose caller died before settling them), research
+// runs that nothing will move on any more are failed (failStalledRuns, for a job whose lease ran out on its last attempt),
+// and, at most hourly, expired evidence and old mail text are purged (retention.ts).
 //
-// Concurrency: at most `concurrency` handlers run at once, a few kinds have their own cap, and research.evidence runs at
-// most EVIDENCE_CONCURRENCY batches of one research run at a time (research.ts already queues no more than that, so this
-// is the belt to its braces).
+// Concurrency: at most `concurrency` handlers run at once; research and replay (minutes of model time, for people who are
+// onboarding) together never take the slots reserved for sends and decisions (for people whose agent is already live); a
+// few kinds have their own cap; and research.evidence runs at most EVIDENCE_CONCURRENCY batches of one research run at a
+// time (research.ts already queues no more than that, so this is the belt to its braces).
+//
+// Mail decisions are not leased while the shared agent address is unusable: a decision cannot tell the agent's own mail from
+// other mail without it, and a job that burned its attempts waiting would never be decided at all.
 import { randomBytes } from "node:crypto";
 import type pg from "pg";
 import { ValiError } from "valibot";
@@ -30,7 +37,7 @@ import { stopPlatformFlue } from "./flue";
 import { completeJob, failJob, heartbeat, leaseJobs, type Job } from "./jobs";
 import { handleMailDecide } from "./decide";
 import { DEFAULT_SEND_DEADLINE_MS, handleOutboxSend, reconcileStalledEffects } from "./outbox";
-import { createResearchHandlers, EVIDENCE_CONCURRENCY, settleRevokedRuns } from "./research";
+import { createResearchHandlers, EVIDENCE_CONCURRENCY, failRunOfFailedJob, failStalledRuns, settleRevokedRuns } from "./research";
 import { freshSimulation, ReplayError, ReplayInterruptedError } from "./replay";
 import { purgeExpiredEvidence } from "./retention";
 import type { PlatformStages } from "./stage-io";
@@ -41,13 +48,18 @@ import type { MailTransport } from "./transport/types";
 const DEFAULT_POLL_MS = 1_000;
 const DEFAULT_CONCURRENCY = 4;
 const DEFAULT_LEASE_MS = 60_000;
-const DEFAULT_STOP_DEADLINE_MS = 30_000;
+const MIN_STOP_DEADLINE_MS = 30_000;
+/** What `stop()` allows beyond a send's own deadline: the transaction that records its outcome, and the other handlers' settling. */
+const STOP_SETTLE_MARGIN_MS = 15_000;
 const DEFAULT_RETENTION_INTERVAL_MS = 60 * 60 * 1000;
 /** After a failed purge, try again sooner than the normal interval. */
 const RETENTION_RETRY_MS = 5 * 60 * 1000;
 const MAX_BACKOFF_MS = 5 * 60 * 1000;
 const BASE_BACKOFF_MS = 5_000;
 const MAX_REVOKED_PER_SWEEP = 100;
+const MAX_STALLED_PER_SWEEP = 100;
+/** At most this many slots are kept free of research and replay by default (fewer when `concurrency` is small). */
+const MAX_DEFAULT_RESERVED_SLOTS = 2;
 
 /** Kinds in the order they are leased: sends and decisions are short and time-sensitive, research is long. */
 const LEASE_ORDER: readonly JobKind[] = [
@@ -59,6 +71,9 @@ const LEASE_ORDER: readonly JobKind[] = [
   "research.synthesize",
   "replay.fresh",
 ];
+
+/** Kinds that run for minutes on behalf of someone still setting up; together they never take the reserved slots. */
+const BACKGROUND_KINDS: ReadonlySet<JobKind> = new Set<JobKind>(["research.interpret", "research.acquire", "research.evidence", "research.synthesize", "replay.fresh"]);
 
 /** Kinds that hold a model for minutes get their own cap, so a burst of them cannot take every slot. */
 const DEFAULT_KIND_LIMITS: Readonly<Partial<Record<JobKind, number>>> = Object.freeze({
@@ -75,8 +90,11 @@ export class PermanentJobError extends Error {
   override name = "PermanentJobError";
 }
 
-/** What the handler of a job needs besides the job: a signal that aborts when the worker no longer owns the lease. */
-export type HandlerContext = { signal: AbortSignal };
+/**
+ * What the handler of a job needs besides the job: a signal that aborts when the worker no longer owns the lease, and, for
+ * a mail decision, the shared agent address as it was when the job was leased.
+ */
+export type HandlerContext = { signal: AbortSignal; sharedAddress?: string };
 
 /** `done` completes the job, `retry` asks for another attempt after a backoff. A thrown error is settled like `retry`, or permanently for a validation error. */
 export type JobHandler = (job: Job, context: HandlerContext) => Promise<"done" | "retry">;
@@ -105,11 +123,14 @@ export type PlatformWorkerOptions = {
   /** Job lease length; heartbeats come every third of it. Default 60 s. */
   leaseMs?: number;
   logger?: WorkerLogger;
-  /** The shared agent address (mail from it is a loop). Default AQD_AGENT_EMAIL_ADDRESS, read when a decision runs. */
+  /**
+   * The shared agent address (mail from it is a loop). Default AQD_AGENT_EMAIL_ADDRESS, read each time mail decisions are
+   * leased; while it is unset or not an address, no decision is leased and the jobs wait, with every attempt left.
+   */
   sharedAddress?: string;
   /** The longest one transport call may take. Default DEFAULT_SEND_DEADLINE_MS (45 s). */
   sendDeadlineMs?: number;
-  /** How long `stop()` waits for running handlers before it gives up on them. Default 30 s. */
+  /** How long `stop()` waits for running handlers before it gives up on them. Default defaultStopDeadlineMs(sendDeadlineMs): 60 s. */
   stopDeadlineMs?: number;
   /** How long a failed or retried job waits before it is due again, by lease attempt. Default 5 s doubling to 5 min. */
   backoffMs?: (attempt: number) => number;
@@ -119,6 +140,11 @@ export type PlatformWorkerOptions = {
   now?: () => Date;
   /** Caps per kind on top of `concurrency`. Defaults: research.interpret 2, research.synthesize 2, replay.fresh 1. */
   kindLimits?: Partial<Record<JobKind, number>>;
+  /**
+   * Slots that research and replay jobs never take, so a send or a decision always finds one free. From 0 to
+   * `concurrency - 1`. Default half of `concurrency`, at most 2 (so 2 of the default 4).
+   */
+  reservedSlots?: number;
   /** Replaces the handler of a kind. A seam for tests of the loop itself; production wiring leaves it out. */
   handlers?: Partial<Record<JobKind, JobHandler>>;
 };
@@ -182,6 +208,16 @@ export function defaultBackoffMs(attempt: number): number {
   return Math.min(MAX_BACKOFF_MS, BASE_BACKOFF_MS * 2 ** Math.max(0, attempt - 1));
 }
 
+/**
+ * How long `stop()` waits for running handlers by default: at least 30 s, and always longer than the send deadline, so that a
+ * send the provider is still answering when a restart begins is not cut off mid-request (which would leave its effect
+ * `authorized` for an operator to resolve). Research stages that run longer than this are not waited for: their leases
+ * expire and the next worker resumes them.
+ */
+export function defaultStopDeadlineMs(sendDeadlineMs: number = DEFAULT_SEND_DEADLINE_MS): number {
+  return Math.max(MIN_STOP_DEADLINE_MS, sendDeadlineMs + STOP_SETTLE_MARGIN_MS);
+}
+
 export function createPlatformWorker(options: PlatformWorkerOptions): PlatformWorker {
   return new Worker(options);
 }
@@ -192,6 +228,8 @@ export function createPlatformWorker(options: PlatformWorkerOptions): PlatformWo
 type Running = {
   job: Job;
   runId: string | null;
+  /** The shared agent address this job was leased with (mail decisions only). */
+  sharedAddress: string | undefined;
   abort: AbortController;
   /** The heartbeat found the lease gone. */
   lost: boolean;
@@ -223,8 +261,13 @@ class Worker implements PlatformWorker {
   private readonly backoff: (attempt: number) => number;
   private readonly now: () => Date;
   private readonly kindLimits: Partial<Record<JobKind, number>>;
+  /** The most handlers of the background kinds (research, replay) that run at once. */
+  private readonly backgroundCap: number;
+  /** Whether the worker itself decides if mail decisions can be leased (no handler of its own was supplied for them). */
+  private readonly gatesDecisions: boolean;
   private readonly handlers: Record<JobKind, JobHandler>;
-  private readonly running = new Map<string, Running>();
+  /** Every handler this process is running. A set of runs, not a map by job id: a lapsed lease can be leased to this worker again while the first handler still runs. */
+  private readonly running = new Set<Running>();
   private readonly evidenceGates = new Map<string, Gate>();
 
   private loop: Promise<void> | undefined;
@@ -236,6 +279,8 @@ class Worker implements PlatformWorker {
   private stopping = false;
   private stopped: Promise<void> | undefined;
   private nextRetentionAt = 0;
+  /** Mail decisions are being held back for want of a usable shared address (logged when it changes). */
+  private decisionsWaiting = false;
 
   constructor(private readonly options: PlatformWorkerOptions) {
     this.pool = options.pool;
@@ -244,12 +289,16 @@ class Worker implements PlatformWorker {
     this.concurrency = positive("concurrency", options.concurrency, DEFAULT_CONCURRENCY);
     this.leaseMs = positive("leaseMs", options.leaseMs, DEFAULT_LEASE_MS);
     this.sendDeadlineMs = positive("sendDeadlineMs", options.sendDeadlineMs, DEFAULT_SEND_DEADLINE_MS);
-    this.stopDeadlineMs = positive("stopDeadlineMs", options.stopDeadlineMs, DEFAULT_STOP_DEADLINE_MS);
+    this.stopDeadlineMs = positive("stopDeadlineMs", options.stopDeadlineMs, defaultStopDeadlineMs(this.sendDeadlineMs));
     this.retentionIntervalMs = positive("retentionIntervalMs", options.retentionIntervalMs, DEFAULT_RETENTION_INTERVAL_MS);
     this.backoff = options.backoffMs ?? defaultBackoffMs;
     this.now = options.now ?? (() => new Date());
     this.kindLimits = { ...DEFAULT_KIND_LIMITS, ...options.kindLimits };
     for (const [kind, limit] of Object.entries(this.kindLimits)) positive(`kindLimits.${kind}`, limit, 1);
+    const reserved = options.reservedSlots ?? Math.min(MAX_DEFAULT_RESERVED_SLOTS, Math.floor(this.concurrency / 2));
+    if (!Number.isInteger(reserved) || reserved < 0 || reserved >= this.concurrency) throw new RangeError("reservedSlots must be a whole number from 0 to concurrency - 1.");
+    this.backgroundCap = this.concurrency - reserved;
+    this.gatesDecisions = options.handlers?.["mail.decide"] === undefined;
     this.owner = `${options.owner?.trim() || "platform-worker"}:${process.pid}:${randomBytes(6).toString("hex")}`;
     this.handlers = this.buildHandlers();
   }
@@ -261,7 +310,14 @@ class Worker implements PlatformWorker {
     if (this.started) return;
     this.started = true;
     this.wire();
-    this.logger.info("worker.started", { owner: this.owner, concurrency: this.concurrency, leaseMs: this.leaseMs, pollMs: this.pollMs });
+    this.logger.info("worker.started", {
+      owner: this.owner,
+      concurrency: this.concurrency,
+      backgroundSlots: this.backgroundCap,
+      leaseMs: this.leaseMs,
+      pollMs: this.pollMs,
+      stopDeadlineMs: this.stopDeadlineMs,
+    });
     this.loop = this.run();
   }
 
@@ -276,7 +332,7 @@ class Worker implements PlatformWorker {
     await this.loop;
     let timer: NodeJS.Timeout | undefined;
     const settled = await Promise.race([
-      Promise.allSettled([...this.running.values()].map((running) => running.promise)).then(() => true),
+      Promise.allSettled([...this.running].map((running) => running.promise)).then(() => true),
       new Promise<boolean>((resolve) => {
         timer = setTimeout(() => resolve(false), this.stopDeadlineMs);
       }),
@@ -285,7 +341,7 @@ class Worker implements PlatformWorker {
     if (!settled) {
       // Give up on what is still running: stop its heartbeat so the lease expires and another worker takes the job over,
       // and ignore whatever the handler returns after this point.
-      const stuck = [...this.running.values()];
+      const stuck = [...this.running];
       for (const running of stuck) this.abandon(running);
       this.logger.warn("worker.stop_deadline", { abandoned: stuck.length, kinds: [...new Set(stuck.map((running) => running.job.kind))].join(",") });
     }
@@ -358,29 +414,37 @@ class Worker implements PlatformWorker {
       if (this.stopping) break;
       const free = this.concurrency - this.running.size;
       if (free <= 0) break;
+      let room = free;
       const cap = this.kindLimits[kind];
-      const room = cap === undefined ? free : Math.min(free, cap - this.runningOf(kind));
+      if (cap !== undefined) room = Math.min(room, cap - this.runningOf((other) => other === kind));
+      if (BACKGROUND_KINDS.has(kind)) room = Math.min(room, this.backgroundCap - this.runningOf((other) => BACKGROUND_KINDS.has(other)));
       if (room <= 0) continue;
+      let sharedAddress: string | undefined;
+      if (kind === "mail.decide" && this.gatesDecisions) {
+        sharedAddress = this.usableSharedAddress();
+        this.noteDecisionsWaiting(sharedAddress === undefined);
+        if (sharedAddress === undefined) continue;
+      }
       const jobs = await leaseJobs(this.pool, { owner: this.owner, kinds: [kind], limit: room, leaseMs: this.leaseMs });
-      for (const job of jobs) launched.push(this.launch(job));
+      for (const job of jobs) launched.push(this.launch(job, sharedAddress));
     }
     return launched;
   }
 
-  private runningOf(kind: JobKind): number {
+  private runningOf(matches: (kind: JobKind) => boolean): number {
     let count = 0;
-    for (const running of this.running.values()) if (running.job.kind === kind) count++;
+    for (const running of this.running) if (matches(running.job.kind)) count++;
     return count;
   }
 
-  private launch(job: Job): Running {
-    const running = { job, runId: runIdOf(job), abort: new AbortController(), lost: false, abandoned: false, beating: false, timer: undefined } as Running;
+  private launch(job: Job, sharedAddress: string | undefined): Running {
+    const running = { job, runId: runIdOf(job), sharedAddress, abort: new AbortController(), lost: false, abandoned: false, beating: false, timer: undefined } as Running;
     running.promise = this.execute(running).finally(() => {
       clearInterval(running.timer);
-      this.running.delete(job.id);
+      this.running.delete(running);
       this.poke();
     });
-    this.running.set(job.id, running);
+    this.running.add(running);
     return running;
   }
 
@@ -419,7 +483,7 @@ class Worker implements PlatformWorker {
     }
     const handler = this.handlers[job.kind];
     if (!handler) throw new PermanentJobError(`There is no handler for ${job.kind} jobs.`);
-    const context: HandlerContext = { signal: running.abort.signal };
+    const context: HandlerContext = { signal: running.abort.signal, ...(running.sharedAddress === undefined ? {} : { sharedAddress: running.sharedAddress }) };
     if (job.kind === "research.evidence" && running.runId !== null) {
       return this.gateFor(running.runId).run(() => (running.abort.signal.aborted ? Promise.resolve("done" as const) : handler(job, context)));
     }
@@ -437,7 +501,7 @@ class Worker implements PlatformWorker {
     const status = await this.guarded(running, () =>
       failJob(this.pool, job, { error: "The handler asked for another attempt.", retryable: true, backoffMs: this.backoff(job.attempts) }),
     );
-    return status === "queued" ? "retried" : status === "failed" ? "failed" : "lost";
+    return this.afterFailJob(running, status);
   }
 
   private async settleError(running: Running, error: unknown): Promise<Outcome> {
@@ -447,6 +511,23 @@ class Worker implements PlatformWorker {
     this.logger.error("job.error", { kind: job.kind, jobId: job.id, agentId: job.agentId, attempt: job.attempts, permanent, error: description });
     if (running.lost || running.abandoned) return "lost";
     const status = await this.guarded(running, () => failJob(this.pool, job, { error: description, retryable: !permanent, backoffMs: this.backoff(job.attempts) }));
+    return this.afterFailJob(running, status);
+  }
+
+  /**
+   * What a failed settle means for the job and, for a research job that failed for good, for its run: nothing else will
+   * move the run on, so it fails too, with a reason the owner can read. If that write cannot be made now, the stalled-run
+   * sweep makes it on a later tick.
+   */
+  private async afterFailJob(running: Running, status: "queued" | "failed" | null): Promise<Outcome> {
+    if (status === "failed" && running.runId !== null) {
+      const { job } = running;
+      try {
+        if (await failRunOfFailedJob(this.pool, job)) this.logger.warn("research.run_failed", { kind: job.kind, jobId: job.id, agentId: job.agentId, runId: running.runId });
+      } catch (error) {
+        this.logger.error("job.run_fail_failed", { kind: job.kind, jobId: job.id, agentId: job.agentId, error: describeFailure(error) });
+      }
+    }
     return status === "queued" ? "retried" : status === "failed" ? "failed" : "lost";
   }
 
@@ -498,7 +579,7 @@ class Worker implements PlatformWorker {
       "research.acquire": (job) => research["research.acquire"](pool, job),
       "research.evidence": (job) => research["research.evidence"](pool, job),
       "research.synthesize": (job) => research["research.synthesize"](pool, job),
-      "mail.decide": (job) => handleMailDecide(pool, job, { stages, sharedAddress: this.sharedAddress() }),
+      "mail.decide": (job, context) => handleMailDecide(pool, job, { stages, sharedAddress: leasedAddress(context) }),
       "outbox.send": (job) =>
         handleOutboxSend(pool, job, {
           transport,
@@ -510,11 +591,22 @@ class Worker implements PlatformWorker {
     return { ...defaults, ...this.options.handlers };
   }
 
-  /** The shared agent address. A worker without one cannot tell its own mail from other mail, so decisions wait for it. */
-  private sharedAddress(): string {
-    const address = this.options.sharedAddress ?? agentEmailAddress();
-    if (address === undefined) throw new Error("AQD_AGENT_EMAIL_ADDRESS is not set, so mail cannot be decided.");
-    return address;
+  /** The shared agent address, when there is one the worker can use. A worker without one cannot tell its own mail from other mail. */
+  private usableSharedAddress(): string | undefined {
+    if (this.options.sharedAddress !== undefined) return this.options.sharedAddress;
+    try {
+      return agentEmailAddress();
+    } catch {
+      return undefined; // Set to something that is not an address: as unusable as not set.
+    }
+  }
+
+  /** Logs when mail decisions start or stop being held back, not on every poll. */
+  private noteDecisionsWaiting(waiting: boolean): void {
+    if (waiting === this.decisionsWaiting) return;
+    this.decisionsWaiting = waiting;
+    if (waiting) this.logger.warn("mail.decide_waiting", { variable: "AQD_AGENT_EMAIL_ADDRESS", reason: "not set or not an email address" });
+    else this.logger.info("mail.decide_resumed", {});
   }
 
   private async replayFresh(job: Job): Promise<"done" | "retry"> {
@@ -548,6 +640,7 @@ class Worker implements PlatformWorker {
   private async sweep(): Promise<void> {
     await this.sweepOutbox();
     await this.sweepRevokedRuns();
+    await this.sweepStalledRuns();
     await this.sweepRetention();
   }
 
@@ -586,6 +679,16 @@ class Worker implements PlatformWorker {
       if (settled > 0) this.logger.warn("research.revoked_runs_settled", { runs: settled });
     } catch (error) {
       this.logger.error("sweep.revoked_runs_failed", { error: describeFailure(error) });
+    }
+  }
+
+  /** Fails research runs that no job will move on (a job lost its last lease, or its run could not be failed when it failed). */
+  private async sweepStalledRuns(): Promise<void> {
+    try {
+      const failed = await failStalledRuns(this.pool, { limit: MAX_STALLED_PER_SWEEP });
+      if (failed > 0) this.logger.warn("research.stalled_runs_failed", { runs: failed });
+    } catch (error) {
+      this.logger.error("sweep.stalled_runs_failed", { error: describeFailure(error) });
     }
   }
 
@@ -628,6 +731,12 @@ class Worker implements PlatformWorker {
 // Helpers
 
 const emptyResult = (): TickResult => ({ leased: 0, done: 0, retried: 0, failed: 0, lost: 0, released: 0 });
+
+/** The shared address a mail decision was leased with. The worker leases decisions only once it has one, so this cannot be missing. */
+function leasedAddress(context: HandlerContext): string {
+  if (context.sharedAddress === undefined) throw new Error("The mail decision was started without the shared agent address.");
+  return context.sharedAddress;
+}
 
 /** The research run a job works for, when its payload names one. Used to bound the batches of one run that run together. */
 function runIdOf(job: Job): string | null {

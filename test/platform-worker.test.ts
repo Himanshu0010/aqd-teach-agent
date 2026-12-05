@@ -12,7 +12,8 @@ import { cancelJobs, enqueueJob, leaseJobs, type Job } from "../lib/platform/job
 import { platformAgent, startPlatformFlue } from "../lib/platform/flue";
 import { StageInputError } from "../lib/platform/stages";
 import { attachSubagent, updateAttachment } from "../lib/platform/subagents";
-import { createPlatformWorker, defaultBackoffMs, PermanentJobError, silentLogger, type HandlerContext, type JobHandler } from "../lib/platform/worker";
+import { DEFAULT_SEND_DEADLINE_MS } from "../lib/platform/outbox";
+import { createPlatformWorker, defaultBackoffMs, defaultStopDeadlineMs, PermanentJobError, silentLogger, type HandlerContext, type JobHandler } from "../lib/platform/worker";
 import { FakeStages } from "./fixtures/research-stages";
 import { deferred, recordingLogger, settle, sleep, testWorker, waitFor } from "./fixtures/platform-inbox/worker-harness";
 import { testDatabaseUrl, withTestSchema } from "./helpers/platform-db";
@@ -388,6 +389,83 @@ test("one research run never has more than three evidence batches running, and a
   });
 });
 
+test("research and replay never take the slots reserved for sends and decisions, so a live agent's mail is not held up by other people's onboarding", { skip }, async () => {
+  await withTestSchema(async (pool) => {
+    const agent = await newAgent(pool);
+    const release = deferred();
+    const background = { active: 0, max: 0 };
+    const blocked: JobHandler = async () => {
+      background.active++;
+      background.max = Math.max(background.max, background.active);
+      await release.promise;
+      background.active--;
+      return "done";
+    };
+    const ran: JobKind[] = [];
+    // The defaults: four handlers, two of them reserved.
+    const worker = testWorker(pool, {
+      handlers: {
+        "research.evidence": blocked,
+        "replay.fresh": blocked,
+        "mail.decide": async () => (ran.push("mail.decide"), "done"),
+        "outbox.send": async () => (ran.push("outbox.send"), "done"),
+      },
+    });
+    // Two people researching at once, each with three batches due, and an approved version waiting for its replay.
+    for (const runId of [randomUUID(), randomUUID()]) {
+      for (let batch = 0; batch < 3; batch++) await enqueue(pool, agent.id, "research.evidence", { payload: { runId, batchIndex: batch, evidenceIds: [randomUUID()] } });
+    }
+    await enqueue(pool, agent.id, "replay.fresh");
+    await worker.start();
+    try {
+      await waitFor(() => background.active === 2, 5_000, "the research slots to fill");
+      await sleep(150);
+      assert.equal(background.max, 2, "research and replay together stop at the two unreserved slots");
+
+      // A forward and a decision arrive now. They run at once, beside the research that is still blocked.
+      await enqueue(pool, agent.id, "outbox.send");
+      await enqueue(pool, agent.id, "mail.decide");
+      await waitFor(() => ran.length === 2, 3_000, "the send and the decision to run while research is blocked");
+      assert.deepEqual([...ran].sort(), ["mail.decide", "outbox.send"]);
+      assert.equal(background.active, 2, "research was still holding its slots");
+      assert.equal((await worker.health()).queued, 5, "the other batches and the replay still wait their turn");
+    } finally {
+      release.resolve();
+      await worker.stop();
+    }
+    assert.equal(background.max, 2);
+  });
+});
+
+test("reservedSlots sets how many slots research and replay leave free: none lets them take every slot", { skip }, async () => {
+  await withTestSchema(async (pool) => {
+    const agent = await newAgent(pool);
+    const peaks: Record<string, number> = {};
+    for (const reservedSlots of [0, 1, 3]) {
+      const { stats, handler } = trackConcurrency(80);
+      const worker = testWorker(pool, { concurrency: 4, reservedSlots, handlers: { "research.interpret": handler }, kindLimits: { "research.interpret": 4 } });
+      for (let i = 0; i < 6; i++) await enqueue(pool, agent.id, "research.interpret");
+      assert.equal(await settle(worker), 6);
+      peaks[reservedSlots] = stats.max;
+    }
+    assert.deepEqual(peaks, { 0: 4, 1: 3, 3: 1 });
+  });
+});
+
+test("by default half the slots are reserved, at most two, and a single slot is shared", { skip }, async () => {
+  await withTestSchema(async (pool) => {
+    const seen: [number, number][] = [];
+    for (const concurrency of [1, 2, 3, 4, 5, 10]) {
+      const log = recordingLogger();
+      const worker = testWorker(pool, { concurrency, logger: log.logger });
+      await worker.start();
+      await worker.stop();
+      seen.push([concurrency, log.named("worker.started")[0]!.fields.backgroundSlots as number]);
+    }
+    assert.deepEqual(seen, [[1, 1], [2, 1], [3, 2], [4, 2], [5, 3], [10, 8]]);
+  });
+});
+
 // ---------------------------------------------------------------------------------------------------------------
 // The loop and its lifecycle
 
@@ -498,6 +576,117 @@ test("stop() gives up on a handler that does not finish within the deadline and 
   });
 });
 
+test("a lease that lapsed and was leased to this worker again counts both handlers, so neither hides the other from the caps or from stop()", { skip }, async () => {
+  await withTestSchema(async (pool) => {
+    const agent = await newAgent(pool);
+    const log = recordingLogger();
+    const attempts: number[] = [];
+    const gates = [deferred(), deferred()];
+    const worker = testWorker(pool, {
+      logger: log.logger,
+      stopDeadlineMs: 150,
+      handlers: {
+        "mail.decide": async (job) => {
+          attempts.push(job.attempts);
+          await gates[job.attempts - 1]!.promise;
+          return "done";
+        },
+      },
+    });
+    const job = await enqueue(pool, agent.id, "mail.decide");
+    let waited = 0;
+    await worker.start();
+    try {
+      await waitFor(() => attempts.length === 1, 5_000, "the first handler to start");
+
+      // The first handler is still running when its lease lapses (its heartbeats could not reach the database) and the loop
+      // leases the job again, to the same worker.
+      await pool.query("update jobs set lease_until = now() - interval '1 second' where id = $1", [job.id]);
+      await waitFor(() => attempts.length === 2, 5_000, "the job to be leased again");
+      assert.deepEqual(attempts, [1, 2]);
+      assert.equal((await worker.health()).inFlight, 2, "both handlers are counted");
+
+      // The first one finishes. The second is still running, and must still be counted.
+      gates[0]!.resolve();
+      await waitFor(async () => (await worker.health()).inFlight < 2, 5_000, "the first handler to finish");
+      assert.equal((await worker.health()).inFlight, 1, "the survivor is still counted");
+      assert.equal((await jobRow(pool, job.id)).status, "leased", "the first handler's result did not settle the second lease");
+    } finally {
+      // stop() waits for the survivor, and abandons it at the deadline.
+      const before = Date.now();
+      await worker.stop();
+      waited = Date.now() - before;
+      gates.forEach((gate) => gate.resolve());
+    }
+    assert.ok(waited >= 100, "stop waited for the surviving handler");
+    assert.equal(log.named("worker.stop_deadline").length, 1);
+    assert.equal(log.named("worker.stop_deadline")[0]!.fields.abandoned, 1);
+    await sleep(50);
+    assert.equal((await jobRow(pool, job.id)).status, "leased", "the abandoned handler's result is ignored");
+  });
+});
+
+test("the surviving handler of a re-leased job still counts against the per-kind cap", { skip }, async () => {
+  await withTestSchema(async (pool) => {
+    const agent = await newAgent(pool);
+    const gates = new Map<string, ReturnType<typeof deferred<void>>>();
+    const started: string[] = [];
+    const worker = testWorker(pool, {
+      kindLimits: { "mail.decide": 2 },
+      handlers: {
+        "mail.decide": async (job) => {
+          const key = `${job.id}:${job.attempts}`;
+          started.push(key);
+          const gate = deferred();
+          gates.set(key, gate);
+          await gate.promise;
+          return "done";
+        },
+      },
+    });
+    const first = await enqueue(pool, agent.id, "mail.decide");
+    await worker.start();
+    try {
+      await waitFor(() => started.length === 1);
+      await pool.query("update jobs set lease_until = now() - interval '1 second' where id = $1", [first.id]);
+      await waitFor(() => started.length === 2, 5_000, "the lapsed lease to be taken again");
+      gates.get(started[0]!)!.resolve();
+      await waitFor(async () => (await worker.health()).inFlight === 1);
+
+      // Two more jobs are due. The cap is two handlers, and the survivor is one of them, so only one more may start.
+      const more = [await enqueue(pool, agent.id, "mail.decide"), await enqueue(pool, agent.id, "mail.decide")];
+      await waitFor(() => started.length === 3, 5_000, "one more handler to start");
+      await sleep(200);
+      assert.equal(started.length, 3, "no handler was started beyond the cap of two");
+      assert.equal((await worker.health()).inFlight, 2);
+      assert.deepEqual((await Promise.all(more.map((job) => jobRow(pool, job.id)))).map((row) => row.status).sort(), ["leased", "queued"]);
+    } finally {
+      for (const gate of gates.values()) gate.resolve();
+      await worker.stop();
+    }
+  });
+});
+
+test("stop() waits longer than a send may take by default, and the deadline follows the send deadline", { skip }, async () => {
+  assert.equal(defaultStopDeadlineMs(), 60_000);
+  assert.ok(defaultStopDeadlineMs() > DEFAULT_SEND_DEADLINE_MS, "a send in its last second is still waited for");
+  assert.equal(defaultStopDeadlineMs(5_000), 30_000, "never less than 30 s");
+  assert.equal(defaultStopDeadlineMs(100_000), 115_000, "a longer send deadline gets a longer stop");
+  await withTestSchema(async (pool) => {
+    const startedWith = async (overrides: Parameters<typeof testWorker>[1]) => {
+      const log = recordingLogger();
+      const worker = testWorker(pool, { logger: log.logger, ...overrides });
+      await worker.start();
+      await worker.stop();
+      return log.named("worker.started")[0]!.fields.stopDeadlineMs;
+    };
+    assert.equal(await startedWith({}), 60_000);
+    assert.equal(await startedWith({ sendDeadlineMs: 100_000 }), 115_000);
+    assert.equal(await startedWith({ sendDeadlineMs: 1_000 }), 30_000);
+    assert.equal(await startedWith({ stopDeadlineMs: 777 }), 777, "an explicit deadline wins");
+  });
+});
+
 test("stop() shuts the platform Flue runtime down, and stopping twice is the same stop", { skip }, async () => {
   process.env.PLATFORM_FLUE_DB = ":memory:";
   await withTestSchema(async (pool) => {
@@ -532,7 +721,7 @@ test("the worker registers the subagent attachment check for its pool, and remov
 test("the worker validates its options", { skip }, async () => {
   await withTestSchema(async (pool) => {
     const base = { pool, stages: new FakeStages(), transport: testWorker(pool).transport, gmailFor: () => assert.fail("not used"), logger: silentLogger };
-    for (const bad of [{ concurrency: 0 }, { pollMs: -1 }, { leaseMs: 1.5 }, { stopDeadlineMs: 0 }, { kindLimits: { "mail.decide": 0 } }]) {
+    for (const bad of [{ concurrency: 0 }, { pollMs: -1 }, { leaseMs: 1.5 }, { stopDeadlineMs: 0 }, { kindLimits: { "mail.decide": 0 } }, { reservedSlots: -1 }, { reservedSlots: 1.5 }, { reservedSlots: 4 }, { concurrency: 2, reservedSlots: 2 }]) {
       assert.throws(() => createPlatformWorker({ ...base, ...bad }), RangeError, JSON.stringify(bad));
     }
   });

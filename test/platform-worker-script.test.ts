@@ -104,6 +104,14 @@ test("the process refuses to start on a configuration it cannot use, before it l
   await withEnv({ ...CLEAN_ENV, AQD_PLATFORM_DATABASE_URL: "postgresql://postgres:unused@127.0.0.1:1/none", AQD_MAIL_TRANSPORT: "cloudflare-worker" }, async () => {
     await assert.rejects(() => startWorkerProcess(quiet.logger, () => undefined), /AQD_EMAIL_SEND_URL is not set/);
   });
+  // Without the shared address the worker could not decide the mail the app admits, so it does not start at all.
+  const unreachable = "postgresql://postgres:unused@127.0.0.1:1/none";
+  await withEnv({ ...CLEAN_ENV, AQD_PLATFORM_DATABASE_URL: unreachable, AQD_AGENT_EMAIL_ADDRESS: undefined }, async () => {
+    await assert.rejects(() => startWorkerProcess(quiet.logger, () => undefined), /AQD_AGENT_EMAIL_ADDRESS is not set/);
+  });
+  await withEnv({ ...CLEAN_ENV, AQD_PLATFORM_DATABASE_URL: unreachable, AQD_AGENT_EMAIL_ADDRESS: "not an address" }, async () => {
+    await assert.rejects(() => startWorkerProcess(quiet.logger, () => undefined), /AQD_AGENT_EMAIL_ADDRESS must be an email address/);
+  });
   assert.deepEqual(quiet.events, [], "nothing was started or logged");
 });
 
@@ -118,7 +126,6 @@ test("the process migrates an empty database, runs the real handlers, and stops 
       const running = await startWorkerProcess(log.logger, (line) => lines.push(line));
       assert.match(lines[0]!, /^Applied platform migrations: 001_platform, 002_research$/);
       assert.match(lines[1]!, /^Platform worker started as platform-worker:\d+:[0-9a-f]{12} \(mail transport: fake\)\.$/);
-      assert.deepEqual(log.named("config.no_shared_address"), []);
 
       // A job the real handlers know how to finish (a decision for a message that does not exist has nothing to decide).
       const pool = new pg.Pool({ connectionString: urlFor(schema), max: 2 });
@@ -140,25 +147,6 @@ test("the process migrates an empty database, runs the real handlers, and stops 
     await admin.query(`drop schema if exists ${schema} cascade`);
     await admin.end();
   }
-});
-
-test("a worker started without the shared address says so, and its mail decisions wait", { skip }, async () => {
-  const log = recordingLogger();
-  await withTestSchema(async (pool) => {
-    const schema = (await pool.query<{ schema: string }>("select current_schema() as schema")).rows[0]!.schema;
-    await withEnv({ ...CLEAN_ENV, AQD_AGENT_EMAIL_ADDRESS: undefined, AQD_PLATFORM_DATABASE_URL: urlFor(schema) }, async () => {
-      const running = await startWorkerProcess(log.logger, () => undefined);
-      try {
-        assert.equal(log.named("config.no_shared_address").length, 1);
-        const agent = await newAgent(pool);
-        const job = await enqueueJob(pool, { kind: "mail.decide", agentId: agent.id, refId: "waiting", payload: { eventId: randomUUID() } });
-        await waitFor(async () => (await pool.query("select 1 from jobs where id = $1 and attempts >= 1 and status = 'queued'", [job.id])).rowCount === 1, 10_000, "the job to be tried and put back");
-        assert.equal((await pool.query<{ last_error: string }>("select last_error from jobs where id = $1", [job.id])).rows[0]!.last_error, "Error");
-      } finally {
-        await running.shutdown();
-      }
-    });
-  });
 });
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -201,4 +189,18 @@ test("as a process it exits 1 with the reason when its configuration is unusable
   const { code } = await worker.exited;
   assert.equal(code, 1);
   assert.match(worker.output(), /AQD_PLATFORM_DATABASE_URL is not set/);
+});
+
+test("as a process it exits 1, naming the variable, when the shared agent address is not set, instead of starting to lose mail", { skip, timeout: 60_000 }, async () => {
+  await withTestSchema(async (pool) => {
+    const schema = (await pool.query<{ schema: string }>("select current_schema() as schema")).rows[0]!.schema;
+    const agent = await newAgent(pool);
+    const job = await enqueueJob(pool, { kind: "mail.decide", agentId: agent.id, refId: "unattended", payload: { eventId: randomUUID() } });
+    const worker = run({ ...CLEAN_ENV, AQD_AGENT_EMAIL_ADDRESS: undefined, AQD_PLATFORM_DATABASE_URL: urlFor(schema), PLATFORM_FLUE_DB: ":memory:", NODE_NO_WARNINGS: "1" });
+    const { code } = await worker.exited;
+    assert.equal(code, 1);
+    assert.match(worker.output(), /AQD_AGENT_EMAIL_ADDRESS is not set/);
+    const left = (await pool.query<{ status: string; attempts: number }>("select status, attempts from jobs where id = $1", [job.id])).rows[0]!;
+    assert.deepEqual(left, { status: "queued", attempts: 0 }, "it never leased a job");
+  });
 });

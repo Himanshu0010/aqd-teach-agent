@@ -9,6 +9,7 @@ import { revokeConnection } from "../lib/platform/connections";
 import { cancelJobs, enqueueJob } from "../lib/platform/jobs";
 import { EVALUATOR_VERSION } from "../lib/platform/policy";
 import { confirmScope, getResearchRun, startResearch, submitAnswers } from "../lib/platform/research";
+import { StageInputError } from "../lib/platform/stages";
 import { approveVersion, proposalDigest } from "../lib/platform/skills";
 import { importCsv } from "../lib/platform/sources/import";
 import { ACTOR, invoiceCsv, seedGmailRun, seedOwner } from "./fixtures/research-data";
@@ -123,6 +124,95 @@ test("a replay job for a version that does not exist, or is another agent's, fai
   });
 });
 
+/** An owner with examples and a research run that has been started: its interpret job is queued. */
+async function startedRun(pool: pg.Pool) {
+  const owner = await seedOwner(pool);
+  await importCsv(pool, { agentId: owner.agent.id, skillId: owner.skill.id, csv: invoiceCsv(40), actor: ACTOR });
+  const run = await startResearch(pool, { agentId: owner.agent.id, skillId: owner.skill.id, actor: ACTOR });
+  return { owner, runId: run.id };
+}
+
+const runState = async (pool: pg.Pool, runId: string) => row<{ status: string; error: string | null }>(pool, "select status, error from research_runs where id = $1", [runId]);
+
+test("a research job that fails for good fails its run with a reason the owner can read, so the owner is not left waiting and can start again", { skip }, async () => {
+  await withTestSchema(async (pool) => {
+    const marker = `SECRET-${randomUUID()}`;
+    const log = recordingLogger();
+
+    // A permanent error in the middle of the pipeline: the stage is given an input it can never accept.
+    const stages = new FakeStages({
+      researchBatch: () => {
+        throw new StageInputError(`${marker} is over the limit`);
+      },
+    });
+    const worker = testWorker(pool, { stages, logger: log.logger });
+    const { owner, runId } = await startedRun(pool);
+    await settle(worker); // interpret
+    await confirmScope(pool, { agentId: owner.agent.id, skillId: owner.skill.id, runId, scope: { source: { kind: "import" } }, actor: ACTOR });
+    await settle(worker);
+    let state = await runState(pool, runId);
+    assert.equal(state.status, "failed");
+    assert.match(state.error ?? "", /^Researching batch \d could not be completed, so research stopped\. Start the research again\.$/);
+    assert.equal(await countRows(pool, "select 1 from jobs where status in ('queued', 'leased')"), 0, "its jobs ended with it, and none is left to run");
+    assert.equal((await row<{ n: number }>(pool, "select count(*)::int as n from audit_events where operation = 'research.fail' and target = $1 and actor = 'worker'", [runId])).n, 1);
+    assert.ok(log.named("research.run_failed").length >= 1);
+    assert.equal((await settle(worker)), 0, "nothing keeps running for the failed run");
+    assert.equal((await rows(pool, "select 1 from research_runs where status = 'failed'")).length, 1);
+
+    // The owner can start the research again, as after any failed run.
+    const again = await startResearch(pool, { agentId: owner.agent.id, skillId: owner.skill.id, actor: ACTOR });
+    assert.equal(again.status, "queued");
+
+    // An error that is not a validation error, thrown on every attempt (a socket error, a Flue boot failure).
+    const flaky = testWorker(pool, {
+      stages: new FakeStages({
+        interpret: () => {
+          throw new Error(`${marker} socket hang up`);
+        },
+      }),
+      logger: log.logger,
+    });
+    await settle(flaky);
+    const job = await row<{ status: string; attempts: number; last_error: string }>(pool, "select status, attempts, last_error from jobs where kind = 'research.interpret' and ref_id = $1", [again.id]);
+    assert.deepEqual([job.status, job.attempts], ["failed", 5], "retried until its attempts were used up");
+    state = await runState(pool, again.id);
+    assert.equal(state.status, "failed");
+    assert.match(state.error ?? "", /^Understanding the goal could not be completed, so research stopped\. Start the research again\.$/);
+    assert.ok(!JSON.stringify([state, job]).includes(marker), "the owner and the job row see nothing of the error's message");
+    assert.ok(!log.text().includes(marker));
+    assert.equal((await startResearch(pool, { agentId: owner.agent.id, skillId: owner.skill.id, actor: ACTOR })).status, "queued");
+  });
+});
+
+test("a run whose job lost its lease on the last attempt (a worker killed during a long stage) is failed by the next sweep", { skip }, async () => {
+  await withTestSchema(async (pool) => {
+    const log = recordingLogger();
+    const worker = testWorker(pool, { logger: log.logger });
+    const { runId } = await startedRun(pool);
+    const other = await startedRun(pool);
+    // The first run's job was on its last attempt when its worker died; the second run's job still has attempts to spend.
+    await pool.query(
+      `update jobs set status = 'leased', attempts = max_attempts, lease_owner = 'dead-worker:1:ab', lease_until = now() - interval '1 minute'
+       where kind = 'research.interpret' and ref_id = $1`,
+      [runId],
+    );
+    await pool.query(
+      `update jobs set status = 'leased', attempts = 1, lease_owner = 'dead-worker:1:ab', lease_until = now() - interval '1 minute'
+       where kind = 'research.interpret' and ref_id = $1`,
+      [other.runId],
+    );
+
+    await worker.tickOnce(); // The queue fails the job on its last attempt; the second run's job is taken over and run.
+    await worker.tickOnce(); // Nothing is left that could move the first run on.
+    const state = await runState(pool, runId);
+    assert.equal(state.status, "failed");
+    assert.match(state.error ?? "", /^Understanding the goal could not be completed/);
+    assert.equal((await runState(pool, other.runId)).status, "awaiting_scope", "a run whose job could still run is not touched");
+    assert.equal(log.named("research.stalled_runs_failed").length, 1);
+    assert.equal(log.named("research.stalled_runs_failed")[0]!.fields.runs, 1);
+  });
+});
+
 // ---------------------------------------------------------------------------------------------------------------
 // Mail
 
@@ -226,22 +316,52 @@ test("a job found leased by a dead worker after its send began is never sent aga
   });
 });
 
-test("mail decisions wait, retrying, while the shared agent address is not configured", { skip }, async () => {
+test("mail decisions are not leased while the shared agent address is unusable, so they spend no attempt, and they are decided once it is back", { skip }, async () => {
   await withIngressEnv(() =>
     withTestSchema(async (pool) => {
       const feed = await seedFeed(pool, { mode: "shadow", manual: deterministicManualFixture() });
       const log = recordingLogger();
       const worker = testWorker(pool, { logger: log.logger });
       await deliver(pool, feed.mail({ subject: "Invoice INV-2004", text: "Please find invoice INV-2004. Amount due: EUR 7.00." }));
+      const decideJob = () => row<{ status: string; attempts: number; last_error: string | null }>(pool, "select status, attempts, last_error from jobs where kind = 'mail.decide'");
 
-      const result = await withIngressEnv(() => worker.tickOnce(), { AQD_AGENT_EMAIL_ADDRESS: undefined });
-      assert.equal(result.retried, 1);
+      // Far more ticks than a job has attempts, with the address missing and then not an address.
+      for (const address of [undefined, undefined, undefined, undefined, undefined, undefined, "not an address"]) {
+        const result = await withIngressEnv(() => worker.tickOnce(), { AQD_AGENT_EMAIL_ADDRESS: address });
+        assert.deepEqual(result, { leased: 0, done: 0, retried: 0, failed: 0, lost: 0, released: 0 });
+      }
+      assert.deepEqual(await decideJob(), { status: "queued", attempts: 0, last_error: null }, "waiting costs nothing: every attempt is still there");
       assert.equal(await countRows(pool, "select 1 from decisions"), 0);
-      const job = await row<{ status: string; last_error: string }>(pool, "select status, last_error from jobs where kind = 'mail.decide'");
-      assert.deepEqual([job.status, job.last_error], ["queued", "Error"], "the error is kept as its class only");
+      assert.equal(log.named("mail.decide_waiting").length, 1, "said once, not on every poll");
+      assert.equal(log.named("mail.decide_waiting")[0]!.level, "warn");
+      assert.equal(log.named("mail.decide_waiting")[0]!.fields.variable, "AQD_AGENT_EMAIL_ADDRESS");
+      assert.deepEqual(log.named("job.error"), []);
+      assert.equal(log.named("worker.loop_error").length, 0);
+      const health = await worker.health();
+      assert.equal(health.queued, 1, "the operator sees the waiting decision in the queue");
+      assert.notEqual(health.oldestQueuedAgeMs, null);
+
+      // Work that does not need the address is not held up by it.
+      const research = await startedRun(pool);
+      assert.equal((await withIngressEnv(() => worker.tickOnce(), { AQD_AGENT_EMAIL_ADDRESS: undefined })).leased, 1, "research still runs");
+      assert.equal((await runState(pool, research.runId)).status, "awaiting_scope");
 
       await settle(worker);
       assert.equal(await countRows(pool, "select 1 from decisions"), 1, "decided once the address is back");
+      assert.deepEqual(await decideJob(), { status: "done", attempts: 1, last_error: null });
+      assert.equal(log.named("mail.decide_resumed").length, 1);
+    }),
+  );
+});
+
+test("a worker given the shared address in its options decides mail whatever the environment says", { skip }, async () => {
+  await withIngressEnv(() =>
+    withTestSchema(async (pool) => {
+      const feed = await seedFeed(pool, { mode: "shadow", manual: deterministicManualFixture() });
+      const worker = testWorker(pool, { sharedAddress: AGENT_ADDRESS });
+      await deliver(pool, feed.mail({ subject: "Invoice INV-2006", text: "Please find invoice INV-2006. Amount due: EUR 9.00." }));
+      await withIngressEnv(() => settle(worker), { AQD_AGENT_EMAIL_ADDRESS: undefined });
+      assert.equal(await countRows(pool, "select 1 from decisions"), 1);
     }),
   );
 });
