@@ -815,6 +815,29 @@ export function describeReason(reason: string): string {
   }
 }
 
+/** The guard reasons whose action is skip (policy.ts `guard()`): every other undecided reason sends the message to review. */
+const SKIPPING_GUARDS: readonly string[] = ["loop"];
+
+/**
+ * The test messages that no rule decided, as sentences for the replay panel, by what happens to them: the loop guard (a
+ * bounce, an automatic reply, the agent's own mail) skips, and every other reason (no rule matched, a conflict, a message
+ * that is mostly an attachment or could not be read in full) sends to review. So these agree with the panel's own forward,
+ * review and skip counts. `undecidedBy` is the replay's count per reason code.
+ */
+export function undecidedText(undecidedBy: Readonly<Record<string, number>>): string[] {
+  let skipped = 0;
+  let reviewed = 0;
+  for (const [code, count] of Object.entries(undecidedBy)) {
+    if (!Number.isFinite(count) || count <= 0) continue;
+    if (SKIPPING_GUARDS.includes(code)) skipped += count;
+    else reviewed += count;
+  }
+  const lines: string[] = [];
+  if (skipped > 0) lines.push(`The loop guard skipped ${plural(skipped, "message")} before any rule: bounces, automatic replies or the agent’s own mail.`);
+  if (reviewed > 0) lines.push(`No rule decided ${plural(reviewed, "message")}; ${reviewed === 1 ? "it" : "those"} would go to review.`);
+  return lines;
+}
+
 /**
  * What a feed will and will not match, in words for the owner. A `sender:` feed is one person's mail: a message written by
  * anyone else in the group (a vendor, a colleague) has a different sender and never reaches the skill.

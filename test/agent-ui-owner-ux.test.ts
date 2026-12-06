@@ -9,6 +9,7 @@ import {
   missingDestinations,
   missingDestinationsText,
   toRecipientInput,
+  undecidedText,
   validateRecipients,
   type RecipientRow,
 } from "../app/components/agent/format";
@@ -48,4 +49,19 @@ test("the hint about a destination a rule names informs while answering and bloc
   assert.doesNotMatch(draft, /cannot be approved/);
   assert.equal(missingDestinationsText(["finance-example"], "approval"), "A rule forwards to “finance-example”, which is not in this list. Add a destination with that id, or the manual cannot be approved.");
   assert.match(missingDestinationsText(["a", "b"], "approval")!, /^Rules forward to “a” and “b”, which are not in this list\./);
+});
+
+// ---------------------------------------------------------------------------------------------------------------
+// D4: the loop guard skips
+
+test("messages the loop guard decided are reported as skipped, the rest of the undecided as reviews, as the panel counts them", () => {
+  // Live run: undecidedBy {loop: 2} with wouldSkip 2 was shown as "No rule decided 2 messages; those would go to review."
+  assert.deepEqual(undecidedText({ loop: 2 }), ["The loop guard skipped 2 messages before any rule: bounces, automatic replies or the agent’s own mail."]);
+  assert.deepEqual(undecidedText({ no_rule: 1 }), ["No rule decided 1 message; it would go to review."]);
+  assert.deepEqual(undecidedText({ loop: 1, no_rule: 2, conflict: 1, attachment_only: 1 }), [
+    "The loop guard skipped 1 message before any rule: bounces, automatic replies or the agent’s own mail.",
+    "No rule decided 4 messages; those would go to review.",
+  ]);
+  assert.deepEqual(undecidedText({}), []);
+  assert.deepEqual(undecidedText({ loop: 0, no_rule: Number.NaN }), [], "nothing counted, nothing said");
 });
