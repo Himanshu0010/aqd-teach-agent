@@ -737,6 +737,41 @@ test("install.sh: a drop-in it cannot safely rewrite, or whose kept copy differs
   });
 });
 
+test("install.sh: a hand deploy's drop-in with Windows line endings or a byte order mark is set aside like any other, and comes back exactly (F2)", () => {
+  withVm((vm) => {
+    const root = vm.root;
+    vm.handDeployed();
+    // systemd ends a line at \r\n and skips a leading byte order mark, so both still point their unit at an old env file.
+    const saved = {
+      [AGENT_DROPIN]: `﻿[Service]\r\nEnvironmentFile=${root}/etc/aqd-teach-whatsapp.env\r\n`,
+      [WHATSAPP_DROPIN]: `[Unit]\r\nAfter=postgresql.service\r\nRequires=postgresql.service\r\n\r\n[Service]\r\nEnvironmentFile=${root}/etc/aqd-teach-whatsapp-db.env\r\n`,
+    };
+    for (const [relative, text] of Object.entries(saved)) writeFileSync(vm.p(relative), text);
+    const before = vm.dropIns();
+    assert.deepEqual(vm.environmentFiles("aqd-teach-agent"), [vm.p("etc/aqd-teach-whatsapp.env")]);
+
+    const run = vm.deploy(vm.release());
+    assertOk(run, "deploy");
+    // Before the fix both were read as an operator's own ("keep"), left in place with only a NOTE, and kept overriding
+    // the env file.
+    for (const unit of ENV_UNITS) assert.deepEqual(vm.environmentFiles(unit), [UNIT_ENV_FILE], unit);
+    assert.ok(!existsSync(vm.p(AGENT_DROPIN)), "the drop-in that only named an old env file is set aside");
+    assert.equal(readFileSync(vm.p(`${LEGACY_DROPINS}/aqd-teach-agent.whatsapp.conf`), "utf8"), saved[AGENT_DROPIN]);
+    assert.equal(readFileSync(vm.p(`${LEGACY_DROPINS}/aqd-teach-whatsapp.postgres.conf`), "utf8"), saved[WHATSAPP_DROPIN]);
+    assert.match(
+      readFileSync(vm.p(WHATSAPP_DROPIN), "utf8"),
+      /^\[Unit\]\nAfter=postgresql\.service\nRequires=postgresql\.service\n\n\[Service\]\n# EnvironmentFile=\S+aqd-teach-whatsapp-db\.env \(set aside by install\.sh[^\n]*\)\n$/,
+    );
+    assert.match(run.output, /moved \S+aqd-teach-agent\.service\.d\/whatsapp\.conf to /);
+    assert.match(run.output, /rewrote \S+aqd-teach-whatsapp\.service\.d\/postgres\.conf without/);
+    assert.doesNotMatch(run.output, /whatsapp\.conf overrides parts/);
+
+    // A rollback to the hand-deployed release puts them back byte for byte, line endings and mark included.
+    assertOk(vm.rollback(), "rollback");
+    assert.deepEqual(vm.dropIns(), before);
+  });
+});
+
 test("install.sh: the same commit again replaces the running tree and keeps the previous release", () => {
   withVm((vm) => {
     const { c1, c2 } = deployedTwice(vm);
@@ -939,6 +974,21 @@ test("install.sh sets a drop-in aside only when its EnvironmentFile= lines namin
       ["[Unit]\nEnvironmentFile=/etc/aqd-teach-whatsapp.env\n", "keep"],
       ["[Service]\nEnvironmentFile=\nEnvironmentFile=/etc/aqd-teach-whatsapp.env\n", "unsafe"],
       ["[Service]\nExecStartPre=/bin/true \\\n  --flag\nEnvironmentFile=/etc/aqd-teach-whatsapp.env\n", "unsafe"],
+      // Lines as systemd reads them (F2): \r\n or a lone \r ends a line, and a byte order mark at the start is skipped.
+      // Before the fix each of these was "keep" (the section header never matched), and stayed in place.
+      ["[Service]\r\nEnvironmentFile=/etc/aqd-teach-whatsapp.env\r\n", "move"],
+      ["﻿[Service]\nEnvironmentFile=/etc/aqd-teach-whatsapp.env\n", "move"],
+      ["﻿# by hand\r\n[Service]\r\nEnvironmentFile=-/etc/aqd-teach-whatsapp.env\r\n", "move"],
+      ["[Service]\rEnvironmentFile=/etc/aqd-teach-whatsapp.env\r", "move"],
+      [
+        "﻿[Unit]\r\nAfter=postgresql.service\r\n\r\n[Service]\r\nEnvironmentFile=/etc/aqd-teach-whatsapp-db.env\r\n",
+        "rewrite",
+        "[Unit]\nAfter=postgresql.service\n\n[Service]\n# EnvironmentFile=/etc/aqd-teach-whatsapp-db.env NOTE\n",
+      ],
+      ["[Service]\r\nEnvironmentFile=\r\nEnvironmentFile=/etc/aqd-teach-whatsapp.env\r\n", "unsafe"],
+      ["[Service]\r\nExecStartPre=/bin/true \\\r\n  --flag\r\nEnvironmentFile=/etc/aqd-teach-whatsapp.env\r\n", "unsafe"],
+      ["﻿[Unit]\r\nEnvironmentFile=/etc/aqd-teach-whatsapp.env\r\n", "keep"],
+      ["[Service]\r\nEnvironmentFile=/etc/some-other.env\r\n", "keep"],
     ];
     for (const [input, plan, rewritten] of cases) {
       const file = path.join(dir, "drop-in.conf");

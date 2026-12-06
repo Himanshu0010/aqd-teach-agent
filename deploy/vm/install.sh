@@ -576,24 +576,35 @@ stop_units() {
 #            file without its legacy lines is written there, each replaced by a comment with $3
 #   unsafe   it has legacy lines, but also a line continuation (a trailing backslash) or an empty EnvironmentFile= (which
 #            resets the list, $ENV_FILE included): taking lines out one by one could change what the rest means
+# It reads the lines as systemd does: \n, \r\n and a lone \r each end a line, and a UTF-8 byte order mark at the start
+# of the file is skipped (a drop-in saved by a Windows editor still applies, so it must not pass for "keep"). A rewrite
+# ends its lines with \n only.
 legacy_dropin_plan() {
-  awk -v legacy="$LEGACY_ENV_FILES" -v out="${2:-}" -v note="${3:-}" '
+  LC_ALL=C awk -v legacy="$LEGACY_ENV_FILES" -v out="${2:-}" -v note="${3:-}" '
     BEGIN { n = split(legacy, files, " "); for (i = 1; i <= n; i++) known[files[i]] = 1 }
-    {
-      text = $0
+    function systemd_line(raw,    text, value) {
+      text = raw
       sub(/^[ \t]+/, "", text)
       sub(/[ \t]+$/, "", text)
       if (text ~ /\\$/) unsafe = 1
-      if (text ~ /^\[.*\]$/) { section = text; kept[++k] = $0; next }
+      if (text ~ /^\[.*\]$/) { section = text; kept[++k] = raw; return }
       if (section == "[Service]" && text ~ /^EnvironmentFile[ \t]*=/) {
         value = text
         sub(/^EnvironmentFile[ \t]*=[ \t]*/, "", value)
         sub(/^-/, "", value)
         if (value == "") unsafe = 1
-        else if (value in known) { legacy_lines++; kept[++k] = "# " text " " note; next }
+        else if (value in known) { legacy_lines++; kept[++k] = "# " text " " note; return }
       }
       if (text != "" && text !~ /^[#;]/) other = 1
-      kept[++k] = $0
+      kept[++k] = raw
+    }
+    {
+      record = $0
+      if (NR == 1 && substr(record, 1, 3) == "\357\273\277") record = substr(record, 4)
+      sub(/\r$/, "", record)
+      pieces = split(record, piece, "\r")
+      if (pieces == 0) systemd_line("")
+      for (i = 1; i <= pieces; i++) systemd_line(piece[i])
     }
     END {
       if (!legacy_lines) print "keep"

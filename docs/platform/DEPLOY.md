@@ -112,7 +112,7 @@ The VM already runs a hand-deployed version: the app in `/opt/aqd-teach-agent` w
    - a drop-in it cannot rewrite safely (a line continuation, or an empty `EnvironmentFile=`, which resets the list and with it `/etc/aqd-teach-agent.env`), or one whose saved copy already exists with other text, is left in place with a warning that says what to move by hand; it never stops the deploy;
    - a drop-in that names none of those files (an operator's own) is left in place with a `NOTE`.
 
-   This runs on every deploy and rollback, so a drop-in that a rollback to the hand-deployed version put back, or that an install from before this step left in place, goes aside on the next one, and once they are aside it does nothing. A rollback to the hand-deployed version puts them back exactly (a rewritten one is replaced by its original, mode and all), since its units read their env files through them.
+   It reads a drop-in's lines as systemd does, so one saved with Windows line endings (`\r\n`, or a lone `\r`) or a byte order mark is set aside like any other rather than passing for an operator's own. This runs on every deploy and rollback, so a drop-in that a rollback to the hand-deployed version put back, or that an install from before this step left in place, goes aside on the next one, and once they are aside it does nothing. A rollback to the hand-deployed version puts them back exactly (a rewritten one is replaced by its original, mode and all), since its units read their env files through them.
 4. **Set what the hand deploy never had.** The platform's mail settings are the same values the Email Worker holds as secrets; take them from the operator's local `.env` (or password manager) without printing them:
 
    ```sh
