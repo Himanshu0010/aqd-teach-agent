@@ -24,6 +24,7 @@ import { memoryReviewEnabled } from "../config";
 import { isUuid, MemoryReviewResult, parseJobPayload, type MemoryTarget, type ProfileKey } from "../contracts";
 import type { Queryable } from "../db";
 import type { Job } from "../jobs";
+import { clearJobStageResult } from "../retention";
 import type { MemoryReviewInput, PlatformStages } from "../stage-io";
 import { applyMemory, listMemory, MEMORY_LIMITS, MEMORY_TARGETS, MemoryError, type ApplyMemoryInput, type ApplyMemoryResult, type MemoryErrorCode, type MemoryOperation } from "./memory";
 import { getProfileFields, ProfileError, setProfileField } from "./profile";
@@ -214,10 +215,24 @@ export async function handleMemoryReview(
   }
   if (context.signal?.aborted) return "done";
 
+  // The owner may have forgotten while the model was running. A forget clears only the attempts that had settled when it ran, and the
+  // worker finds the lost lease only at its next heartbeat, so this attempt can settle after it, holding the model's rewording of the
+  // words just forgotten. The writes refuse it (the turn began before the forget, or is gone), but the attempt row would keep the text
+  // until the retention sweep: so the job clears its own attempt when the turn can no longer write, even when the writes threw.
+  const clearIfForgotten = async () => {
+    if (!(await turnCanWrite(db, job.agentId, turnId))) await clearJobStageResult(db, job);
+  };
   const refusals: Record<string, number> = {};
-  const counts = await applyReview(db, job.agentId, { id: turn.id, skillId: turn.skill_id }, result.output, (code) => {
-    refusals[code] = (refusals[code] ?? 0) + 1;
-  });
+  let counts: Counts;
+  try {
+    counts = await applyReview(db, job.agentId, { id: turn.id, skillId: turn.skill_id }, result.output, (code) => {
+      refusals[code] = (refusals[code] ?? 0) + 1;
+    });
+  } catch (error) {
+    await clearIfForgotten().catch(() => undefined);
+    throw error;
+  }
+  await clearIfForgotten();
   const proposed = counts.proposed + result.output.profile.length;
   if (proposed > 0) {
     deps.log?.("memory.review_done", {

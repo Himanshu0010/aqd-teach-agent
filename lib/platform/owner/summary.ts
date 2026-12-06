@@ -26,7 +26,7 @@ import { parseJobPayload, type OwnerChannel, type OwnerTurnKind } from "../contr
 import { enqueueJob, type Job } from "../jobs";
 import { platformModels } from "../config";
 import { inTransaction, type Queryable } from "../db";
-import { CLEARED_OWNER_STAGE_RESULTS } from "../retention";
+import { clearJobStageResult } from "../retention";
 import type { OwnerSummaryInput, OwnerSummaryOutput, PlatformStages, StageResult } from "../stage-io";
 import { buildReference, removeForeignHandles } from "./own-words";
 import { cutText, scrub } from "./refusals";
@@ -256,7 +256,7 @@ async function rollOnce(db: Queryable, job: Pick<Job, "id" | "agentId">, uptoTur
   if (stored === "forgotten") {
     // The attempt settled before the forget could clear it (a forget clears the attempts that are settled when it runs), so it
     // would keep the model's rewording of the words the owner just asked to be forgotten until the retention sweep.
-    await clearAttemptResult(db, job.id, agentId);
+    await clearJobStageResult(db, { id: job.id, agentId });
     return { status: "kept", reason: "forgotten", retry: false };
   }
   if (stored === "stale") return { status: "nothing" };
@@ -327,23 +327,6 @@ async function store(db: Queryable, input: { agentId: string; uptoTurnId: string
     );
     return "stored";
   });
-}
-
-/**
- * Replaces the result of this job's settled `owner_summary` attempts with the empty one the schema accepts (the way a forget and
- * the retention sweep clear them). Best effort: when it fails, the retention sweep clears the attempt once its job is over.
- */
-async function clearAttemptResult(db: Queryable, jobId: string, agentId: string): Promise<void> {
-  const cleared = JSON.stringify(CLEARED_OWNER_STAGE_RESULTS.owner_summary);
-  try {
-    await db.query(
-      `update stage_attempts set result = $3::jsonb
-       where job_id = $1 and agent_id = $2 and stage = 'owner_summary' and status = 'settled' and result is distinct from $3::jsonb`,
-      [jobId, agentId, cleared],
-    );
-  } catch {
-    // Nothing more to do here, and nothing of it may fail the job: the sweep's `clearOwnerStageResults` clears it later.
-  }
 }
 
 /** The class of an error and nothing else: a message can quote what was being summarised. */
