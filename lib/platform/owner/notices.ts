@@ -30,7 +30,7 @@ import { MAX_ERROR_LENGTH, deadline, describeError, type MailTransport, type Sen
 import { findUserById } from "../../auth";
 import { getOwnerSettings, ownerZone } from "./profile";
 import { cutText } from "./refusals";
-import { isQuiet, localParts, wallTimeToInstant } from "./time";
+import { afterQuietHours, isQuiet, localParts, wallTimeToInstant } from "./time";
 
 export type NoticeKind = "daily_digest" | "weekly_review" | "review_reminder" | "shadow_check" | "reminder" | "email_code";
 /** The kinds that come from a schedule: they respect quiet hours and the daily cap. */
@@ -329,6 +329,11 @@ export async function handleNoticeSend(db: pg.Pool, job: Job, options: NoticeSen
     await deferJob(db, job, new Date(now.getTime() + HOLD_RECHECK_MS));
     return "done";
   }
+  if (authorized !== null && "heldUntil" in authorized) {
+    // The owner is in their quiet hours: the job comes back when they end, again without spending an attempt.
+    await deferJob(db, job, authorized.heldUntil);
+    return "done";
+  }
   if (authorized === null) return "done";
   const outcome = await send(options, authorized.message);
   return settle(db, job, authorized, outcome, now);
@@ -343,7 +348,7 @@ function safeSharedAddress(): string | undefined {
 }
 
 /** Tx A: lock the notice, check everything that can have changed since it was recorded, and mark it `sending`. */
-async function authorize(db: pg.Pool, job: Job, noticeId: string, now: Date, from: string | undefined): Promise<Authorized | "held" | null> {
+async function authorize(db: pg.Pool, job: Job, noticeId: string, now: Date, from: string | undefined): Promise<Authorized | { heldUntil: Date } | "held" | null> {
   return withTransaction(db, async (tx) => {
     const { rows } = await tx.query<NoticeRow>(`select ${COLUMNS} from owner_notices where id = $1 and agent_id = $2 for update`, [noticeId, job.agentId]);
     const notice = rows[0];
@@ -370,6 +375,10 @@ async function authorize(db: pg.Pool, job: Job, noticeId: string, now: Date, fro
       await finish(tx, notice, "suppressed", { lastError: "destination_changed", now });
       return null;
     }
+    // Quiet hours are held at the moment a notice leaves, as they are at the bot's claim: a notice that the outbound stop (or a long retry)
+    // kept waiting would otherwise be sent the moment the stop lifts, at two in the morning for the owner. Its day-long expiry still applies.
+    const quiet = await quietHold(tx, notice, now);
+    if (quiet !== null) return { heldUntil: quiet };
     await tx.query(
       "update owner_notices set status = 'sending', attempts = attempts + 1, lease_until = $3, last_error = null, updated_at = $4 where id = $1 and agent_id = $2",
       [notice.id, notice.agent_id, new Date(now.getTime() + NOTICE_LEASE_MS), now],
@@ -379,6 +388,22 @@ async function authorize(db: pg.Pool, job: Job, noticeId: string, now: Date, fro
       message: { effectKey: sha256Hex(notice.id), from, to: notice.destination, subject: notice.subject ?? "A message from your agent", text: notice.body },
     };
   });
+}
+
+/**
+ * When the owner's quiet hours end, if a notice may not go out now because they are inside them; null when it may. The kinds that are
+ * not held are the ones the WhatsApp claim does not hold either: a verification code (the owner is waiting for it), a reminder whose
+ * schedule is `exact` (said at the minute they asked for), and the digest they asked to see now.
+ */
+async function quietHold(tx: Queryable, notice: NoticeRow, now: Date): Promise<Date | null> {
+  if (notice.kind === "email_code" || notice.dedupe_key.startsWith("digest_now:")) return null;
+  if (notice.kind === "reminder" && notice.schedule_id !== null) {
+    const exact = await tx.query("select 1 from agent_schedules where id = $1 and agent_id = $2 and exact", [notice.schedule_id, notice.agent_id]);
+    if (exact.rowCount === 1) return null;
+  }
+  const [settings, zone] = await Promise.all([getOwnerSettings(tx, notice.agent_id), ownerZone(tx, notice.agent_id)]);
+  const quiet = { start: settings.quietStart, end: settings.quietEnd };
+  return isQuiet(now, zone, quiet) ? afterQuietHours(now, zone, quiet) : null;
 }
 
 /**
