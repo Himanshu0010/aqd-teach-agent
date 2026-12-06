@@ -173,6 +173,14 @@ test("the synthesis agent may propose an address the owner typed in the goal and
   assert.match(instructions, /When the goal already says what a memory entry says[\s\S]*do not cite the memory entry for it/);
 });
 
+test("the synthesis agent gives a rule a new id when an answer changes what it matches, and keeps the ids of untouched rules", async () => {
+  const instructions = systemOf((await observe("synthesis", initialData.synthesis)).context);
+  assert.match(instructions, /keep the id, priority and action of every rule in previousRules that no answer touches/);
+  assert.match(instructions, /A rule's id is its name/);
+  assert.match(instructions, /give it a new id that does \(here "forward-vendor-invoices"\)/);
+  assert.ok(!instructions.includes("give a rule a new id only when it is a new rule"), "the instruction that kept a widened rule's old name is gone");
+});
+
 test("the classify agent is told to judge the sensitive topics when it is given them, and to say true when in doubt", async () => {
   const instructions = systemOf((await observe("classify", initialData.classify)).context);
   assert.match(instructions, /sensitive: only when the input has sensitiveTopics/);

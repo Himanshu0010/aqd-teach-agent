@@ -262,6 +262,38 @@ test("synthesize shows the model the owner's goal and its addresses, accepts the
   });
 });
 
+test("a later pass may rename a rule whose scope an answer widened, while the rules no answer touched keep their ids", { skip }, async () => {
+  await withStages(async (stages, pool) => {
+    const seed = await seedStageJob(pool, "research.synthesize");
+    const known = manual();
+    const previousRules = known.rules.map((rule) => ({ id: rule.id, priority: rule.priority, action: rule.action, ...(rule.recipientId === undefined ? {} : { recipientId: rule.recipientId }) }));
+    const input = synthesisInput(seed.scope, {
+      revision: 2,
+      previousQuestions: [{ id: "new-vendors", prompt: "Should invoices from vendors not seen before be forwarded?", choices: [{ id: "any", label: "Any vendor, including new ones" }, { id: "known", label: "Only known vendors" }] }],
+      answers: { "new-vendors": "any" },
+      previousRules,
+    });
+    // The answer widened "invoice-to-finance" (known vendors) to any vendor: it is a different rule now, under a name that says so.
+    const widened = manual({
+      questions: [],
+      rules: known.rules.map((rule) =>
+        rule.id === "invoice-to-finance"
+          ? { ...rule, id: "any-vendor-invoice-to-finance", all: rule.all.filter((predicate) => predicate.type !== "from_domain"), rationale: "The owner widened this from known vendors to any vendor." }
+          : rule,
+      ),
+    });
+    faux.setResponses([callTool("save_manual", widened)]);
+    const result = await stages.synthesize(input);
+    assert.ok(result.ok, result.ok ? "" : result.detail);
+    assert.deepEqual(result.value.rules.map((rule) => rule.id), ["bank-change", "any-vendor-invoice-to-finance", "auto-reports"]);
+    assert.deepEqual(
+      result.value.rules.filter((rule) => rule.id !== "any-vendor-invoice-to-finance"),
+      known.rules.filter((rule) => rule.id !== "invoice-to-finance").map((rule) => ({ ...rule, support: rule.evidenceIds.length })),
+      "untouched rules keep their ids and wording (support is the platform's count)",
+    );
+  });
+});
+
 test("a result the platform has already settled is returned for the same input without another model call", { skip }, async () => {
   await withStages(async (stages, pool, events) => {
     const seed = await seedStageJob(pool);
