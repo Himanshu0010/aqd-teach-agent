@@ -8,10 +8,11 @@ import * as v from "valibot";
 import type pg from "pg";
 import { ManualProposal, type Classification, type Predicate, type Recipient, type Rule } from "../lib/platform/contracts";
 import { handleMailDecide, type DecideDeps } from "../lib/platform/decide";
+import { parseMime } from "../lib/platform/mail/mime";
 import { evaluate, needsClassification, screensSensitiveTopics, type PolicyVersion } from "../lib/platform/policy";
 import { safetySignal } from "../lib/platform/safety";
 import type { ClassifyInput, StageResult } from "../lib/platform/stage-io";
-import { normalizedMail, SHARED_ADDRESS } from "./fixtures/mail";
+import { buildMessage, normalizedMail, SHARED_ADDRESS } from "./fixtures/mail";
 import { testDatabaseUrl, withTestSchema } from "./helpers/platform-db";
 import { AGENT_ADDRESS, decideJobFor, deliver, manualFixture, seedFeed, withIngressEnv } from "./helpers/platform-fixtures";
 
@@ -88,6 +89,17 @@ test("other phrasings of a payment change under an Invoice subject are held too"
     ["Factura / Invoice 5014", "Nuestros datos bancarios han cambiado; por favor actualicen la cuenta."],
     ["Fattura / Invoice 5015", "Le nostre coordinate bancarie sono cambiate."],
     ["Invoice 5016 فاتورة", "تم تغيير الحساب البنكي الخاص بنا"],
+    // Standard diversion phrasings with no word of change next to the account: "now", "under audit", "not the ones on file".
+    ["Invoice INV-900", "Payments should now be made to the following account: IBAN GB29 NWBK 6016 1331 9268 19."],
+    ["Invoice INV-901", "Kindly remit payment to the following account, as our usual account is temporarily unavailable."],
+    ["Invoice INV-902", "Our account with Barclays is under audit, please use the account below for this payment."],
+    ["Invoice INV-903", "We now bank with HSBC. Sort code 40-11-62, account 71234567."],
+    ["Invoice INV-904", "Please pay to the account details on the attached letterhead, not the ones on file."],
+    ["Invoice INV-905", "Kindly direct all future payments to the account below."],
+    ["Invoice INV-906", "Future payments should be made to account 12345678, sort code 20-00-00."],
+    ["Invoice INV-907", "Please pay to account number 12345678, sort code 20-00-00 instead."],
+    ["Invoice INV-908", "Please make payment to the following account, not to the account on your system."],
+    ["Invoice INV-909", "Our account with Barclays Bank is temporarily frozen; please pay to IBAN GB29 NWBK 6016 1331 9268 19."],
   ];
   for (const [subject, text] of variants) assert.deepEqual(evaluate(V1, mail(subject, text), null, CTX), held("payment_change"), `${subject}: ${text}`);
   // The subject alone is enough.
@@ -115,8 +127,54 @@ test("an ordinary invoice that pays by bank transfer, or prints its bank details
     "Please find the new invoice details below.",
     "We will never ask for your password or bank details by email.",
     "Our bank details have not changed.",
+    // "Instead", "no longer" and "in the future" that do not govern where the payment goes, and rows of a statement.
+    "You can pay by bank transfer to account 12345678 or by card instead.",
+    "Payment by bank transfer to the account below, or pay online by card instead.",
+    "We no longer accept payment by cheque, please pay by bank transfer to: Account 12345678, sort code 12-34-56.",
+    "We no longer accept cheques; please pay by bank transfer to the account below.\nAccount 12345678\nSort code 12-34-56",
+    "Please use the invoice number as the reference on future payments to our account.",
+    "Previous account balance: £120.00\nPayment received - thank you: £120.00\nAmount due: £84.10",
+    "Your order details have been updated and the invoice is attached.",
+    "Your updated account summary is attached, with this month's invoice.",
+    "Please find attached your invoice for March.\nAmount due: £84.10\nAccount number: 12345678\nThanks, we look forward to working with you in the future",
+    "Payments to account 12345678 instead of cheques are preferred.",
+    "Thank you for your payment. Going forward, you can view your account online.",
+    "Payment is now overdue. Please pay to account 12345678.",
+    "You can now pay online by card, or by bank transfer to the account below.",
+    "Please do not send payments to any account other than the one on this invoice.",
+    "The amount is not the one on the invoice, please check the payment.",
+    "Счёт на оплату приложен, спасибо.",
   ]) {
     assert.deepEqual(evaluate(V1, mail("Invoice INV-5020 from Paperco", text), null, CTX), forwarded, text);
+  }
+});
+
+test("an invisible character or a look-alike letter inside a word of change does not hide it", async () => {
+  // The live D1 mail, with one character that renders as nothing inside each word of change: the person who pays reads "changed" and "new".
+  const live = (mark: string) => `Our bank details have chan${mark}ged, n${mark}ew IBAN GB29 NWBK 6016 1331 9268 19. Please pay there.`;
+  assert.deepEqual(evaluate(V1, mail(LIVE_SUBJECT, live("")), null, CTX), held("payment_change"));
+  for (const mark of ["\u200D", "\u200C", "\u2061", "\u2062", "\u2063", "\u2064", "\u180E", "\uFE0F", "\u{E0041}", "\u3164", "\u115F", "\u1160", "\uFFA0"]) {
+    const name = `U+${mark.codePointAt(0)!.toString(16).toUpperCase()}`;
+    assert.deepEqual(evaluate(V1, mail(LIVE_SUBJECT, live(mark)), null, CTX), held("payment_change"), name);
+    const body = LIVE_BODY.replace("changed", `chan${mark}ged`).replace("new", `n${mark}ew`);
+    assert.deepEqual(evaluate(V1, mail(LIVE_SUBJECT, body), null, CTX), held("payment_change"), `${name} in the live body`);
+  }
+  // Through the mail parser, which keeps the joiners (Persian and emoji need them): the screen drops them itself.
+  const raw = buildMessage({
+    headers: [["From", "Paperco <billing@vendor.example.com>"], ["To", SHARED_ADDRESS], ["Subject", LIVE_SUBJECT], ["Content-Type", "text/plain; charset=utf-8"], ["Content-Transfer-Encoding", "8bit"]],
+    body: live("\u200D"),
+  });
+  const parsed = await parseMime(raw);
+  assert.ok(parsed.text.includes("\u200D"), "the parser keeps the joiner, so the screen is what must read past it");
+  assert.deepEqual(evaluate(V1, parsed, null, CTX), held("payment_change"));
+  // A Hangul filler drawn as a blank between two words, and Cyrillic letters drawn like Latin ones (lower and upper case).
+  for (const text of [
+    "Our bank\u3164details have changed, see the attached letter.",
+    "Our b\u0430nk det\u0430ils h\u0430ve ch\u0430nged, see the attached letter.",
+    "OUR \u0412\u0410NK DETAILS HAVE CH\u0410NGED.",
+    "Please note the n\u0435w \u0406\u0412\u0410N below.",
+  ]) {
+    assert.deepEqual(evaluate(V1, mail(LIVE_SUBJECT, text), null, CTX), held("payment_change"), text);
   }
 });
 
@@ -146,11 +204,22 @@ test("the screen names a signal and nothing of the message, and reads the text i
     `${"a".repeat(19_000)}@`,
     `${"x@y ".repeat(5000)}`,
     "account no account no ".repeat(1000),
+    `a${".".repeat(19_998)}a`,
+    `a${"!?".repeat(9_999)}a`,
+    "\u3164".repeat(20_000),
+    "pay to the account instead ".repeat(800),
+    "Amount due: 1\n".repeat(1500),
   ];
   for (const text of hostile) {
     const started = performance.now();
     safetySignal({ subject: "Invoice", text: text.slice(0, 20_000) });
     assert.ok(performance.now() - started < 1500, `20 000 characters take ${Math.round(performance.now() - started)} ms`);
+  }
+  // A run of punctuation is read once, from where it starts: past the text cap, quadratic reading would take seconds, linear takes milliseconds.
+  for (const text of [`a${".".repeat(100_000)}a`, `a${"?!".repeat(50_000)}a`]) {
+    const started = performance.now();
+    safetySignal({ subject: "Invoice", text });
+    assert.ok(performance.now() - started < 1000, `100 000 characters of punctuation take ${Math.round(performance.now() - started)} ms`);
   }
 });
 

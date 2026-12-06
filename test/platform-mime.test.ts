@@ -126,6 +126,13 @@ test("an injection attempt is kept as evidence but loses its invisible character
   assert.doesNotMatch(mail.text, /attacker@evil\.example\.net\s*$/);
 });
 
+test("invisible operators and other format characters no text needs are removed, and the joiners Persian and emoji need are kept", async () => {
+  const body = "chan\u2062ged n\u2061ew in\u2063voi\u2064ce \u206Aok\u{1D173} \u0645\u06CC\u200C\u062E\u0648\u0627\u0647\u0645 \u{1F468}\u200D\u{1F469}";
+  const mail = await parseMime(simple([["Content-Type", "text/plain; charset=utf-8"], ["Content-Transfer-Encoding", "8bit"]], body));
+  assert.equal(mail.text, "changed new invoice ok \u0645\u06CC\u200C\u062E\u0648\u0627\u0647\u0645 \u{1F468}\u200D\u{1F469}");
+  assertContract(mail);
+});
+
 // ---------------------------------------------------------------------------------------------------------------
 // HTML
 

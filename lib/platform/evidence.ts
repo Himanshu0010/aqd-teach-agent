@@ -41,10 +41,10 @@ export class CohortsNotAssignedError extends Error {
 // ---------------------------------------------------------------------------------------------------------------
 // Text hygiene shared by the importers
 
-// Control characters, and characters that render as nothing or reorder text (zero-width, bidirectional overrides, the
+// Control characters, and characters that render as nothing or reorder text (zero-width, invisible operators, bidirectional overrides, the
 // Unicode tag block that can smuggle invisible ASCII to a model). The same set lib/platform/mail/mime.ts removes.
 const CONTROL_CHARS = /[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F-\u009F]/g;
-const INVISIBLE_CHARS = /[\u{AD}\u{200B}\u{2060}\u{FEFF}\u{202A}-\u{202E}\u{2066}-\u{2069}\u{E0000}-\u{E007F}]/gu;
+const INVISIBLE_CHARS = /[\u{AD}\u{200B}\u{2060}-\u{2064}\u{206A}-\u{206F}\u{17B4}\u{17B5}\u{FEFF}\u{202A}-\u{202E}\u{2066}-\u{2069}\u{1BCA0}-\u{1BCA3}\u{1D173}-\u{1D17A}\u{E0000}-\u{E007F}]/gu;
 const LOOKS_LIKE_HTML = /<\s*(?:!doctype|html|head|body|div|p|br|table|span|a|img|style|script)\b/i;
 
 /** Cuts to `max` UTF-16 units without leaving half of a surrogate pair at the end. */

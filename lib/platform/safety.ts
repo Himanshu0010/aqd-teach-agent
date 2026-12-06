@@ -5,17 +5,22 @@
 // `safety:<signal>`. The manual's own safety rules are keyword lists a model inferred from a few subjects, and the live run
 // showed what that misses ("our bank details have changed, new IBAN ..." under the subject "Invoice ..."), so this screen is
 // written here, in code, and reads how people actually phrase it: an IBAN or SWIFT/BIC, an account, sort or routing number, or
-// bank, account, remittance or payment details next to a word of change (new, changed, updated, switched, moved, ...), "pay to
-// our new ... account", "from now on" next to an account, in English and in the commonest forms of a few other languages. An
+// bank, account, remittance or payment details next to a word of change (new, changed, updated, switched, moved, closed,
+// unavailable, ...), "pay to our new ... account", "payments should now be made to the following account", "we now bank with",
+// "not the ones on file", "from now on" next to an account, in English and in the commonest forms of a few other languages. An
 // IBAN is recognised by its shape; a SWIFT/BIC code only by its label, because its shape (eight or eleven capitals) is also the
-// shape of a word such as "INVOICES".
+// shape of a word such as "INVOICES". The text is read as the person who pays sees it: characters that render as nothing
+// (zero-width joiners, invisible operators) are dropped before the words are read, and a Cyrillic or Greek letter drawn like a
+// Latin one is read as that letter, so neither can hide a word.
 //
-// What a hit means is narrow on purpose: an ordinary invoice that prints its bank details, or says "payment by bank transfer",
-// is not a change and still forwards. A false hit costs the owner one review; a miss can send a fraudulent payment instruction
-// on to the people who pay.
+// What a hit means is narrow on purpose: an ordinary invoice that prints its bank details, says "payment by bank transfer", or
+// "pay by card instead", is not a change and still forwards. "Instead", "now" and "in future" count only when they govern where a
+// payment goes (they open or close "pay to <account>"), and each row of a statement ("Amount due: £84.10") is a sentence of its
+// own. A false hit costs the owner one review; a miss can send a fraudulent payment instruction on to the people who pay.
 //
-// Pure, and linear in the length of the mail: one normalisation pass, one tokenisation pass, and a bounded look-ahead from each
-// token. The text is read in memory only: nothing of it is returned, stored or logged, only the name of the signal.
+// Pure, and linear in the length of the mail: one normalisation pass (two when the text has a Hangul filler, which renders as a
+// blank or as nothing), one tokenisation pass, and a bounded look-ahead from each token. The text is read in memory only:
+// nothing of it is returned, stored or logged, only the name of the signal.
 import type { NormalizedMail } from "./contracts";
 
 /** Why a forward was held: a change of bank or payment details, or a request for (or the text of) a credential. */
@@ -23,9 +28,15 @@ export type SafetySignal = "payment_change" | "credentials";
 
 /** The first safety signal in the subject or the text of a message, or null. The subject is read as a sentence of its own. */
 export function safetySignal(mail: Pick<NormalizedMail, "subject" | "text">): SafetySignal | null {
-  const segments = [...segmentsOf(mail.subject), ...segmentsOf(mail.text)];
-  if (segments.some(announcesPaymentChange)) return "payment_change";
-  if (segments.some(asksForCredentials) || carriesCredential(mail.subject) || carriesCredential(mail.text)) return "credentials";
+  // A Hangul filler is drawn as a blank by most fonts and as nothing by others, so a text that has one is read both ways.
+  const fillers = BLANK_FILLER.test(mail.subject) || BLANK_FILLER.test(mail.text) ? ["", " "] : [""];
+  const readings = fillers.map((filler) => {
+    const subject = normalize(mail.subject, filler);
+    const text = normalize(mail.text, filler);
+    return { subject, text, segments: [...segmentsOf(subject), ...segmentsOf(text)] };
+  });
+  if (readings.some(({ segments }) => segments.some(announcesPaymentChange))) return "payment_change";
+  if (readings.some(({ subject, text, segments }) => segments.some(asksForCredentials) || carriesCredential(subject) || carriesCredential(text))) return "credentials";
   return null;
 }
 
@@ -41,9 +52,54 @@ const IBAN_SHAPE = /\b[A-Z]{2}\d{2}(?: ?[A-Z0-9]{4}){2,7}(?: ?[A-Z0-9]{1,4})?\b/
 const IBAN_MIN_LENGTH = 15;
 /** An email address or a link: their words ("accounts@", "/billing/new-account") are not words of the message. Each starts where a run of non-spaces starts and is bounded. */
 const ADDRESS_OR_LINK = /(?<!\S)(?:\S{1,64}@\S{1,255}|https?:\/\/\S{1,2048})/g;
+/**
+ * Characters that render as nothing: zero-width joiners and non-joiners, invisible operators (U+2061-U+2064), variation selectors,
+ * tag characters and every other default-ignorable or format character. Inside a word one would cut it in two ("chan<U+200D>ged") or,
+ * being a letter, join onto it, and hide it from the word lists below; the person who pays sees the word whole.
+ */
+const IGNORABLE = /[\p{Default_Ignorable_Code_Point}\p{Cf}]/gu;
+/** Hangul fillers (after NFKC, U+3164 and U+FFA0 are U+1160): ignorable, but drawn as a blank by most fonts. */
+const BLANK_FILLER = /[\u115F\u1160\u3164\uFFA0]/;
+const BLANK_FILLERS = new RegExp(BLANK_FILLER.source, "g");
+/** Cyrillic and Greek letters drawn like Latin ones ("b<U+0430>nk" with a Cyrillic a), upper and lower case. */
+const LOOKALIKES: ReadonlyMap<string, string> = new Map(
+  [
+    // Cyrillic, upper then lower case.
+    "\u0410A \u0412B \u0415E \u041AK \u041CM \u041DH \u041EO \u0420P \u0421C \u0422T \u0423Y \u0425X \u0405S \u0406I \u0408J \u04BAH \u04AEY",
+    "\u051AQ \u051CW \u04C0I \u0430a \u0435e \u043Ak \u043Eo \u0440p \u0441c \u0443y \u0445x \u0455s \u0456i \u0458j \u04BBh \u0501d \u051Bq",
+    "\u051Dw \u04CFl \u04AFy",
+    // Greek, upper then lower case.
+    "\u0391A \u0392B \u0395E \u0396Z \u0397H \u0399I \u039AK \u039CM \u039DN \u039FO \u03A1P \u03A4T \u03A5Y \u03A7X \u03B1a \u03B5e \u03B7n",
+    "\u03B9i \u03BAk \u03BDv \u03BFo \u03C1p \u03C4t \u03C5u \u03C7x \u03B3y \u03C9w",
+  ]
+    .join(" ")
+    .split(" ")
+    .map((pair): [string, string] => [pair[0]!, pair[1]!]),
+);
+const CYRILLIC_OR_GREEK = /[\p{Script=Cyrillic}\p{Script=Greek}]/u;
 
-function normalize(text: string): string {
+/**
+ * A word with a Cyrillic or Greek letter is read in Latin letters when every such letter in it is drawn like a Latin one ("ch<U+0430>nged"
+ * with a Cyrillic a is "changed"); a word with any other Cyrillic or Greek letter ("банк") is a word of that language and is left alone.
+ */
+function foldLookalikes(text: string): string {
+  return text.replace(/[\p{L}\p{N}]+/gu, (word) => {
+    if (!CYRILLIC_OR_GREEK.test(word)) return word;
+    let folded = "";
+    for (const char of word.normalize("NFD").replace(/\p{M}+/gu, "")) {
+      const latin = CYRILLIC_OR_GREEK.test(char) ? LOOKALIKES.get(char) : char;
+      if (latin === undefined) return word;
+      folded += latin;
+    }
+    return folded;
+  });
+}
+
+/** The text as the screen reads it. `filler` is what a Hangul filler is read as: nothing, or a space. */
+function normalize(text: string, filler = ""): string {
   let s = text.normalize("NFKC");
+  if (filler !== "") s = s.replace(BLANK_FILLERS, filler);
+  s = foldLookalikes(s.replace(IGNORABLE, ""));
   // Read before lower-casing, where case tells the shapes apart: an IBAN, a SWIFT or BIC label in capitals, and PIN.
   s = s.replace(IBAN_SHAPE, (match) => (match.replace(/ /g, "").length >= IBAN_MIN_LENGTH ? " iban " : match));
   s = s.replace(/\b(?:SWIFT|BIC)\b/g, " swiftbic ").replace(/\bPIN\b/g, " pincode ");
@@ -56,9 +112,32 @@ function normalize(text: string): string {
 
 /**
  * A word, or a sentence boundary: ., ! or ? before a space or the end, or a blank line. A single line break is not one (mail text
- * is wrapped), and neither is a semicolon, which joins two halves of one statement ("our old account is closed; the new IBAN is ...").
+ * is wrapped; but see `endRows`), and neither is a semicolon, which joins two halves of one statement ("our old account is closed;
+ * the new IBAN is ..."). A run of punctuation is matched only where it starts (the lookbehind): otherwise a run of 20 000 dots
+ * followed by a letter is read again from every position inside it, which is quadratic.
  */
-const TOKEN = /[\p{L}\p{N}]+|[.!?]+(?=\s|$)|\r?\n[ \t\r]*\n/gu;
+const TOKEN = /[\p{L}\p{N}]+|(?<![.!?])[.!?]+(?=\s|$)|\r?\n[ \t\r]*\n/gu;
+
+/** A row of a statement or of printed bank details: a short label, a colon, and a value of figures. */
+const MAX_LABEL = 60;
+const CURRENCY_CODES = /\b(?:eur|usd|gbp|aed|sar|qar|kwd|bhd|omr|egp|chf|jpy|cny|inr|aud|cad|nzd|sgd|hkd|sek|nok|dkk|pln|czk|huf|zar|try)\b/g;
+
+/** Whether a (normalised) line is a row such as "Amount due: £84.10" or "Account number: 12345678": a value with a digit and no word but a currency code. */
+function isValueRow(line: string): boolean {
+  const colon = line.indexOf(":");
+  if (colon <= 0 || colon > MAX_LABEL || !/\p{L}/u.test(line.slice(0, colon))) return false;
+  const value = line.slice(colon + 1).replace(CURRENCY_CODES, "");
+  return /\d/.test(value) && !/\p{L}/u.test(value);
+}
+
+/**
+ * The line break after a row of figures ends a sentence: an invoice is written row by row ("Previous account balance: £120.00",
+ * then "Payment received: £120.00"), and the next row, or the closing line, is not part of it. Only a row whose value is figures
+ * counts, so no wording that runs on to the next line ("our bank details have\nchanged") can be cut in two.
+ */
+function endRows(text: string): string {
+  return text.includes(":") ? text.split("\n").map((line) => (isValueRow(line) ? `${line}\n` : line)).join("\n") : text;
+}
 
 const MISSPELLED: ReadonlyMap<string, string> = new Map([
   ["acount", "account"],
@@ -67,11 +146,11 @@ const MISSPELLED: ReadonlyMap<string, string> = new Map([
   ["acc", "account"],
 ]);
 
-/** The sentences of a text, each as its normalised words. */
-function segmentsOf(text: string): string[][] {
+/** The sentences of a normalised text, each as its words. */
+function segmentsOf(normalized: string): string[][] {
   const segments: string[][] = [];
   let current: string[] = [];
-  for (const match of normalize(text).matchAll(TOKEN)) {
+  for (const match of endRows(normalized).matchAll(TOKEN)) {
     const token = match[0];
     if (/^[\p{L}\p{N}]/u.test(token)) {
       current.push(MISSPELLED.get(token) ?? token);
@@ -122,8 +201,12 @@ const CHANGE = words(
   "nieuw nieuwe gewijzigd gewijzigde wijziging veranderd aangepast gewisseld",
   "جديد الجديد جديدة الجديدة الجديده تغيير تغير بتغيير تحديث المحدث المحدثة تعديل",
 );
-/** Change words that only read as a change after the account: "the old account has been closed". */
-const CHANGE_AFTER = words("closed close closing suspended discontinued geschlossen ferme cerrada chiusa encerrada opgeheven");
+/** Change words that only read as a change after the account: "the old account has been closed", "our usual account is unavailable". */
+const CHANGE_AFTER = words(
+  "closed close closing suspended discontinued unavailable inaccessible frozen blocked audit audited investigation inactive deactivated terminated",
+  "cancelled canceled invalid hold restricted compromised locked",
+  "geschlossen gesperrt ferme bloque suspendu cerrada bloqueada suspendida chiusa bloccato sospeso encerrada opgeheven geblokkeerd",
+);
 
 /** Bank or payment details, whatever the language. A strong instrument counts on its own. */
 const STRONG_INSTRUMENTS = phrases(
@@ -147,7 +230,13 @@ const WEAK_INSTRUMENTS = phrases("account", "accounts", "details", "konto", "com
 /** "Bank" alone: an instrument ("we changed banks", "our new bank") except in these phrases. */
 const BANK_INSTRUMENTS = phrases("bank", "banks", "banque", "banco", "البنك", "بنك");
 const NOT_AFTER_BANK = words("transfer transfers holiday holidays charges charge fees fee statement statements");
-const NOT_AFTER_ACCOUNT = words("payable receivable department team manager dept portal page settings login password holder");
+const NOT_AFTER_ACCOUNT = words(
+  "payable receivable department team manager dept portal page settings login password holder",
+  // "Previous account balance", "your updated account summary": a statement of the account, not where money goes.
+  "balance balances summary statement statements overview activity history status",
+);
+/** "Account" or "details" after these is the reader's own, or not about where money goes: "your account", "order details have been updated". */
+const NOT_BEFORE_WEAK = words("your order orders invoice delivery shipping contact booking reservation login personal profile event product project tracking customer subscription");
 
 /** What makes a sentence about paying, which a weak instrument needs. */
 const PAYMENT_CONTEXT = words(
@@ -171,6 +260,7 @@ const BEFORE_FILLERS = words(
 /** Words allowed between the account and the change: "bank details have now changed", "Bankverbindung hat sich geändert". */
 const AFTER_FILLERS = words(
   "have has had been was were is are will be being now just recently also officially permanently since got gotten as today hereby all therefore",
+  "temporarily currently presently under on",
   "hat haben hatte sich wurde wurden ist sind wird werden nun jetzt ab sofort kurzlich",
   "ont a ete sont est va vont etre maintenant desormais recemment",
   "ha han habia sido es son fue fueron sera ahora recientemente se",
@@ -181,42 +271,79 @@ const AFTER_FILLERS = words(
 );
 const MAX_BEFORE = 3;
 const MAX_AFTER = 4;
+/** How many words of a bank's name may follow "with" after the account: "our account with Barclays Bank is under audit". */
+const MAX_NAME = 2;
 
 /** "From now on", "going forward" and the like: next to an account, they announce that payments go somewhere else. */
 const REDIRECTS = phrases(
   "from now on", "going forward", "henceforth", "with immediate effect", "effective immediately", "with effect from", "as of today", "as of now",
-  "from today", "in future", "in the future", "future payments", "future invoices", "future remittances", "future transfers", "all future",
-  "subsequent payments", "upcoming payments", "instead", "no longer",
+  "from today",
   "ab sofort", "kunftig", "kunftige", "zukunftig", "zukunftige", "desormais", "dorenavant", "a partir de maintenant", "a partir de ahora", "en adelante",
   "d ora in poi", "voortaan", "vanaf nu", "a partir de agora", "daqui em diante", "من الان", "اعتبارا من",
 );
 /** How close (in words) a redirect must be to the account it is about. */
 const REDIRECT_REACH = 12;
+/**
+ * Words that announce a redirect only when they govern where a payment goes: they open "pay to <account>" ("payments should now be
+ * made to the following account", "in future, please pay into account ...") or close it ("pay to account 12345678 instead").
+ * "Pay by bank transfer to account 12345678 or by card instead", "we no longer accept cheques" and "we look forward to working with
+ * you in the future" do not. "Now" and "no longer" only open one.
+ */
+const GOVERNED_REDIRECTS = phrases(
+  "now", "no longer", "instead", "in future", "in the future", "future payments", "future invoices", "future remittances", "future transfers", "all future",
+  "subsequent payments", "upcoming payments",
+);
+const OPENS_ONLY = words("now no");
+/** Words allowed between a governed redirect and the verb of paying: "now be made to", "in future, please pay into". */
+const LEAD_FILLERS = words("be please kindly should must will shall would can could all we you to the our any payments payment invoices invoice remittances transfers funds money");
+const MAX_LEAD = 4;
+/** What may stand between the account paid to and an "instead" that closes the sentence: the account's number and the rest of its details. */
+const TRAILERS = words("iban swiftbic swift bic sort code routing account number no below above here there details for as follows shown listed provided");
+const MAX_TRAILERS = 8;
+
+/** "Not the ones on file", "instead of our usual account", "rather than the account you hold": the account the sentence pays to replaces another. */
+const CONTRASTS = phrases("not", "instead of", "rather than");
+const CONTRAST_FILLERS = words("the our your those that this these to into in any");
+const USUAL = words("usual regular existing normal current old previous standard registered original former");
+const REFERENTS = words("one ones");
+const ON_FILE = phrases(
+  "on file", "on record", "on our file", "on our files", "on your file", "on your files", "on our records", "on your records", "in our records",
+  "in your records", "in your system", "on your system", "you have", "you hold", "we have", "we gave", "we sent", "held", "previously", "before",
+  "on the invoice", "on our invoices", "on previous invoices", "on earlier invoices", "registered",
+);
 
 /** "Pay to our new ... account", "remit to the updated ... details", "send all future payments to the new ... account". */
 const PAY_VERBS = words(
-  "pay paying remit remitting transfer wire send sending deposit direct route make payments payment",
+  "pay paying paid remit remitting remitted transfer transferred wire wired send sending sent deposit deposited direct directed route routed",
+  "make made use using go goes payments payment",
   "zahlen uberweisen payer virer pagar transferir pagare versare betalen overmaken ادفع تحويل الدفع",
 );
 const PAY_FILLERS = words(
-  "to into in onto all any future payments payment invoices invoice the our this that us funds money amount amounts due outstanding balance please kindly",
+  "to into in onto all any future payments payment invoices invoice the our this that these us funds money amount amounts due outstanding balance please kindly",
+  "following below",
   "auf an au sur sa nach en op naar al los las la el le les nos notre unsere unser nuestra nuestro",
 );
+/** "Send all future payments to account ...": paying future invoices to a named account is a redirect. */
+const FUTURE = words("future subsequent upcoming");
 const PAY_TARGETS = words(
   "new updated different changed alternative alternate revised nouveau nouvel nouvelle neue neuen neues neuer nuevo nueva nuovo nuova novo nova nieuwe الجديد الجديدة",
 );
-const MAX_PAY_GAP = 4;
+const MAX_PAY_GAP = 5;
 /** How far after "new" (or "updated", ...) the account must follow: "pay into our new Barclays account". "Pay the new invoice" is not a change of account. */
 const MAX_PAY_TARGET_GAP = 2;
 
 type Instrument = { length: number; weak: boolean };
+/** The length of the instrument that starts at an index and counts in the sentence (a weak one only in a sentence about paying), or 0. */
+type CountsAt = (index: number) => number;
 
 /** The instrument that starts at `index`, if any. A weak one still needs a sentence about paying. */
 function instrumentAt(tokens: readonly string[], index: number): Instrument | null {
   const strong = phraseAt(tokens, index, STRONG_INSTRUMENTS);
   if (strong > 0) return { length: strong, weak: false };
   if (phraseAt(tokens, index, BANK_INSTRUMENTS) > 0) return NOT_AFTER_BANK.has(tokens[index + 1] ?? "") ? null : { length: 1, weak: false };
-  if (phraseAt(tokens, index, WEAK_INSTRUMENTS) > 0) return NOT_AFTER_ACCOUNT.has(tokens[index + 1] ?? "") ? null : { length: 1, weak: true };
+  if (phraseAt(tokens, index, WEAK_INSTRUMENTS) > 0) {
+    return NOT_AFTER_ACCOUNT.has(tokens[index + 1] ?? "") || NOT_BEFORE_WEAK.has(tokens[index - 1] ?? "") ? null : { length: 1, weak: true };
+  }
   return null;
 }
 
@@ -227,16 +354,91 @@ function accountFollows(tokens: readonly string[], from: number): boolean {
 }
 
 /**
+ * The account money is sent to after a verb of paying at `index` ("pay into our account", "made to the following account"), through
+ * at most MAX_PAY_GAP small words: the index where it ends, or null. "changed" when the sentence announces it as new ("pay to our new
+ * ... account") or as the account for future payments ("send all future payments to account ...").
+ */
+function payeeAfter(tokens: readonly string[], index: number, countsAt: CountsAt): number | "changed" | null {
+  let future = false;
+  for (let next = index + 1; next <= index + 1 + MAX_PAY_GAP && next < tokens.length; next++) {
+    const word = tokens[next]!;
+    if (PAY_TARGETS.has(word) && accountFollows(tokens, next + 1)) return "changed";
+    const length = countsAt(next);
+    if (length > 0) return future ? "changed" : next + length;
+    if (FUTURE.has(word)) future = true;
+    if (!PAY_FILLERS.has(word)) return null;
+  }
+  return null;
+}
+
+/** After the account: a word of change, through at most MAX_AFTER auxiliaries and a bank's name ("details have now changed", "our account with Barclays is under audit"). */
+function changedAfter(tokens: readonly string[], end: number): boolean {
+  let next = end;
+  if (tokens[next] === "with" || tokens[next] === "at") {
+    next++;
+    for (let name = 0; name < MAX_NAME && next < tokens.length; name++, next++) {
+      const word = tokens[next]!;
+      if (AFTER_FILLERS.has(word) || CHANGE.has(word) || CHANGE_AFTER.has(word)) break;
+    }
+  }
+  for (const last = next + MAX_AFTER; next <= last && next < tokens.length; next++) {
+    const word = tokens[next]!;
+    if (CHANGE.has(word) || CHANGE_AFTER.has(word) || (word === "no" && tokens[next + 1] === "longer")) return true;
+    if (!AFTER_FILLERS.has(word)) return false;
+  }
+  return false;
+}
+
+/** Whether a governed redirect that ends at `from` opens a payment to an account ("now be made to the following account"), or says "we now bank with". */
+function opensPayee(tokens: readonly string[], from: number, countsAt: CountsAt): boolean {
+  for (let next = from; next <= from + MAX_LEAD && next < tokens.length; next++) {
+    const word = tokens[next]!;
+    if ((word === "bank" || word === "banking") && (tokens[next + 1] === "with" || tokens[next + 1] === "at")) return true;
+    if (PAY_VERBS.has(word) && payeeAfter(tokens, next, countsAt) !== null) return true;
+    if (!LEAD_FILLERS.has(word) && !PAY_VERBS.has(word)) return false;
+  }
+  return false;
+}
+
+/** Whether only the account's own details ("12345678", "sort code ...", "below") stand between the end of the account paid to and `index`. */
+function closesPayee(tokens: readonly string[], payeeEnd: number, index: number): boolean {
+  if (payeeEnd < 0 || payeeEnd > index || index - payeeEnd > MAX_TRAILERS) return false;
+  for (let next = payeeEnd; next < index; next++) if (!TRAILERS.has(tokens[next]!) && !/^\d+$/.test(tokens[next]!)) return false;
+  return true;
+}
+
+/**
+ * Whether what follows "not", "instead of" or "rather than" (at `from`) is the account the money used to go to: "our usual account",
+ * "the old one", "the account on file", or, after "pay to <account>", "the ones on file".
+ */
+function replacesUsual(tokens: readonly string[], from: number, afterPayee: boolean, countsAt: CountsAt): boolean {
+  let next = from;
+  while (next < from + MAX_BEFORE && CONTRAST_FILLERS.has(tokens[next] ?? "")) next++;
+  if (USUAL.has(tokens[next] ?? "")) return (afterPayee && REFERENTS.has(tokens[next + 1] ?? "")) || countsAt(next + 1) > 0;
+  const referent = countsAt(next) || (afterPayee && REFERENTS.has(tokens[next] ?? "") ? 1 : 0);
+  if (referent === 0) return false;
+  for (let after = next + referent; after <= next + referent + 2 && after < tokens.length; after++) if (phraseAt(tokens, after, ON_FILE) > 0) return true;
+  return false;
+}
+
+/**
  * Whether one sentence announces a change of where money goes: a change word before the account (with at most three small
- * words between), a change word after it (with at most four auxiliaries between), "pay to our new ...", or a redirect such as
- * "from now on" within a few words of an account.
+ * words between), a change word after it (with at most four auxiliaries between), "pay to our new ...", a redirect such as
+ * "from now on" within a few words of an account, "now", "instead" or "in future" governing a payment to an account, or an
+ * account paid to "not the ones on file".
  */
 function announcesPaymentChange(tokens: readonly string[]): boolean {
   const aboutPaying = tokens.some((token) => PAYMENT_CONTEXT.has(token));
   const counts = (instrument: Instrument | null): instrument is Instrument => instrument !== null && (!instrument.weak || aboutPaying);
+  const countsAt: CountsAt = (index) => {
+    const instrument = instrumentAt(tokens, index);
+    return counts(instrument) ? instrument.length : 0;
+  };
 
   let lastInstrumentEnd = -Infinity;
   let lastRedirectEnd = -Infinity;
+  /** Where the last account a verb of paying sends money to ends ("pay by bank transfer to account 12345678"), or -1. */
+  let payeeEnd = -1;
   for (let index = 0; index < tokens.length; index++) {
     const token = tokens[index]!;
 
@@ -248,20 +450,15 @@ function announcesPaymentChange(tokens: readonly string[]): boolean {
     }
 
     if (PAY_VERBS.has(token)) {
-      for (let next = index + 1; next <= index + 1 + MAX_PAY_GAP && next < tokens.length; next++) {
-        if (PAY_TARGETS.has(tokens[next]!) && accountFollows(tokens, next + 1)) return true;
-        if (!PAY_FILLERS.has(tokens[next]!)) break;
-      }
+      const payee = payeeAfter(tokens, index, countsAt);
+      if (payee === "changed") return true;
+      if (payee !== null) payeeEnd = payee;
     }
 
     const instrument = instrumentAt(tokens, index);
     if (counts(instrument)) {
       const end = index + instrument.length;
-      for (let next = end; next <= end + MAX_AFTER && next < tokens.length; next++) {
-        const word = tokens[next]!;
-        if (CHANGE.has(word) || CHANGE_AFTER.has(word) || (word === "no" && tokens[next + 1] === "longer")) return true;
-        if (!AFTER_FILLERS.has(word)) break;
-      }
+      if (changedAfter(tokens, end)) return true;
       if (index - lastRedirectEnd <= REDIRECT_REACH) return true;
       lastInstrumentEnd = end;
     }
@@ -271,6 +468,16 @@ function announcesPaymentChange(tokens: readonly string[]): boolean {
       if (index - lastInstrumentEnd <= REDIRECT_REACH) return true;
       lastRedirectEnd = index + redirect;
     }
+
+    const governed = phraseAt(tokens, index, GOVERNED_REDIRECTS);
+    if (governed > 0) {
+      if (opensPayee(tokens, index + governed, countsAt)) return true;
+      // "Instead of" names what is replaced ("payments to account 12345678 instead of cheques"): `replacesUsual` reads it.
+      if (!OPENS_ONLY.has(token) && tokens[index + governed] !== "of" && closesPayee(tokens, payeeEnd, index)) return true;
+    }
+
+    const contrast = phraseAt(tokens, index, CONTRASTS);
+    if (contrast > 0 && replacesUsual(tokens, index + contrast, payeeEnd >= 0 && payeeEnd <= index, countsAt)) return true;
   }
   return false;
 }
@@ -330,6 +537,7 @@ function negated(tokens: readonly string[], index: number): boolean {
 const CREDENTIAL_TEXT =
   /(?<![\p{L}\p{N}])(?:password|passcode|passwort|kennwort|mot de passe|contrasena|wachtwoord|senha|pincode|otp|verification code|security code|access code|one[- ]time (?:password|code|pin))[ \t]{0,3}(?:[:=]|is[ \t])[ \t]{0,3}\S/u;
 
-function carriesCredential(text: string): boolean {
-  return CREDENTIAL_TEXT.test(normalize(text));
+/** Whether a normalised text writes a credential out. */
+function carriesCredential(normalized: string): boolean {
+  return CREDENTIAL_TEXT.test(normalized);
 }

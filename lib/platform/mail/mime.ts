@@ -119,9 +119,11 @@ function unreadableMail(envelope: Pick<NormalizedMail, "rawSha256" | "rawSize" |
 // Sanitizing text
 
 const CONTROL_CHARS = /[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F-\u009F]/g;
-// Characters that render as nothing or reorder text: zero-width and soft-hyphen characters, bidirectional overrides and
-// isolates, and the Unicode tag block, which can smuggle invisible ASCII into text a model reads.
-const INVISIBLE_CHARS = /[\u{AD}\u{200B}\u{2060}\u{FEFF}\u{202A}-\u{202E}\u{2066}-\u{2069}\u{E0000}-\u{E007F}]/gu;
+// Characters that render as nothing or reorder text: zero-width and soft-hyphen characters, invisible operators (U+2061-U+2064)
+// and other format characters no text needs, bidirectional overrides and isolates, and the Unicode tag block, which can smuggle
+// invisible ASCII into text a model reads. The joiners (U+200C, U+200D) stay, since Persian and emoji need them; the safety screen
+// (lib/platform/safety.ts) drops them, and every other default-ignorable character, before it reads words.
+const INVISIBLE_CHARS = /[\u{AD}\u{200B}\u{2060}-\u{2064}\u{206A}-\u{206F}\u{17B4}\u{17B5}\u{FEFF}\u{202A}-\u{202E}\u{2066}-\u{2069}\u{1BCA0}-\u{1BCA3}\u{1D173}-\u{1D17A}\u{E0000}-\u{E007F}]/gu;
 
 /**
  * Multi-line text: LF newlines, no control or invisible characters, no trailing spaces, at most one blank line in a row.
