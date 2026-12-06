@@ -10,6 +10,7 @@ import PlatformNotice from "./PlatformNotice";
 import SkillsTab from "./SkillsTab";
 import SubagentsTab from "./SubagentsTab";
 import TodayCard from "./TodayCard";
+import UpdatesTab from "./UpdatesTab";
 import YouTab from "./YouTab";
 import { attentionActivityFilters, type ActivityFilters, type Attention } from "./format";
 import type { Catalog } from "./useAgentCatalog";
@@ -17,11 +18,11 @@ import type { WhatsAppRunSummary } from "@/lib/run-feed";
 import type { ProcedureSummary } from "@/lib/types";
 import styles from "./agent.module.css";
 
-export type AgentTab = "skills" | "subagents" | "connections" | "activity" | "you" | "memory";
+export type AgentTab = "skills" | "subagents" | "connections" | "activity" | "you" | "memory" | "updates";
 /** Where to open the home: a tab, and for the activity tab the filters to start with. */
 export type HomeTarget = { tab: AgentTab; activity?: Partial<ActivityFilters> };
 
-/** The signed-in home: "Your agent", its numbers, and the Skills, Subagents, Connections, Activity, You and Memory tabs. */
+/** The signed-in home: "Your agent", its numbers, and the Skills, Subagents, Connections, Activity, You, Memory and Updates tabs. */
 export default function AgentHome({
   catalog,
   onReloadCatalog,
@@ -61,6 +62,7 @@ export default function AgentHome({
     { id: "activity", label: "Activity" },
     { id: "you", label: "You" },
     { id: "memory", label: "Memory" },
+    { id: "updates", label: "Updates" },
   ];
 
   function attention(targetTab: Attention["target"], key: Attention["key"]) {
@@ -112,6 +114,7 @@ export default function AgentHome({
         {tab === "activity" && (unconfigured ? <PlatformNotice what="Activity" /> : <ActivityTab key={activity.key} skills={skillChoices} initialFilters={activity.filters} onChanged={onReloadCatalog} />)}
         {tab === "you" && (unconfigured ? <PlatformNotice what="Your profile" /> : <YouTab />)}
         {tab === "memory" && (unconfigured ? <PlatformNotice what="Memory" /> : <MemoryTab />)}
+        {tab === "updates" && (unconfigured ? <PlatformNotice what="Updates" /> : <UpdatesTab />)}
       </div>
     </div>
   );

@@ -13,11 +13,16 @@ import {
   type WhatsAppBackend,
   type WhatsAppIntent,
   type WhatsAppMessenger,
+  type WhatsAppNotice,
   type WhatsAppRun,
   type WhatsAppSkill,
 } from "./contracts";
 
 const WORKING_DELAY = 2500;
+/** How often the bot asks the app for the agent's own messages to its owners (docs/platform/PERSONAL_LAYER.md, PR D). */
+const NOTICE_POLL = 30_000;
+/** Most notices claimed at a time: each is held for two minutes while the bot sends it. */
+const NOTICE_BATCH = 10;
 const RUN_TIMEOUT = 20 * 60_000;
 const INPUT_TIMEOUT = 24 * 60 * 60_000;
 const HISTORY_LIMIT = 128;
@@ -97,13 +102,14 @@ function remember(state: ChatState, now: number, ...turns: ChatContext["history"
 }
 
 type Reaction = "👀" | "⏳" | "✅" | "⚠️" | "❓";
-type Options = { messenger: WhatsAppMessenger; stateDirectory?: string; pollIntervalMs?: number; workingDelayMs?: number };
+type Options = { messenger: WhatsAppMessenger; stateDirectory?: string; pollIntervalMs?: number; workingDelayMs?: number; noticePollMs?: number };
 
 export function createWhatsAppBot(backend: WhatsAppBackend, {
   messenger,
   stateDirectory = path.join(RUNS_DIR, ".whatsapp", "chats"),
   pollIntervalMs = 2000,
   workingDelayMs = WORKING_DELAY,
+  noticePollMs = NOTICE_POLL,
 }: Options) {
   const stateStore = chatStore(stateDirectory);
   const locks = new Map<string, Promise<unknown>>();
@@ -111,6 +117,8 @@ export function createWhatsAppBot(backend: WhatsAppBackend, {
   const reactions = new Map<string, { last?: Reaction; tail: Promise<void> }>();
   const working = new Set<string>();
   let pollTimer: ReturnType<typeof setInterval> | undefined;
+  let noticeTimer: ReturnType<typeof setInterval> | undefined;
+  let delivering = false;
   let scanning = false;
   const polling = new Set<string>();
   let closed = false;
@@ -268,16 +276,75 @@ export function createWhatsAppBot(backend: WhatsAppBackend, {
     void poll().catch(() => {});
   }
 
+  /**
+   * Tells the app that a claimed notice was never tried (the bot is closing), so it is offered again instead of becoming `unknown` when its
+   * hold runs out, which would mean "not confirmed" for a message that was never sent and is never sent.
+   */
+  async function unsent(notice: WhatsAppNotice) {
+    await backend.ackNotice(notice.id, { sent: false }).catch(() => {});
+  }
+
+  /**
+   * Sends one notice (a digest or a reminder the agent decided to send its owner) to the owner's chat, answers the app, and keeps it in
+   * that chat's short history so the model knows what it said when the owner replies. Serialised with the chat's own turns. It is sent
+   * once: a send that fails after the connection looked up is not told to the app, so the app's hold on the notice runs out and it
+   * becomes unknown (never sent again). Only a send that provably never left (the connection was down) is reported as not sent.
+   */
+  async function deliverNotice(notice: WhatsAppNotice) {
+    if (!VALID_PHONE.test(notice.phone)) return;
+    await serial(notice.phone, async () => {
+      if (closed) return unsent(notice);
+      const target: MessageTarget = { jid: `${notice.phone.slice(1)}@s.whatsapp.net`, id: notice.id, unsolicited: true };
+      const text = limit(notice.text, REPLY_LIMIT);
+      let providerId: string | undefined;
+      try {
+        providerId = await messenger.reply(target, text, deliveryId(target, "notice"));
+      } catch {
+        if (messenger.ready?.() === false) await backend.ackNotice(notice.id, { sent: false }).catch(() => {});
+        return;
+      }
+      await backend.ackNotice(notice.id, { sent: true, ...(providerId === undefined ? {} : { providerId }) }).catch(() => {});
+      try {
+        const state = await stateStore.read(notice.phone);
+        await stateStore.save(state, remember(state, Date.now(), { role: "assistant", text }));
+      } catch {
+        // The notice is sent and answered; only the note of it in the chat's history is lost.
+      }
+    });
+  }
+
+  /** Asks the app for notices to send and sends them, one batch at a time. Does nothing while the connection is down: a claimed notice is held for two minutes. */
+  async function pollNotices() {
+    if (delivering || closed || messenger.ready?.() === false) return;
+    delivering = true;
+    try {
+      for (const notice of await backend.claimNotices(NOTICE_BATCH)) {
+        if (closed) await unsent(notice);
+        else await deliverNotice(notice).catch(() => {});
+      }
+    } finally {
+      delivering = false;
+    }
+  }
+
+  function wakeNotices() {
+    void pollNotices().catch(() => {});
+  }
+
   function resume() {
     if (closed) return;
     pollTimer ??= setInterval(wake, pollIntervalMs);
     pollTimer.unref?.();
+    noticeTimer ??= setInterval(wakeNotices, noticePollMs);
+    noticeTimer.unref?.();
     wake();
+    wakeNotices();
   }
 
   async function close() {
     closed = true;
     clearInterval(pollTimer);
+    clearInterval(noticeTimer);
     for (const timer of timers.values()) clearTimeout(timer);
     timers.clear();
     if (locks.size) {

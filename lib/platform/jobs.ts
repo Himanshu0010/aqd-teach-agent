@@ -208,6 +208,23 @@ export async function failJob(db: Queryable, lease: JobLease, input: FailJobInpu
   return rows[0]?.status ?? null;
 }
 
+/**
+ * Hands a leased job back to the queue, due at `runAfter`, without counting the lease as an attempt. For work that is not
+ * ready yet and is not failing (an occurrence held until quiet hours end, an email notice held by the outbound stop): a
+ * retry through `failJob` would spend attempts on what is only waiting, and a few of them would fail the job for good. False
+ * when the lease was lost, in which case nothing changes. The caller then returns `done`: its `completeJob` finds the lease
+ * gone and leaves the job queued.
+ */
+export async function deferJob(db: Queryable, lease: JobLease, runAfter: Date): Promise<boolean> {
+  if (Number.isNaN(runAfter.getTime())) throw new RangeError("runAfter must be a valid date.");
+  const { rowCount } = await db.query(
+    `update jobs set status = 'queued', run_after = $4, attempts = greatest(attempts - 1, 0), lease_owner = null, lease_until = null, updated_at = now()
+     where id = $1 and status = 'leased' and lease_owner = $2 and attempts = $3`,
+    [lease.id, lease.leaseOwner, lease.attempts, runAfter],
+  );
+  return rowCount === 1;
+}
+
 export type CancelJobsFilter = { kind?: JobKind; refId?: string; agentId?: string; jobIds?: readonly string[] };
 
 /**
