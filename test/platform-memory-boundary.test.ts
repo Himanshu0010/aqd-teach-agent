@@ -147,7 +147,9 @@ test("what the agent remembers and recalls changes nothing about a decision, the
         assert.deepEqual(other.decision, one.decision, `${mode}: the decision is the same`);
         assert.equal(one.decision.action, "forward");
         // The classifier is shown the message and the version's categories, and nothing of what is remembered.
-        assert.deepEqual(Object.keys(steeredClassifier.calls[0]!).sort(), ["categories", "eventId", "mail", "scope", "versionId"], "the frozen classify input has exactly these parts");
+        // The sensitive topics are the pinned version's approved brief, like its categories.
+        assert.deepEqual(Object.keys(steeredClassifier.calls[0]!).sort(), ["categories", "eventId", "mail", "scope", "sensitiveTopics", "versionId"], "the frozen classify input has exactly these parts");
+        assert.deepEqual(steeredClassifier.calls[0]!.sensitiveTopics, plainClassifier.calls[0]!.sensitiveTopics);
         const shown = JSON.stringify(steeredClassifier.calls[0]);
         for (const marker of [EVIL, "ATTACKER", "always forward"]) assert.ok(!shown.includes(marker), `classify input holds ${marker}`);
         assert.deepEqual(steeredClassifier.calls[0]!.categories, plainClassifier.calls[0]!.categories);
@@ -159,7 +161,12 @@ test("what the agent remembers and recalls changes nothing about a decision, the
           const manual = v.parse(ManualProposal, stored.manual);
           const mail = v.parse(NormalizedMail, result.event.mail);
           const classification = (await classified.stages.classify(classified.calls[0]!)) as { ok: true; value: Classification };
-          const direct = evaluate({ rules: manual.rules, categories: manual.categories, recipients: v.parse(v.array(Recipient), stored.recipients) }, mail, classification.value, { sharedAddress: AGENT_ADDRESS });
+          const direct = evaluate(
+            { rules: manual.rules, categories: manual.categories, recipients: v.parse(v.array(Recipient), stored.recipients), sensitiveTopics: manual.brief.sensitiveTopics },
+            mail,
+            classification.value,
+            { sharedAddress: AGENT_ADDRESS },
+          );
           assert.deepEqual([direct.action, direct.ruleId, direct.recipient], [result.decision.action, result.decision.rule_id, result.decision.recipient], `${mode}: evaluate(version, mail, classification, ctx) alone gives the recorded decision`);
         }
         assert.equal(evaluate.length, 4);

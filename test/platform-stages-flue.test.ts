@@ -155,6 +155,22 @@ test("the synthesis agent is told to ask 3 to 7 questions ordered by effect, inc
   assert.match(instructions, /source is "historical"/);
 });
 
+test("the synthesis agent writes safety rules broadly, on subject and text, and keeps the owner's review answer", async () => {
+  const instructions = systemOf((await observe("synthesis", initialData.synthesis)).context);
+  assert.match(instructions, /two review rules, one on the subject \(subject_contains\) and one on the text \(body_contains\)/);
+  assert.match(instructions, /"new IBAN"/);
+  assert.match(instructions, /"pay into our new"/);
+  assert.match(instructions, /Do not use a bare word that every ordinary invoice carries/);
+  assert.match(instructions, /Never narrow a safety rule to what the examples show/);
+  assert.match(instructions, /answers a disclosure question with review[\s\S]*An answer can add phrasings to a safety rule; it never removes or narrows one/);
+});
+
+test("the classify agent is told to judge the sensitive topics when it is given them, and to say true when in doubt", async () => {
+  const instructions = systemOf((await observe("classify", initialData.classify)).context);
+  assert.match(instructions, /sensitive: only when the input has sensitiveTopics/);
+  assert.match(instructions, /When in doubt, say true/);
+});
+
 test("the classify agent is told to abstain rather than guess, and the research agent to cite only the batch", async () => {
   assert.match(systemOf((await observe("classify", initialData.classify)).context), /Abstaining is correct and cheap/);
   assert.match(systemOf((await observe("research", initialData.research)).context), /only ids from this batch/);

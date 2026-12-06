@@ -181,6 +181,12 @@ export const ClassifyInput = v.object({
   mail: NormalizedMail,
   /** The pinned version's categories. The result may only name these ids. */
   categories: v.pipe(v.array(Category), v.minLength(1), v.maxLength(20)),
+  /**
+   * The sensitive topics of the version's brief, when the version has a classifier and its brief names some (policy.ts,
+   * `screensSensitiveTopics`): the result then also says whether the message touches one (`sensitive`), and a forward it flags
+   * is held for review. Absent otherwise.
+   */
+  sensitiveTopics: v.optional(v.pipe(v.array(text(200)), v.maxLength(20))),
 });
 export type ClassifyInput = v.InferOutput<typeof ClassifyInput>;
 export type ClassifyOutput = Classification;

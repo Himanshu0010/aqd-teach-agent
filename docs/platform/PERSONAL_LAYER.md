@@ -34,7 +34,7 @@ The loop from the product discussion does not change: narrate, research, one bat
 These keep the personal layer inside what the owner signed. Every PR's tests prove the ones it touches.
 
 1. **Memory never decides mail.**
-   - An approved, digest-bound version and the deterministic engine (`policy-v1`) are the only things that decide what happens to an email.
+   - An approved, digest-bound version and the deterministic engine (`policy.ts`, `EVALUATOR_VERSION`) are the only things that decide what happens to an email.
    - Memory, profile, summaries and skill recall are never inputs of the classify stage or of `evaluate()`, and never change an approved version.
    - They inform only what the agent proposes, which the owner still reviews and signs, and what the agent says to the owner.
 2. **Memory comes only from the owner's own words.** Memory is written from two sources only:

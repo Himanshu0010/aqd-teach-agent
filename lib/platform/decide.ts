@@ -16,7 +16,7 @@ import {
 import { inTransaction, type Queryable } from "./db";
 import { buildForwardPayload, effectKey, forwardPayloadHash } from "./forward-payload";
 import { enqueueJob, type Job } from "./jobs";
-import { evaluate, needsClassification, type PolicyVersion } from "./policy";
+import { evaluate, needsClassification, screensSensitiveTopics, type PolicyVersion } from "./policy";
 import type { PlatformStages } from "./stage-io";
 
 /** The reasons a live forward is turned into a review, after `live_check:`. */
@@ -94,13 +94,15 @@ export async function handleMailDecide(db: Queryable, job: DecideJob, deps: Deci
   let classification: Classification | null = null;
   let attemptId: string | null = null;
   if (needsClassification(version.policy, event.mail, policyContext)) {
-    const result = await classify(deps.stages, event, job, version.categories);
+    const result = await classify(deps.stages, event, job, version);
     if (!result.ok && RETRY_STAGE_REASONS.has(result.reason)) return "retry";
     classification = result.ok ? result.value : null;
     attemptId = result.attemptId ?? null;
   }
   const stageAttemptId = attemptId === null ? null : await existingAttempt(db, event.agentId, attemptId);
 
+  // The policy's last step screens every would-be forward, shadow and live alike, whatever the version's rules say: a message that
+  // announces changed bank or payment details or asks for a credential is recorded as a review with `safety:<signal>`.
   const decision = evaluate(version.policy, event.mail, classification, policyContext);
   await record(db, event, decision, { classification, stageAttemptId }, deps.sharedAddress);
   return "done";
@@ -152,20 +154,21 @@ async function loadVersion(db: Queryable, event: PinnedEvent): Promise<VersionCo
   const recipients = v.safeParse(v.array(Recipient), rows[0]?.recipients);
   if (!manual.success || !recipients.success) throw new Error("The pinned skill version cannot be read.");
   return {
-    policy: { rules: manual.output.rules, categories: manual.output.categories, recipients: recipients.output },
+    policy: { rules: manual.output.rules, categories: manual.output.categories, recipients: recipients.output, sensitiveTopics: manual.output.brief.sensitiveTopics },
     categories: manual.output.categories,
   };
 }
 
 /** The classifier's answer. A throwing stage counts as a failed one: the decision then falls back to review. */
-async function classify(stages: DecideDeps["stages"], event: PinnedEvent, job: DecideJob, categories: Category[]) {
+async function classify(stages: DecideDeps["stages"], event: PinnedEvent, job: DecideJob, version: VersionContents) {
   try {
     return await stages.classify({
       scope: { agentId: event.agentId, skillId: event.skillId, jobId: job.id },
       eventId: event.id,
       versionId: event.versionId,
       mail: event.mail,
-      categories,
+      categories: version.categories,
+      ...(screensSensitiveTopics(version.policy) ? { sensitiveTopics: [...(version.policy.sensitiveTopics ?? [])] } : {}),
     });
   } catch {
     return { ok: false as const, reason: "model_error" as const, detail: "The classify stage threw.", attemptId: undefined };

@@ -384,13 +384,18 @@ export type ManualProposal = v.InferOutput<typeof ManualProposal>;
 // ---------------------------------------------------------------------------------------------------------------
 // Runtime results: classification and decision
 
-/** The classifier's structured result. Category ids must come from the pinned version only (checked by the stage). */
+/**
+ * The classifier's structured result. Category ids must come from the pinned version only (checked by the stage). `sensitive`
+ * is its judgment of whether the message touches one of the brief's sensitive topics, given only when it was asked (the version
+ * screens sensitive topics, see `screensSensitiveTopics` in policy.ts) and independent of `abstain`, which is about categories.
+ */
 export const Classification = v.pipe(
   v.object({
     categories: uniqueList(KebabId, 10),
     observations: v.pipe(v.array(text(1, 200)), v.maxLength(10)),
     abstain: v.boolean(),
     reason: text(1, 300),
+    sensitive: v.optional(v.boolean()),
   }),
   v.check((classification) => !classification.abstain || classification.categories.length === 0, "An abstaining classification lists no categories."),
 );

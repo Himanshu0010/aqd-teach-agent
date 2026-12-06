@@ -12,7 +12,7 @@ import { Classification, isUuid, ManualProposal, type Decision, type ObservedBas
 import { inTransaction, type Queryable } from "./db";
 import { digestOf } from "./digest";
 import { holdoutItems, toNormalizedMail, type EvidenceRef } from "./evidence";
-import { evaluate, needsClassification, type PolicyContext, type PolicyVersion } from "./policy";
+import { evaluate, needsClassification, screensSensitiveTopics, type PolicyContext, type PolicyVersion } from "./policy";
 import type { ClassifyInput, PlatformStages } from "./stage-io";
 
 const DEFAULT_CLASSIFY_CONCURRENCY = 4;
@@ -111,7 +111,7 @@ async function resolveSubject(db: Queryable, agentId: string, subject: ReplaySub
       id: subject.runId,
       skillId: run.skill_id,
       sourceId: run.source_id,
-      policy: { rules: proposal.output.rules, categories: proposal.output.categories, recipients },
+      policy: { rules: proposal.output.rules, categories: proposal.output.categories, recipients, sensitiveTopics: proposal.output.brief.sensitiveTopics },
     };
   }
   if (!isUuid(subject.versionId)) throw new ReplayError("Skill version not found.");
@@ -131,7 +131,7 @@ async function resolveSubject(db: Queryable, agentId: string, subject: ReplaySub
     id: subject.versionId,
     skillId: version.skill_id,
     sourceId: version.source_id,
-    policy: { rules: manual.output.rules, categories: manual.output.categories, recipients: version.recipients },
+    policy: { rules: manual.output.rules, categories: manual.output.categories, recipients: version.recipients, sensitiveTopics: manual.output.brief.sensitiveTopics },
   };
 }
 
@@ -223,6 +223,7 @@ function classifyInput(input: FreshSimulationInput, subject: Subject, ref: Evide
     versionId: subject.id,
     mail,
     categories: [...subject.policy.categories],
+    ...(screensSensitiveTopics(subject.policy) ? { sensitiveTopics: [...(subject.policy.sensitiveTopics ?? [])] } : {}),
   };
 }
 

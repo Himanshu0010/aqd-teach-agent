@@ -309,6 +309,7 @@ const classifySpec: StageSpec<ClassifyInput, Classification> = {
       malformed: input.mail.malformed,
     },
     categories: input.categories.map(({ id, description }) => ({ id, description })),
+    ...(input.sensitiveTopics === undefined ? {} : { sensitiveTopics: input.sensitiveTopics }),
   }),
   problem: classificationProblem,
 };

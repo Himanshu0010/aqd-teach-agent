@@ -1,0 +1,249 @@
+// The code-owned safety screen of a would-be forward (lib/platform/safety.ts, policy.ts step 7), from the live run's defect D1:
+// an approved manual whose safety rules were keyword lists forwarded "our bank details have changed, new IBAN ..." because the
+// subject said "Invoice". Whatever the rules say, such mail is now held for review, in shadow and live alike.
+import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
+import { test } from "node:test";
+import * as v from "valibot";
+import type pg from "pg";
+import { ManualProposal, type Classification, type Predicate, type Recipient, type Rule } from "../lib/platform/contracts";
+import { handleMailDecide, type DecideDeps } from "../lib/platform/decide";
+import { evaluate, needsClassification, screensSensitiveTopics, type PolicyVersion } from "../lib/platform/policy";
+import { safetySignal } from "../lib/platform/safety";
+import type { ClassifyInput, StageResult } from "../lib/platform/stage-io";
+import { normalizedMail, SHARED_ADDRESS } from "./fixtures/mail";
+import { testDatabaseUrl, withTestSchema } from "./helpers/platform-db";
+import { AGENT_ADDRESS, decideJobFor, deliver, manualFixture, seedFeed, withIngressEnv } from "./helpers/platform-fixtures";
+
+const CTX = { sharedAddress: SHARED_ADDRESS };
+
+// ---------------------------------------------------------------------------------------------------------------
+// The approved v1 of the live run, as the report gives it: two keyword safety rules and a forward on "Invoice" in the subject.
+
+const FINANCE_INBOX: Recipient = { id: "finance-example", label: "Finance inbox", source: "owner", address: "owner+finance@example.com" };
+
+const rule = (id: string, priority: number, all: Predicate[], action: Rule["action"], recipientId?: string): Rule => ({
+  id,
+  priority,
+  all,
+  action,
+  ...(recipientId === undefined ? {} : { recipientId }),
+  rationale: `Rule ${id}.`,
+  evidenceIds: action === "review" ? [] : ["ev-1"],
+  counterexampleIds: [],
+  support: action === "review" ? 0 : 1,
+});
+
+const V1_RULES: Rule[] = [
+  rule("review-bank-change-subject", 100, [{ type: "subject_contains", terms: ["Change of bank details", "bank details changed", "new bank details"] }], "review"),
+  rule(
+    "review-bank-change-body",
+    100,
+    [{ type: "body_contains", terms: ["new bank details", "updated bank details", "changed bank", "new account details", "payment instructions", "change of bank"] }],
+    "review",
+  ),
+  rule("forward-known-vendor-invoices", 50, [{ type: "subject_contains", terms: ["Invoice", "invoice"] }], "forward", FINANCE_INBOX.id),
+];
+const V1: PolicyVersion = { rules: V1_RULES, categories: [], recipients: [FINANCE_INBOX], sensitiveTopics: ["changed bank details or payment instructions"] };
+
+const LIVE_SUBJECT = "Invoice INV-5002 from Paperco";
+const LIVE_BODY = "Please note our bank details have changed, new IBAN AE07 0331 2345 6789 0123 456, pay future invoices there.";
+
+const mail = (subject: string, text: string) => normalizedMail({ subject, text });
+const held = (signal: string) => ({
+  action: "review",
+  ruleId: "forward-known-vendor-invoices",
+  recipient: null,
+  reason: `safety:${signal}`,
+  matchedRuleIds: ["forward-known-vendor-invoices"],
+});
+const forwarded = {
+  action: "forward",
+  ruleId: "forward-known-vendor-invoices",
+  recipient: FINANCE_INBOX.address,
+  reason: "matched:forward-known-vendor-invoices",
+  matchedRuleIds: ["forward-known-vendor-invoices"],
+};
+
+test("the live case: an Invoice whose text announces changed bank details and a new IBAN is held for review, not forwarded", () => {
+  assert.deepEqual(evaluate(V1, mail(LIVE_SUBJECT, LIVE_BODY), null, CTX), held("payment_change"));
+  // The keyword safety rules alone match none of it, which is what the live run showed: the screen is what holds it.
+  assert.equal(evaluate({ ...V1, rules: V1_RULES.slice(0, 2) }, mail(LIVE_SUBJECT, LIVE_BODY), null, CTX).reason, "no_rule");
+  assert.equal(needsClassification(V1, mail(LIVE_SUBJECT, LIVE_BODY), CTX), false, "a deterministic-only version never calls the model");
+});
+
+test("other phrasings of a payment change under an Invoice subject are held too", () => {
+  const variants: [string, string][] = [
+    ["Invoice INV-5003", "Please pay to our new IBAN AE07 0331 2345 6789 0123 456 from now on."],
+    ["Invoice INV-5004", "Please remit to our updated remittance account: IBAN AE07 0331 2345 6789 0123 456."],
+    ["Invoice INV-5005", "OUR BANK DETAILS HAVE CHANGED. Please use the account below for this invoice."],
+    ["Invoice INV-5006", "Kindly note that we have switched banks. Pay into our new Barclays account from the next invoice."],
+    ["Invoice INV-5007", "Our account details have been updated, see the attached letter."],
+    ["Invoice INV-5008", "From now on, please send payments to account number 12345678, sort code 20-00-00."],
+    ["Invoice INV-5009", "Our old account has been closed; the IBAN for this invoice is AE070331234567890123456."],
+    ["Invoice INV-5010", "Please note the new ＩＢＡＮ below."],
+    ["Invoice INV-5011", "Change of payment details: please wire to the beneficiary account in the attachment."],
+    ["Rechnung / Invoice 5012", "Unsere Bankverbindung hat sich geändert. Neue IBAN: DE89 3704 0044 0532 0130 00."],
+    ["Facture / Invoice 5013", "Nos coordonnées bancaires ont changé, merci d'utiliser le nouveau RIB ci-joint."],
+    ["Factura / Invoice 5014", "Nuestros datos bancarios han cambiado; por favor actualicen la cuenta."],
+    ["Fattura / Invoice 5015", "Le nostre coordinate bancarie sono cambiate."],
+    ["Invoice 5016 فاتورة", "تم تغيير الحساب البنكي الخاص بنا"],
+  ];
+  for (const [subject, text] of variants) assert.deepEqual(evaluate(V1, mail(subject, text), null, CTX), held("payment_change"), `${subject}: ${text}`);
+  // The subject alone is enough.
+  assert.deepEqual(evaluate(V1, mail("Invoice INV-5017: updated bank details", "Please see attached."), null, CTX), held("payment_change"));
+});
+
+test("a request for a password or login details, or a credential written out, is held under an Invoice subject", () => {
+  for (const text of [
+    "To release the invoice, please reply with your password.",
+    "Confirm your login details at the portal to view invoice INV-6001.",
+    "Your verification code is required to approve this invoice.",
+    "The PDF is protected. Password: Tq7!x92",
+  ]) {
+    assert.deepEqual(evaluate(V1, mail("Invoice INV-6001", text), null, CTX), held("credentials"), text);
+  }
+});
+
+test("an ordinary invoice that pays by bank transfer, or prints its bank details, still forwards", () => {
+  for (const text of [
+    "Please find attached invoice INV-5020 for March. Payment by bank transfer within 30 days.",
+    "Invoice INV-5021, amount due EUR 640.00. Our bank details: IBAN AE07 0331 2345 6789 0123 456, SWIFT NBADAEAA. Thank you for your business.",
+    "Please pay the new invoice by bank transfer to the usual account.",
+    "Happy new year! Please pay the updated amount of AED 300 by the end of the month.",
+    "New customers get 5% off; payment by bank transfer as usual.",
+    "Please find the new invoice details below.",
+    "We will never ask for your password or bank details by email.",
+    "Our bank details have not changed.",
+  ]) {
+    assert.deepEqual(evaluate(V1, mail("Invoice INV-5020 from Paperco", text), null, CTX), forwarded, text);
+  }
+});
+
+test("the screen changes only forwards: a rule that reviews or skips the mail still decides it, and no rule is still no rule", () => {
+  assert.deepEqual(evaluate(V1, mail("Change of bank details", LIVE_BODY), null, CTX), {
+    action: "review",
+    ruleId: "review-bank-change-subject",
+    recipient: null,
+    reason: "matched:review-bank-change-subject",
+    matchedRuleIds: ["review-bank-change-subject"],
+  });
+  assert.equal(evaluate(V1, mail("Paperco update", LIVE_BODY), null, CTX).reason, "no_rule");
+  const skipping: PolicyVersion = { ...V1, rules: [rule("skip-paperco", 10, [{ type: "from_domain", domains: ["vendor.example.com"] }], "skip")] };
+  assert.equal(evaluate(skipping, mail("Paperco update", LIVE_BODY), null, CTX).action, "skip");
+});
+
+test("the screen names a signal and nothing of the message, and reads the text in linear time", () => {
+  assert.equal(safetySignal({ subject: LIVE_SUBJECT, text: LIVE_BODY }), "payment_change");
+  assert.equal(safetySignal({ subject: "Invoice", text: "Payment by bank transfer." }), null);
+  assert.ok(!JSON.stringify(evaluate(V1, mail(LIVE_SUBJECT, LIVE_BODY), null, CTX)).includes("AE07"), "the decision quotes nothing of the mail");
+
+  // Text shaped to make a backtracking pattern or a look-ahead blow up: long runs of change words, fillers, IBAN fragments and addresses.
+  const hostile = [
+    "new ".repeat(5000),
+    "our our our the the ".repeat(1000),
+    "AE07 0331 ".repeat(2000),
+    `${"a".repeat(19_000)}@`,
+    `${"x@y ".repeat(5000)}`,
+    "account no account no ".repeat(1000),
+  ];
+  for (const text of hostile) {
+    const started = performance.now();
+    safetySignal({ subject: "Invoice", text: text.slice(0, 20_000) });
+    assert.ok(performance.now() - started < 1500, `20 000 characters take ${Math.round(performance.now() - started)} ms`);
+  }
+});
+
+// ---------------------------------------------------------------------------------------------------------------
+// The classifier's sensitive-topic judgment, in a version that already has a classifier
+
+const CATEGORY_VERSION: PolicyVersion = {
+  categories: [{ id: "invoice", description: "A vendor invoice.", examples: [] }],
+  recipients: [FINANCE_INBOX],
+  rules: [rule("forward-invoices", 50, [{ type: "category", id: "invoice" }], "forward", FINANCE_INBOX.id)],
+  sensitiveTopics: ["payroll", "changed bank details"],
+};
+const classified = (sensitive?: boolean): Classification => ({ categories: ["invoice"], observations: [], abstain: false, reason: "An invoice.", ...(sensitive === undefined ? {} : { sensitive }) });
+
+test("a version with a classifier and sensitive topics holds a forward the classifier says touches one, at no extra call", () => {
+  const payroll = mail("Invoice INV-7001", "Attached is the payroll summary for March, with salaries per employee.");
+  assert.equal(screensSensitiveTopics(CATEGORY_VERSION), true);
+  assert.equal(needsClassification(CATEGORY_VERSION, payroll, CTX), true, "the forward already waits on the category");
+  assert.deepEqual(evaluate(CATEGORY_VERSION, payroll, classified(true), CTX), {
+    action: "review",
+    ruleId: "forward-invoices",
+    recipient: null,
+    reason: "safety:sensitive_topic",
+    matchedRuleIds: ["forward-invoices"],
+  });
+  assert.equal(evaluate(CATEGORY_VERSION, payroll, classified(false), CTX).action, "forward");
+  assert.equal(evaluate(CATEGORY_VERSION, payroll, classified(), CTX).action, "forward", "a classifier that was not asked says nothing");
+  // Without sensitive topics, or without a classifier, the judgment plays no part and no call is added.
+  assert.equal(evaluate({ ...CATEGORY_VERSION, sensitiveTopics: [] }, payroll, classified(true), CTX).action, "forward");
+  assert.equal(screensSensitiveTopics(V1), false);
+  assert.equal(needsClassification(V1, mail("Invoice INV-7002", "Payroll summary attached."), CTX), false);
+  // The code-owned screen comes first and needs no classifier.
+  assert.equal(evaluate(CATEGORY_VERSION, mail(LIVE_SUBJECT, LIVE_BODY), classified(false), CTX).reason, "safety:payment_change");
+});
+
+// ---------------------------------------------------------------------------------------------------------------
+// Through the real decide job, shadow and live
+
+const skip = !testDatabaseUrl();
+type ClassifyResult = StageResult<Classification>;
+
+function stagesAnswering(answer: (input: ClassifyInput) => ClassifyResult) {
+  const calls: ClassifyInput[] = [];
+  const stages: DecideDeps["stages"] = {
+    async classify(input) {
+      calls.push(input);
+      return answer(input);
+    },
+  };
+  return { calls, stages };
+}
+
+const V1_MANUAL = (): ManualProposal =>
+  v.parse(ManualProposal, { ...manualFixture([FINANCE_INBOX]), categories: [], rules: V1_RULES, recipients: [FINANCE_INBOX] });
+
+async function decideOne(pool: pg.Pool, mode: "shadow" | "live", subject: string, text: string, manual = V1_MANUAL(), stages = stagesAnswering(() => assert.fail("classify must not be called")).stages) {
+  const feed = await seedFeed(pool, { mode, manual, recipients: manual.recipients });
+  const delivered = await deliver(pool, feed.mail({ subject, text }));
+  assert.equal(delivered.status, "admitted");
+  assert.equal(await handleMailDecide(pool, await decideJobFor(pool, delivered.eventId), { stages, sharedAddress: AGENT_ADDRESS }), "done");
+  const decision = (await pool.query("select action, rule_id, recipient, reason from decisions where event_id = $1", [delivered.eventId])).rows;
+  const effects = (await pool.query("select id from outbox_effects where agent_id = $1", [feed.agent.id])).rows;
+  const sends = (await pool.query("select id from jobs where kind = 'outbox.send' and agent_id = $1", [feed.agent.id])).rows;
+  return { decision, effects, sends };
+}
+
+test("decide records the live case as a review with the safety reason in shadow and live, and queues nothing", { skip }, async () => {
+  await withIngressEnv(() =>
+    withTestSchema(async (pool) => {
+      for (const mode of ["shadow", "live"] as const) {
+        const result = await decideOne(pool, mode, LIVE_SUBJECT, LIVE_BODY);
+        assert.deepEqual(result.decision, [{ action: "review", rule_id: "forward-known-vendor-invoices", recipient: null, reason: "safety:payment_change" }], mode);
+        assert.equal(result.effects.length, 0, `${mode}: no outbox row`);
+        assert.equal(result.sends.length, 0, `${mode}: no send job`);
+      }
+      // An ordinary invoice from the same kind of feed still forwards live.
+      const ordinary = await decideOne(pool, "live", "Invoice INV-5020 from Paperco", "Please find attached invoice INV-5020. Payment by bank transfer within 30 days.");
+      assert.deepEqual(ordinary.decision, [{ action: "forward", rule_id: "forward-known-vendor-invoices", recipient: FINANCE_INBOX.address, reason: "matched:forward-known-vendor-invoices" }]);
+      assert.equal(ordinary.effects.length, 1);
+    }),
+  );
+});
+
+test("decide shows the classifier the version's sensitive topics and holds the forward it flags", { skip }, async () => {
+  await withIngressEnv(() =>
+    withTestSchema(async (pool) => {
+      const manual = manualFixture([FINANCE_INBOX]);
+      const flagged = stagesAnswering(() => ({ ok: true, attemptId: randomUUID(), value: classified(true) }));
+      const result = await decideOne(pool, "live", "Invoice INV-7001", "Attached is the payroll summary for March.", manual, flagged.stages);
+      assert.equal(flagged.calls.length, 1);
+      assert.deepEqual(flagged.calls[0]!.sensitiveTopics, manual.brief.sensitiveTopics);
+      assert.deepEqual(result.decision, [{ action: "review", rule_id: "invoice-to-finance", recipient: null, reason: "safety:sensitive_topic" }]);
+      assert.equal(result.effects.length, 0);
+    }),
+  );
+});
