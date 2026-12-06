@@ -71,7 +71,19 @@ status() {
   done
   printf '%-22s %s\n' health "$(curl -sS --max-time 5 "$HEALTH_URL" 2>&1 || true)"
   for unit in $UNITS; do
-    [ ! -d "$UNIT_DIR/$unit.service.d" ] || echo "NOTE: $UNIT_DIR/$unit.service.d overrides parts of $unit"
+    for file in "$UNIT_DIR/$unit.service.d"/*.conf; do
+      [ ! -f "$file" ] || echo "NOTE: $file overrides parts of $unit"
+    done
+  done
+  for file in "$STATE_DIR/legacy-dropins"/*.conf; do
+    [ -f "$file" ] || continue
+    # A rollback reaches the hand-deployed release only while it is the previous release with its units recorded.
+    if [ -d "$STATE_DIR/units/legacy" ] && [ -d "$PREV_DIR" ] && [ ! -e "$PREV_DIR/.deployed-source" ] && [ ! -L "$PREV_DIR/.deployed-source" ]; then
+      echo "NOTE: the hand-deployed release's drop-ins are set aside in $STATE_DIR/legacy-dropins (a rollback to it puts them back)"
+    else
+      echo "NOTE: the hand-deployed release's drop-ins in $STATE_DIR/legacy-dropins are kept for reference only: that release can no longer be rolled back to, so nothing puts them back (the next deploy moves them to legacy-dropins.retired-<time>)"
+    fi
+    break
   done
   missing=""
   for key in $REQUIRED_KEYS; do grep -q "^$key=..*" "$ENV_FILE" 2>/dev/null || missing="$missing $key"; done
@@ -89,10 +101,20 @@ status() {
 }
 
 # journalctl for the units, plain lines (-o cat; --short adds time and unit), kept to lines with the trace id when one
-# is given, and made readable by `platform:ops logs` (JSON lines on stdin) when the release has it.
+# is given, and made readable by `platform:ops logs` (JSON lines on stdin) when the release has it. A level (the lowest
+# shown) and json (one JSON object per line) go to that reader, so they need it: plain lines and a release with it.
 logs() {
-  which=$1 since=$2 trace=$3 follow=$4 format=$5
+  which=$1 since=$2 trace=$3 follow=$4 format=$5 level=${6:-} json=${7:-}
   case $since in '' | *[!A-Za-z0-9:\ +-]*) die "--since takes a time such as 30m, 2h, 1d or '2026-12-06 10:00'" ;; esac
+  case $level in '' | debug | info | warn | warning | error) ;; *) die "--level is debug, info, warn or error" ;; esac
+  if [ -n "$level$json" ]; then
+    [ "$format" = cat ] || die "--level and --json read the structured lines through platform:ops logs; leave out --short and --raw"
+    has_platform_ops || die "--level and --json need platform:ops logs, which the deployed release ($(release_of "$APP_DIR")) does not have; leave them out"
+  fi
+  # The reader drops every line that is not a JSON record when a level is set, and cloudflared writes none.
+  case $level:$which in
+    ?*:tunnel | ?*:teach-tunnel | ?*:aqd-teach-tunnel) die "--level keeps only the structured log lines, and the tunnel (cloudflared) writes none; leave it out" ;;
+  esac
   case $since in [0-9]*[smhdw] | [0-9]*min) since="-$since" ;; esac
   output="cat"
   [ "$format" != short ] || output=short-iso
@@ -109,7 +131,10 @@ logs() {
 
 pretty() {
   if [ "$1" = cat ] && [ "$format" != raw ] && has_platform_ops; then
-    app_npm run -s platform:ops -- logs
+    set -- logs
+    [ -z "$level" ] || set -- "$@" --level "$level"
+    [ -z "$json" ] || set -- "$@" --json
+    app_npm run -s platform:ops -- "$@"
   else
     cat
   fi

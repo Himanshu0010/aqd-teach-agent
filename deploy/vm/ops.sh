@@ -2,7 +2,7 @@
 # Operate aqd-teach-agent on its VM from the operator's machine (docs/platform/DEPLOY.md, "Operating it"):
 #
 #   deploy/vm/ops.sh status                       units, deployed commit, /api/health, env names missing, platform:ops status
-#   deploy/vm/ops.sh logs [app|worker|whatsapp|tunnel|all] [--since 30m] [--trace <id>] [-f] [--short|--raw]
+#   deploy/vm/ops.sh logs [app|worker|whatsapp|tunnel|all] [--since 30m] [--trace <id>] [--level warn] [--json] [-f] [--short|--raw]
 #   deploy/vm/ops.sh ops <args...>                npm run platform:ops -- <args> on the VM (status, trace <id>, agents, ...)
 #   deploy/vm/ops.sh psql                         interactive psql on aqd_platform as aqd-teach
 #   deploy/vm/ops.sh psql [--write] -c <sql>      one statement, read-only unless --write
@@ -18,13 +18,13 @@
 #
 # The VM side is remote-ops.sh, sent over SSH's stdin to `sudo sh -s` with the arguments quoted for that shell, so no
 # argument is interpreted twice and no value (set-env) appears on a command line on either machine. SSH reaches the VM
-# only from the operator's IP. Override the target with AQD_VM, AQD_VM_ZONE and AQD_VM_PROJECT.
+# only from the operator's IP, through gcloud or, with AQD_VM_SSH_HOST set, plain ssh (vm-ssh.sh). Override the target
+# with AQD_VM, AQD_VM_ZONE and AQD_VM_PROJECT.
 set -eu
-VM=${AQD_VM:-aqd-teach-agent}
-ZONE=${AQD_VM_ZONE:-asia-south1-a}
-PROJECT=${AQD_VM_PROJECT:-suomotu}
 HERE=$(cd "$(dirname "$0")" && pwd)
 REMOTE=$HERE/remote-ops.sh
+# shellcheck source=vm-ssh.sh source-path=SCRIPTDIR
+. "$HERE/vm-ssh.sh"
 # Ends the here-document that carries a set-env value. '#' is never in a value, so no value can end it early.
 VALUE_END='AQD#END#OF#VALUE'
 
@@ -32,8 +32,6 @@ usage() {
   sed -n 's/^#   deploy\/vm\/ops.sh /  ops.sh /p' "$0" >&2
   exit 2
 }
-
-vm() { gcloud compute ssh "$VM" --zone="$ZONE" --project="$PROJECT" --quiet "$@"; }
 
 # One argument, quoted for the remote sh.
 quote() { printf "'%s'" "$(printf '%s' "$1" | sed "s/'/'\\\\''/g")"; }
@@ -45,7 +43,7 @@ remote() {
     printf '\nmain'
     for arg in "$@"; do printf ' %s' "$(quote "$arg")"; done
     printf '\n'
-  } | vm --command='sudo sh -s'
+  } | vm_run 'sudo sh -s'
 }
 
 unit_arg() {
@@ -71,20 +69,45 @@ case $command in
     ;;
 
   logs)
-    which=all since=30m trace="" follow="" format=cat
+    which=all since=30m trace="" follow="" format=cat level="" json=""
     while [ $# -gt 0 ]; do
       case $1 in
         --since) [ $# -ge 2 ] || usage; since=$2; shift 2 ;;
         --since=*) since=${1#--since=}; shift ;;
         --trace) [ $# -ge 2 ] || usage; trace=$2; shift 2 ;;
         --trace=*) trace=${1#--trace=}; shift ;;
+        --level) [ $# -ge 2 ] || usage; level=$2; shift 2 ;;
+        --level=*) level=${1#--level=}; shift ;;
+        --json) json=1; shift ;;
         -f | --follow) follow=1; shift ;;
         --short) format=short; shift ;;
         --raw) format=raw; shift ;;
         *) unit_arg "$1" || usage; which=$1; shift ;;
       esac
     done
-    remote logs "$which" "$since" "$trace" "$follow" "$format"
+    case $level in '' | debug | info | warn | warning | error) ;; *)
+      echo "--level is debug, info, warn or error (the lowest level shown)" >&2
+      exit 2
+      ;;
+    esac
+    # Both are the VM-side reader's (platform:ops logs), which --short and --raw leave out.
+    if [ -n "$level$json" ] && [ "$format" != cat ]; then
+      echo "--level and --json read the structured lines through platform:ops logs; leave out --short and --raw" >&2
+      exit 2
+    fi
+    # A level keeps only the processes' JSON records: the reader drops every other line, which it cannot match.
+    if [ -n "$level" ]; then
+      case $which in
+        tunnel | aqd-teach-tunnel)
+          echo "--level keeps only the structured log lines, and the tunnel (cloudflared) writes none; read its lines with: ops.sh logs tunnel" >&2
+          exit 2
+          ;;
+        all) left_out="the tunnel's lines, Node's own warnings and crash stack traces" ;;
+        *) left_out="Node's own warnings and crash stack traces" ;;
+      esac
+      echo "NOTE: --level shows only the structured log lines; $left_out are left out (ops.sh logs $which without --level, or with --raw, shows them)" >&2
+    fi
+    remote logs "$which" "$since" "$trace" "$follow" "$format" "$level" "$json"
     ;;
 
   ops)
@@ -99,7 +122,7 @@ case $command in
   psql)
     if [ $# -eq 0 ]; then
       # A terminal: the command is fixed, so the only quoting is this line's.
-      vm --command='cd / && sudo -u aqd-teach psql -X -h /var/run/postgresql -d aqd_platform' -- -t
+      vm_run 'cd / && sudo -u aqd-teach psql -X -h /var/run/postgresql -d aqd_platform' -t
     else
       remote psql "$@"
     fi
@@ -141,7 +164,7 @@ case $command in
     {
       cat "$REMOTE"
       printf '\nmain set-env %s <<'"'"'%s'"'"'\n%s\n%s\n' "$(quote "$1")" "$VALUE_END" "$value" "$VALUE_END"
-    } | vm --command='sudo sh -s'
+    } | vm_run 'sudo sh -s'
     ;;
 
   unset-env)
@@ -163,7 +186,7 @@ case $command in
     ;;
 
   ssh)
-    vm "$@"
+    vm_shell "$@"
     ;;
 
   *) usage ;;
