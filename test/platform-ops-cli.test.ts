@@ -1,0 +1,252 @@
+// `npm run platform:ops` (scripts/platform-ops.ts): argument parsing, the human tables, the logs reader (lib/log-view.ts), reading a deployed
+// instance with --url, and the commands run end to end against a seeded schema.
+import assert from "node:assert/strict";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { Readable } from "node:stream";
+import { test } from "node:test";
+import { newTraceId } from "../lib/log";
+import { matchesLogFilter, parseLogLine, parseSince, renderLogLine } from "../lib/log-view";
+import type { OpsStatus } from "../lib/platform/ops";
+import { duration, formatStatus, parseOpsArgs, runOps, table, USAGE, when, type OpsCommand } from "../scripts/platform-ops";
+import { testDatabaseUrl, withTestSchema } from "./helpers/platform-db";
+import { seedJob, seedMailStory } from "./helpers/platform-ops";
+import { seedLiveSkill } from "./platform-outbox-fixtures";
+
+const skip = !testDatabaseUrl();
+const NOW = new Date("2026-12-06T10:00:00.000Z");
+const JOB = "3f2a9c1e-1111-4222-8333-444455556666";
+
+// ---------------------------------------------------------------------------------------------------------------
+// Arguments
+
+test("parseOpsArgs reads every command and its options", () => {
+  const cases: [string[], OpsCommand][] = [
+    [[], { name: "help" }],
+    [["--help"], { name: "help" }],
+    [["status"], { name: "status", json: false }],
+    [["status", "--json"], { name: "status", json: true }],
+    [["status", "--url", "https://agent.example.com/anything"], { name: "status", json: false, url: "https://agent.example.com" }],
+    [["trace", "abc123", "--json"], { name: "trace", id: "abc123", json: true }],
+    [["agents"], { name: "agents", json: false }],
+    [["agent", JOB, "--url", "http://127.0.0.1:4310"], { name: "agent", id: JOB, json: false, url: "http://127.0.0.1:4310" }],
+    [["jobs", "--status", "dead", "--kind", "mail.decide", "--agent", JOB.toUpperCase(), "--limit", "20"], { name: "jobs", filter: { status: "dead", kind: "mail.decide", agentId: JOB, limit: 20 }, json: false }],
+    [["jobs"], { name: "jobs", filter: {}, json: false }],
+    [["retry", JOB], { name: "retry", jobId: JOB, json: false }],
+    [["schedule-now", JOB, "--json"], { name: "schedule-now", scheduleId: JOB, json: true }],
+    [["logs", "--trace", "9b1c2d3e", "--service", "worker", "--level", "WARNING", "--since", "30m", "--file", "/tmp/x.log"], {
+      name: "logs", filter: { traceId: "9b1c2d3e", service: "worker", level: "warn", since: new Date(NOW.getTime() - 30 * 60_000) }, json: false, file: "/tmp/x.log",
+    }],
+    [["tail", "--level", "error", "--json"], { name: "tail", filter: { level: "error" }, json: true }],
+  ];
+  for (const [argv, expected] of cases) assert.deepEqual(parseOpsArgs(argv, NOW), expected, argv.join(" "));
+});
+
+test("parseOpsArgs refuses what it cannot run, saying what was wrong", () => {
+  const refusals: [string[], RegExp][] = [
+    [["frobnicate"], /Unknown command "frobnicate"/],
+    [["trace"], /exactly one id/],
+    [["trace", "a", "b"], /exactly one id/],
+    [["status", "extra"], /takes no argument/],
+    [["agents", "--url", "https://x.example.com"], /does not take --url/],
+    [["retry", JOB, "--url", "https://x.example.com"], /does not take --url/],
+    [["jobs", "--status", "running"], /--status must be one of/],
+    [["jobs", "--kind", "mail.send"], /--kind must be one of/],
+    [["jobs", "--agent", "bob"], /--agent must be an agent id/],
+    [["jobs", "--limit", "0"], /--limit must be a whole number/],
+    [["jobs", "--limit", "9999"], /--limit must be a whole number/],
+    [["jobs", "--limit"], /--limit needs a value/],
+    [["logs", "--level", "loud"], /--level must be one of/],
+    [["logs", "--since", "yesterday"], /--since must be an age/],
+    [["logs", "--trace", "has space"], /--trace must be a trace id/],
+    [["tail", "--file", "x.log"], /does not take --file/],
+    [["status", "--url", "http://agent.example.com"], /must be https/],
+    [["status", "--url", "https://user:pw@agent.example.com"], /must not carry credentials/],
+    [["status", "--url", "not a url"], /must be an origin/],
+  ];
+  for (const [argv, pattern] of refusals) assert.throws(() => parseOpsArgs(argv, NOW), pattern, argv.join(" "));
+});
+
+// ---------------------------------------------------------------------------------------------------------------
+// Formatting
+
+test("duration, when and table make compact aligned output", () => {
+  assert.deepEqual([duration(41), duration(3200), duration(42_000), duration(252_000), duration(7_500_000), duration(3 * 86_400_000 + 4 * 3_600_000), duration(-2000), duration(null)], ["41ms", "3.2s", "42s", "4m12s", "2h05m", "3d4h", "-2.0s", "-"]);
+  assert.equal(when("2026-12-06T10:04:05.120Z"), "12-06 10:04:05");
+  assert.equal(when(null), "-");
+  assert.equal(table(["KIND", "N", "NOTE"], [["mail.decide", 12, "a"], ["x", 3, null]]), "KIND         N   NOTE\nmail.decide  12  a\nx             3  -");
+});
+
+test("formatStatus prints the health line, the job table and one line per area", () => {
+  const status: OpsStatus = {
+    at: "2026-12-06T10:04:05.000Z",
+    health: { queued: 3, oldestQueuedAgeMs: 2000, unknownEffects: 0, unknownNotices: 0, failedJobs: 1, inFlight: 1, alerts: ["1 job(s) failed for good in the last 24 hours"] },
+    jobs: {
+      byKind: { "mail.decide": { queued: 1, done: 12, failed: 1 }, "outbox.send": { done: 4 } },
+      running: [{ id: JOB, kind: "mail.decide", agentId: JOB, attempt: 1, maxAttempts: 5, leaseOwner: "platform-worker:812:a1b2c3", ageMs: 4000, leaseExpiresInMs: 56_000, traceId: null }],
+      failed: [{ id: JOB, kind: "replay.fresh", agentId: JOB, state: "failed", attempts: 5, maxAttempts: 5, error: "DatabaseError 23505", at: "2026-12-06T09:30:00.000Z", traceId: null }],
+    },
+    effects: { sent: 4 },
+    notices: { sent: 10, queued: 1 },
+    schedules: { active: 12, paused: 1, due: 0, overdue: 0, overdueList: [] },
+    agents: 3,
+    skills: { byKind: { email_triage: 4 }, byState: { approved: 3, draft: 1 }, byMode: { live: 1, shadow: 2 } },
+    inbound: { lastReceivedAt: "2026-12-06T09:58:05.000Z", last24h: { admitted: 12, unassigned: 3 } },
+    migrations: { applied: [{ name: "007_trace_ids", appliedAt: "2026-12-05T00:00:00.000Z" }], pending: [] },
+  };
+  const text = formatStatus(status);
+  assert.match(text, /^Platform status, 2026-12-06 10:04:05 UTC$/m);
+  assert.match(text, /^Health {6}queued 3 · oldest due 2\.0s · in flight 1 · unknown sends 0 · unknown notices \(24h\) 0 · failed jobs \(24h\) 1$/m);
+  assert.match(text, /^KIND {9}QUEUED {2}LEASED {2}DONE {2}FAILED {2}CANCELLED$/m);
+  assert.match(text, /^mail\.decide {7}1 {7}0 {4}12 {7}1 {10}0$/m, "numbers right-aligned under their headers");
+  assert.match(text, /platform-worker:812:a1b2c3 {2}4\.0s {2}56s/);
+  assert.match(text, /replay\.fresh {2}failed {2}5\/5 +DatabaseError 23505 {2}12-06 09:30:00/);
+  assert.match(text, /^Inbound {5}last 12-06 09:58:05 UTC \(6m00s ago\); last 24 h: admitted 12 · unassigned 3$/m);
+  assert.match(text, /^Migrations {2}1 applied \(last 007_trace_ids\); pending none$/m);
+});
+
+// ---------------------------------------------------------------------------------------------------------------
+// Logs
+
+const line = (fields: Record<string, unknown>) => JSON.stringify({ ts: "2026-12-06T09:59:00.000Z", severity: "INFO", service: "worker", event: "job.settled", ...fields });
+
+test("the logs reader filters JSON log lines, prints them readably after redacting them again, and passes other lines through", () => {
+  const trace = newTraceId();
+  assert.deepEqual(parseLogLine("Dec 06 10:04:05 vm node[812]: " + line({ traceId: trace })), { ts: "2026-12-06T09:59:00.000Z", severity: "INFO", service: "worker", event: "job.settled", traceId: trace }, "a journald prefix is skipped");
+  assert.equal(parseLogLine("▲ Next.js 16.4.6"), null);
+  assert.equal(parseLogLine('{"not":"a log record"}'), null);
+
+  assert.equal(renderLogLine("plain text line", { level: "error" }), "plain text line", "a line that is not a log record passes through unchanged");
+  assert.equal(
+    renderLogLine(line({ traceId: trace, kind: "mail.decide", outcome: "done", durationMs: 41 }), {}),
+    `09:59:00.000 INFO    worker job.settled [${trace.slice(0, 8)}] kind=mail.decide outcome=done durationMs=41`,
+  );
+  const leaky = renderLogLine(line({ body: "the mail body", to: "bob@example.com", authorization: "Bearer abcdefghijklmnop" }), {}, { json: true })!;
+  assert.deepEqual(JSON.parse(leaky), { ts: "2026-12-06T09:59:00.000Z", severity: "INFO", service: "worker", event: "job.settled", to: "b…@example.com" });
+
+  const record = parseLogLine(line({ traceId: trace, severity: "WARNING" }))!;
+  assert.ok(matchesLogFilter(record, { traceId: trace.slice(0, 8) }), "a prefix of 8 matches");
+  assert.ok(!matchesLogFilter(record, { traceId: trace.slice(0, 7) }), "a shorter prefix does not");
+  assert.ok(matchesLogFilter(record, { level: "warn", service: "worker" }));
+  assert.ok(!matchesLogFilter(record, { level: "error" }));
+  assert.ok(!matchesLogFilter(record, { service: "app" }));
+  assert.ok(matchesLogFilter(record, { since: new Date("2026-12-06T09:58:00.000Z") }));
+  assert.ok(!matchesLogFilter(record, { since: new Date("2026-12-06T09:59:30.000Z") }));
+  assert.equal(renderLogLine(line({ service: "app" }), { service: "worker" }), null);
+
+  assert.deepEqual(parseSince("90s", NOW), new Date(NOW.getTime() - 90_000));
+  assert.deepEqual(parseSince("2h", NOW), new Date(NOW.getTime() - 7_200_000));
+  assert.deepEqual(parseSince("2026-12-06T08:00:00Z", NOW), new Date("2026-12-06T08:00:00Z"));
+  assert.equal(parseSince("soon", NOW), null);
+});
+
+test("logs reads a file or stdin and tail follows stdin, printing what passes the filters", async () => {
+  const trace = newTraceId();
+  const input = [line({ traceId: trace, event: "job.started" }), "not json", line({ traceId: newTraceId(), event: "job.started" }), line({ traceId: trace, event: "job.settled", severity: "WARNING" })].join("\n");
+  const run = async (command: OpsCommand, stdin?: string) => {
+    const out: string[] = [];
+    const code = await runOps(command, { write: (text) => out.push(text), ...(stdin === undefined ? {} : { stdin: Readable.from([stdin]) }) });
+    return { code, out };
+  };
+  const tailed = await run(parseOpsArgs(["tail", "--trace", trace]), input);
+  assert.equal(tailed.code, 0);
+  assert.deepEqual(tailed.out.map((text) => /^\S+ \S+ +\S+ (\S+)/.exec(text)?.[1] ?? text), ["job.started", "not json", "job.settled"]);
+
+  const dir = await mkdtemp(path.join(tmpdir(), "aqd-ops-logs-"));
+  try {
+    const file = path.join(dir, "worker.log");
+    await writeFile(file, input);
+    const filed = await run(parseOpsArgs(["logs", "--file", file, "--level", "warn", "--json"]));
+    assert.deepEqual(filed.out.map((text) => (text.startsWith("{") ? JSON.parse(text).event : text)), ["not json", "job.settled"]);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+  const missing = await run(parseOpsArgs(["logs", "--file", path.join(tmpdir(), `no-such-${newTraceId()}.log`)]));
+  assert.equal(missing.code, 2);
+  assert.match(missing.out.join("\n"), /cannot be read \(ENOENT\)/);
+  assert.deepEqual(await run({ name: "help" }), { code: 0, out: [USAGE] });
+});
+
+// ---------------------------------------------------------------------------------------------------------------
+// Reading a deployed instance
+
+test("--url reads status, trace and agent from the ops routes with the token from AQD_OPS_TOKEN, and says why when it cannot", async () => {
+  const token = "t".repeat(40);
+  const calls: { url: string; authorization: string | null }[] = [];
+  const answer = (status: number, body: unknown) => async (url: string | URL | Request, init?: RequestInit) => {
+    calls.push({ url: String(url), authorization: new Headers(init?.headers).get("authorization") });
+    return Response.json(body, { status });
+  };
+  const run = async (argv: string[], fetchImpl: typeof fetch, env: Record<string, string | undefined> = { AQD_OPS_TOKEN: token }) => {
+    const out: string[] = [];
+    const code = await runOps(parseOpsArgs(argv), { write: (text) => out.push(text), fetch: fetchImpl, env });
+    return { code, text: out.join("\n") };
+  };
+
+  const trace = { kind: "trace", query: "abc", matched: [], traceIds: ["abc"], entries: [{ at: "2026-12-06T09:59:00.000Z", source: "jobs", id: JOB, label: "mail.decide", status: "done", detail: "attempt 1/5 · to bob@example.com", traceId: "abc", agentId: JOB }], truncated: false };
+  const found = await run(["trace", "a b/c", "--url", "https://agent.example.com"], answer(200, trace) as typeof fetch);
+  assert.equal(found.code, 0);
+  assert.deepEqual(calls.at(-1), { url: "https://agent.example.com/api/ops/trace/a%20b%2Fc", authorization: `Bearer ${token}` });
+  assert.match(found.text, /mail\.decide {2}done +attempt 1\/5 · to b…@example\.com/, "what comes back is redacted again before it prints");
+  assert.ok(!found.text.includes(token), "the token is never printed");
+
+  const missing = await run(["trace", "zzz", "--url", "https://agent.example.com"], answer(404, { error: "nothing_found" }) as typeof fetch);
+  assert.deepEqual(missing, { code: 1, text: "Nothing found for zzz." });
+  const off = await run(["status", "--url", "https://agent.example.com"], answer(404, { error: "not_found" }) as typeof fetch);
+  assert.equal(off.code, 1);
+  assert.match(off.text, /they are off on that instance/);
+  const refused = await run(["agent", JOB, "--url", "https://agent.example.com"], answer(401, { error: "unauthorized" }) as typeof fetch);
+  assert.equal(refused.code, 1);
+  assert.match(refused.text, /refused the token/);
+  const noToken = await run(["status", "--url", "https://agent.example.com"], answer(200, {}) as typeof fetch, {});
+  assert.equal(noToken.code, 2);
+  assert.match(noToken.text, /needs the instance's ops token in AQD_OPS_TOKEN/);
+});
+
+// ---------------------------------------------------------------------------------------------------------------
+// End to end against a schema
+
+test("runOps runs each database command against the platform database, prints tables or JSON, and exits 1 when refused or nothing is found", { skip }, async () => {
+  await withTestSchema(async (pool) => {
+    const seed = await seedLiveSkill(pool);
+    const trace = newTraceId();
+    const story = await seedMailStory(pool, seed, { traceId: trace, base: new Date(Date.now() - 60_000) });
+    const failed = await seedJob(pool, seed.agent.id, { status: "failed", attempts: 5, lastError: "ValiError" });
+    const run = async (argv: string[]) => {
+      const out: string[] = [];
+      const code = await runOps(parseOpsArgs(argv), { write: (text) => out.push(text), pool });
+      return { code, text: out.join("\n") };
+    };
+
+    const status = await run(["status"]);
+    assert.equal(status.code, 0);
+    assert.match(status.text, /^Failed or dead in the last 24 h \(1\)$/m);
+    assert.match(status.text, new RegExp(`${failed} {2}mail\\.decide {2}failed {2}5/5 +ValiError`));
+    const statusJson = JSON.parse((await run(["status", "--json"])).text);
+    assert.equal(statusJson.health.failedJobs, 1);
+
+    const timeline = await run(["trace", story.eventId]);
+    assert.equal(timeline.code, 0);
+    assert.match(timeline.text, new RegExp(`^Trace for ${story.eventId}: 8 row\\(s\\), trace ${trace}$`, "m"));
+    assert.match(timeline.text, new RegExp(`decisions +${story.decisionId} +${trace.slice(0, 8)} +decision +forward +mode live · rule invoice-to-finance · reason matched:invoice-to-finance · to f…@example\\.com`));
+    assert.deepEqual(JSON.parse((await run(["trace", trace, "--json"])).text).entries.length, 8);
+    assert.deepEqual(await run(["trace", "no-such-thing"]), { code: 1, text: "Nothing found for no-such-thing." });
+
+    assert.match((await run(["agents"])).text, new RegExp(`^${seed.agent.id} {2}${seed.agent.ownerId.slice(0, 8)}…`, "m"));
+    const agent = await run(["agent", seed.agent.id]);
+    assert.match(agent.text, /^Skills \(1\)$/m);
+    assert.match(agent.text, /email_triage {2}approved {2}live {2}\s*1/);
+    assert.deepEqual(await run(["agent", "nobody"]), { code: 1, text: "No agent has the id or owner id nobody." });
+    assert.match((await run(["jobs", "--status", "failed"])).text, new RegExp(`^${failed} {2}mail\\.decide {2}failed`, "m"));
+
+    const retried = await run(["retry", failed]);
+    assert.equal(retried.code, 0);
+    assert.match(retried.text, /^Re-queued mail\.decide job .* \(it was failed\): due now, attempt 6 of at most 6\. Audited as ops\.job_retry/);
+    const again = await run(["retry", failed, "--json"]);
+    assert.equal(again.code, 1);
+    assert.deepEqual(JSON.parse(again.text).error, "not_retryable");
+    assert.deepEqual(await run(["retry", story.sendJobId]), { code: 1, text: "Refused: A outbox.send job is not retried: a forward is never re-run from the ops tool; settle an unknown send from its effect (the owner's Activity tab, or resolveUnknownEffect)." });
+    assert.match((await run(["schedule-now", story.eventId])).text, /^Refused: No schedule has that id\.$/);
+  });
+});
