@@ -15,7 +15,7 @@ export default function SkillStepper({ steps, onChoose }: { steps: StepInfo[]; o
               <span className={styles.stepperLabel}>
                 {step.label}
                 <span className={styles.visuallyHidden}>
-                  {step.state === "done" ? ", done" : step.state === "current" ? ", current step" : step.state === "failed" ? ", needs attention" : ", not reached yet"}
+                  {step.state === "done" ? ", done" : step.state === "current" ? ", current step" : step.state === "failed" ? ", needs attention" : step.state === "available" ? ", can be done now" : ", not reached yet"}
                 </span>
               </span>
             </button>

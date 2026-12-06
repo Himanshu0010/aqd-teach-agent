@@ -6,7 +6,8 @@
 //
 // One `mail.decided` line per message, under the job's trace (docs/platform/ARCHITECTURE.md, "Logs and traces"): the event, skill,
 // version, mode, action, the rule or the reason code, the recipient's id in the version (never its address) and how long it took;
-// `outbox.effect_created` follows for a live forward. A run that finds the decision already made logs `mail.decide_skipped`.
+// `outbox.effect_created` follows for a live forward, and `mail.safety_held` for a forward the safety screen turned into a review (the
+// signal, and the rule that would have forwarded it). A run that finds the decision already made logs `mail.decide_skipped`.
 import * as v from "valibot";
 import { currentTraceId, log, withLogContext } from "../log";
 import {
@@ -21,7 +22,7 @@ import {
 import { inTransaction, type Queryable } from "./db";
 import { buildForwardPayload, effectKey, forwardPayloadHash } from "./forward-payload";
 import { enqueueJob, type Job } from "./jobs";
-import { evaluate, needsClassification, type PolicyVersion } from "./policy";
+import { evaluate, needsClassification, REASON_CODES, screensSensitiveTopics, type PolicyVersion } from "./policy";
 import type { PlatformStages } from "./stage-io";
 
 /** The reasons a live forward is turned into a review, after `live_check:`. */
@@ -107,7 +108,7 @@ export async function handleMailDecide(db: Queryable, job: DecideJob, deps: Deci
   let attemptId: string | null = null;
   let classifier: string = "not_needed";
   if (needsClassification(version.policy, event.mail, policyContext)) {
-    const result = await classify(deps.stages, event, job, version.categories);
+    const result = await classify(deps.stages, event, job, version);
     if (!result.ok && RETRY_STAGE_REASONS.has(result.reason)) {
       log.warn("mail.decide_deferred", { eventId: event.id, skillId: event.skillId, reason: result.reason, attemptId: result.attemptId ?? null });
       return "retry";
@@ -118,6 +119,8 @@ export async function handleMailDecide(db: Queryable, job: DecideJob, deps: Deci
   }
   const stageAttemptId = attemptId === null ? null : await existingAttempt(db, event.agentId, attemptId);
 
+  // The policy's last step screens every would-be forward, shadow and live alike, whatever the version's rules say: a message that
+  // announces changed bank or payment details or asks for a credential is recorded as a review with `safety:<signal>`.
   const decision = evaluate(version.policy, event.mail, classification, policyContext);
   const recorded = await record(db, event, decision, { classification, stageAttemptId }, deps.sharedAddress);
   if (recorded === null) {
@@ -125,6 +128,8 @@ export async function handleMailDecide(db: Queryable, job: DecideJob, deps: Deci
     return "done";
   }
   const reason = recorded.decision.reason;
+  const reasonCode = reason.split(":", 1)[0];
+  const reasonDetail = reason.includes(":") ? reason.slice(reason.indexOf(":") + 1) : null;
   log.info("mail.decided", {
     eventId: event.id,
     decisionId: recorded.decisionId,
@@ -134,9 +139,9 @@ export async function handleMailDecide(db: Queryable, job: DecideJob, deps: Deci
     mode: event.mode,
     action: recorded.decision.action,
     ruleId: recorded.decision.ruleId,
-    // The stable code before any detail (`matched`, `no_rule`, `live_check`, `loop`, ...); the detail is a rule or recipient id.
-    reason: reason.split(":", 1)[0],
-    reasonDetail: reason.includes(":") ? reason.slice(reason.indexOf(":") + 1) : null,
+    // The stable code before any detail (`matched`, `no_rule`, `live_check`, `safety`, ...); the detail is a rule id, a recipient id or a safety signal.
+    reason: reasonCode,
+    reasonDetail,
     recipientId: recipientIdOf(version.policy, decision),
     matchedRules: decision.matchedRuleIds.length,
     classifier,
@@ -144,14 +149,34 @@ export async function handleMailDecide(db: Queryable, job: DecideJob, deps: Deci
     effectId: recorded.effectId,
     durationMs: Math.round(performance.now() - started),
   });
+  if (reasonCode === REASON_CODES.safety) {
+    // A forward the safety screen held: an attack on the agent or mail the owner must see first. The signal is a code, the rule that would have
+    // forwarded the message and the recipient it names are ids of the version; nothing of the message, nor the words that set the screen off.
+    log.warn("mail.safety_held", {
+      eventId: event.id,
+      decisionId: recorded.decisionId,
+      skillId: event.skillId,
+      versionId: event.versionId,
+      mode: event.mode,
+      reason: reasonCode,
+      signal: reasonDetail,
+      screen: reasonDetail === "sensitive_topic" ? "classifier" : "code",
+      ruleId: recorded.decision.ruleId,
+      recipientId: ruleRecipientId(version.policy, recorded.decision.ruleId),
+    });
+  }
   return "done";
 }
 
 /** The id the version gives the recipient of a forward (`finance-team`), never the address: what a log line may name. */
 function recipientIdOf(policy: PolicyVersion, decision: Decision): string | null {
-  if (decision.ruleId === null || decision.recipient === null) return null;
-  const rule = policy.rules.find((candidate) => candidate.id === decision.ruleId);
-  return rule?.recipientId ?? null;
+  return decision.recipient === null ? null : ruleRecipientId(policy, decision.ruleId);
+}
+
+/** The recipient id a rule of the version names, if any: for a held forward, whom it would have gone to. */
+function ruleRecipientId(policy: PolicyVersion, ruleId: string | null): string | null {
+  if (ruleId === null) return null;
+  return policy.rules.find((candidate) => candidate.id === ruleId)?.recipientId ?? null;
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -200,20 +225,21 @@ async function loadVersion(db: Queryable, event: PinnedEvent): Promise<VersionCo
   const recipients = v.safeParse(v.array(Recipient), rows[0]?.recipients);
   if (!manual.success || !recipients.success) throw new Error("The pinned skill version cannot be read.");
   return {
-    policy: { rules: manual.output.rules, categories: manual.output.categories, recipients: recipients.output },
+    policy: { rules: manual.output.rules, categories: manual.output.categories, recipients: recipients.output, sensitiveTopics: manual.output.brief.sensitiveTopics },
     categories: manual.output.categories,
   };
 }
 
 /** The classifier's answer. A throwing stage counts as a failed one: the decision then falls back to review. */
-async function classify(stages: DecideDeps["stages"], event: PinnedEvent, job: DecideJob, categories: Category[]) {
+async function classify(stages: DecideDeps["stages"], event: PinnedEvent, job: DecideJob, version: VersionContents) {
   try {
     return await stages.classify({
       scope: { agentId: event.agentId, skillId: event.skillId, jobId: job.id },
       eventId: event.id,
       versionId: event.versionId,
       mail: event.mail,
-      categories,
+      categories: version.categories,
+      ...(screensSensitiveTopics(version.policy) ? { sensitiveTopics: [...(version.policy.sensitiveTopics ?? [])] } : {}),
     });
   } catch {
     return { ok: false as const, reason: "model_error" as const, detail: "The classify stage threw.", attemptId: undefined };

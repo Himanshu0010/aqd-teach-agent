@@ -4,7 +4,7 @@ import { useState } from "react";
 import { useAgentRequest } from "./api-context";
 import { skillPath } from "./client";
 import CopyButton from "./CopyButton";
-import { describeFeedScope, describeIdentity, formatDateTime, pollIntervalMs, relativeTime } from "./format";
+import { capturedMessageText, describeFeedScope, describeIdentity, formatDateTime, pollIntervalMs } from "./format";
 import { useAction } from "./hooks";
 import StatusChip from "./StatusChip";
 import type { BindingItem, EmailSkillDetail } from "@/lib/platform/views";
@@ -67,11 +67,13 @@ export default function FeedStep({ detail, reload }: { detail: EmailSkillDetail;
           <p className={styles.muted} role="status">Nothing has arrived yet. {refreshes ? "This list refreshes by itself." : "Choose Refresh to look again."}</p>
         ) : (
           <ul className={styles.feeds}>
-            {bindings.captured.map((message) => (
+            {bindings.captured.map((message) => {
+              const text = capturedMessageText(message);
+              return (
               <li key={message.eventId}>
                 <div>
-                  <strong>{describeIdentity(message.identity)}</strong>
-                  <span className={styles.muted}>From {message.from || "an unknown sender"} · {relativeTime(message.receivedAt)}</span>
+                  <strong>{text.title}</strong>
+                  {text.lines.map((line) => <span key={line} className={styles.muted}>{line}</span>)}
                   {message.enrollable && <span className={styles.muted}>If you connect it: {describeFeedScope(message.identity)}</span>}
                   {message.problem && <span className={styles.fieldError}>{message.problem}</span>}
                 </div>
@@ -79,7 +81,8 @@ export default function FeedStep({ detail, reload }: { detail: EmailSkillDetail;
                   {enroll.busy ? "Connecting…" : "Connect this feed"}
                 </button>
               </li>
-            ))}
+              );
+            })}
           </ul>
         )}
         {!bindings.groupFeeds && (

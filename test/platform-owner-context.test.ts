@@ -6,7 +6,7 @@ import { readFile } from "node:fs/promises";
 import { test } from "node:test";
 import type pg from "pg";
 import type { SkillRecall } from "../lib/platform/contracts";
-import { MAX_OWNER_CONTEXT_CHARS, MAX_RECALLED_SKILLS, ownerContext, OWNER_CONTEXT_HEADER, renderOwnerContext, type OwnerContext } from "../lib/platform/owner/context";
+import { CHAT_ONLY_PROFILE_KEYS, MAX_OWNER_CONTEXT_CHARS, MAX_RECALLED_SKILLS, ownerContext, OWNER_CONTEXT_HEADER, renderOwnerContext, type OwnerContext } from "../lib/platform/owner/context";
 import { testDatabaseUrl, withTestSchema } from "./helpers/platform-db";
 import { newAgent, seedApproved } from "./helpers/platform-fixtures";
 
@@ -82,6 +82,36 @@ test("each section is labelled, in order: profile, preferences, notes, earlier s
       "Summary of earlier conversations:\nWho: Sam runs finance.\nOpen threads: none.",
     ].join("\n\n"),
   );
+});
+
+test("the research stages are not told how the owner likes chat replies or what to call them; the WhatsApp chat is", () => {
+  // Live run: "Keep replies short and to the point (you told me before)" became an assumption of an email skill that never replies.
+  assert.deepEqual([...CHAT_ONLY_PROFILE_KEYS], ["address_as", "reply_style"]);
+  const context = empty({
+    profile: [
+      { key: "address_as", value: "Sam" },
+      { key: "organisation", value: "Acme" },
+      { key: "role", value: "CFO" },
+      { key: "timezone", value: "Asia/Dubai" },
+      { key: "language", value: "English" },
+      { key: "working_hours", value: "Sun to Thu, 9 to 6" },
+      { key: "reply_style", value: "Short, to the point" },
+    ],
+  });
+  for (const purpose of ["interpret", "synthesis"] as const) {
+    const text = renderOwnerContext(context, purpose);
+    assert.doesNotMatch(text, /reply_style|Short, to the point/, purpose);
+    assert.doesNotMatch(text, /address_as|Sam/, purpose);
+    assert.match(text, /Profile:\n- organisation: Acme\n- role: CFO\n- timezone: Asia\/Dubai\n- language: English\n- working_hours: Sun to Thu, 9 to 6$/m, purpose);
+  }
+  const chat = renderOwnerContext(context, "whatsapp");
+  assert.match(chat, /- address_as: Sam/);
+  assert.match(chat, /- reply_style: Short, to the point/);
+  // A profile of chat-only fields is nothing to tell research.
+  const chatOnly = empty({ profile: [{ key: "reply_style", value: "Short" }, { key: "address_as", value: "Sam" }] });
+  assert.equal(renderOwnerContext(chatOnly, "interpret"), "");
+  assert.equal(renderOwnerContext(chatOnly, "synthesis"), "");
+  assert.notEqual(renderOwnerContext(chatOnly, "whatsapp"), "");
 });
 
 test("a section with nothing in it is left out, and the summary is only for the WhatsApp chat", () => {

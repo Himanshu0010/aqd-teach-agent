@@ -13,6 +13,7 @@ import {
   classificationProblem,
   finalizeManual,
   findingsProblem,
+  goalAddresses,
   manualProblem,
   schemaProblem,
   settleFindings,
@@ -118,6 +119,39 @@ test("manualProblem accepts approved recipients exactly as given, and historical
   assert.match(manualProblem(input, withRecipients([unobserved]))!, /recipient "cfo" is neither an approved recipient nor a destination observed/);
   const claimedOwner = { id: "cfo", address: "finance@example.com", label: "CFO", source: "owner" };
   assert.match(manualProblem(input, withRecipients([claimedOwner]))!, /recipient "cfo" is neither an approved recipient/);
+});
+
+test("goalAddresses reads the addresses the owner typed in the goal and narration, whole and in lower case, and nothing else", () => {
+  assert.deepEqual([...goalAddresses(undefined)], []);
+  assert.deepEqual(
+    [...goalAddresses({ text: "Forward vendor invoices to Owner+Finance@Example.org. Bank changes come to me.", narration: "Copy audit@example.org (not cfo at example.org)." })],
+    ["owner+finance@example.org", "audit@example.org"],
+  );
+  assert.deepEqual([...goalAddresses({ text: "Send them to owner+finance@example (the finance alias)." })], [], "an address without its domain is not completed");
+});
+
+test("manualProblem accepts an owner destination only when the goal has its address word for word", () => {
+  const goal = { text: "Forward vendor invoices to owner+finance@example.org and send anything about bank details to me." };
+  const input = synthesisInput(scope, { recipients: [], goal });
+  const named = { id: "finance-inbox", address: "owner+finance@example.org", label: "Finance inbox", source: "owner" };
+  const historical = { id: "finance-history", address: "finance@example.com", label: "Finance", source: "historical" };
+  const forwardTo = (recipientId: string) => manual().rules.map((rule) => (rule.action === "forward" ? { ...rule, recipientId } : rule));
+  const withRecipients = (recipients: unknown[], recipientId = "finance-inbox") => manual({ recipients, rules: forwardTo(recipientId), questions: questionsFor(["invoice-to-finance"]) });
+
+  // The live case: the goal's own address next to the one the history shows, with the forward pointed at the goal's.
+  assert.equal(manualProblem(input, withRecipients([named, historical])), null);
+  assert.equal(manualProblem(input, withRecipients([named, historical], "finance-history")), null);
+
+  // Never invented, completed, shortened or taken from elsewhere.
+  for (const address of ["finance@example.org", "owner+finance@example.org.uk", "owner@example.org", "cfo@example.org"]) {
+    assert.match(manualProblem(input, withRecipients([{ ...named, address }]))!, /recipient "finance-inbox" is neither an approved recipient nor an address the owner wrote in the goal/, address);
+  }
+  // Without the goal, or with the address only in what the agent remembers about the owner, there is no owner destination.
+  assert.match(manualProblem(synthesisInput(scope, { recipients: [] }), withRecipients([named]))!, /an address the owner wrote in the goal/);
+  const remembered = synthesisInput(scope, { recipients: [], owner: "[11111111-1111-4111-8111-111111111111] Vendor invoices go to owner+finance@example.org." });
+  assert.match(manualProblem(remembered, withRecipients([named]))!, /an address the owner wrote in the goal/);
+  // A goal address is the owner's, never "historical": that claim is checked against the evidence and fails.
+  assert.match(manualProblem(input, withRecipients([{ ...named, source: "historical" }]))!, /neither an approved recipient nor a destination observed/);
 });
 
 test("manualProblem needs 3 to 7 questions on the first pass only", () => {

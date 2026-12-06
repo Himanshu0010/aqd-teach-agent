@@ -150,8 +150,10 @@ test("an activity item is plain JSON with the decision's sender and subject and 
     from: { address: "billing@vendor.example.com", name: "Billing" }, subject: "Invoice 1", effect: { id: randomUUID(), status: "sent" },
   };
   assert.deepEqual(activityItem(decision), { ...decision, at: at.toISOString() });
-  const research: ResearchActivity = { ...base, kind: "research", status: "failed", revision: 2, error: "The Gmail connection was revoked." };
+  const research: ResearchActivity = { ...base, kind: "research", status: "failed", revision: 2, error: "The Gmail connection was revoked.", approvedVersion: null };
   assert.deepEqual(activityItem(research), { ...research, at: at.toISOString() });
+  const approved: ResearchActivity = { ...research, status: "ready_for_review", error: null, approvedVersion: 3 };
+  assert.deepEqual(activityItem(approved), { ...approved, at: at.toISOString() }, "a run whose manual was approved carries its version");
   assert.equal(typeof activityItem(decision).at, "string");
   assert.equal(JSON.parse(JSON.stringify(activityItem(decision))).at, at.toISOString());
 });

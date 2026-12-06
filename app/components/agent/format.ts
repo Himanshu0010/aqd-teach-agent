@@ -24,12 +24,15 @@ import type {
   Weekday,
 } from "@/lib/platform/contracts";
 import type {
+  CapturedMessageView,
   ConnectionView,
   EmailSkillDetail,
   ForgetResponse,
+  ImportResultView,
   KnownDestination,
   OwnerSettingsView,
   ProfileFieldView,
+  ResearchItem,
   ResearchSourceView,
   ResearchView,
   SkillStage,
@@ -53,12 +56,23 @@ const AUTHORING_CHIP: Record<AuthoringState, Chip> = {
 };
 
 /**
- * The status chip of an email skill in a list. The five authoring states say where the skill is; a skill that is waiting
- * for its examples, or whose research failed or was cancelled, says so instead. Browser skills (no authoring state) get none.
+ * The status chip of an email skill in a list. The five authoring states say where the skill is; a skill whose goal is
+ * still being read, that is waiting for its examples, or whose research failed or was cancelled, says so instead (the
+ * authoring state is `researching` for all of a run's working steps). With the newest run (`research`, on the skill's own
+ * page), a manual being rewritten from the owner's answers says that rather than "Researching", and a rewrite that failed
+ * says that rather than "Research failed". Browser skills get none.
  */
-export function skillStatusChip(item: { authoringState: AuthoringState | null; stage: SkillStage | null }): Chip | null {
+export function skillStatusChip(item: {
+  authoringState: AuthoringState | null;
+  stage: SkillStage | null;
+  research?: Pick<ResearchView, "status" | "revision"> | null;
+}): Chip | null {
   if (item.authoringState === null) return null;
+  if (item.stage === "researching" && rewritingManual(item.research)) return { label: "Rewriting the manual", tone: "info" };
+  if (item.stage === "failed" && manualRewriteFailed(item.research)) return { label: "Rewriting the manual failed", tone: "bad" };
   switch (item.stage) {
+    case "interpreting":
+      return { label: "Reading your description", tone: "info" };
     case "failed":
       return { label: "Research failed", tone: "bad" };
     case "cancelled":
@@ -67,6 +81,49 @@ export function skillStatusChip(item: { authoringState: AuthoringState | null; s
       return { label: "Needs examples", tone: "warn" };
     default:
       return AUTHORING_CHIP[item.authoringState];
+  }
+}
+
+/**
+ * The newest run is writing a later revision of the manual, from answers the owner sent (or destinations they confirmed):
+ * the research and the questions are behind it. Revision 1 is the first manual, written straight after the research.
+ */
+export function rewritingManual(research: Partial<Pick<ResearchView, "status" | "revision">> | null | undefined): boolean {
+  return research?.status === "synthesizing" && (research.revision ?? 0) > 1;
+}
+
+/**
+ * The newest run failed after the owner sent answers: a later revision only comes from answers (or destinations), and what
+ * runs after them is writing the manual, so the research and the questions were done and the manual is what failed.
+ */
+export function manualRewriteFailed(research: Partial<Pick<ResearchView, "status" | "revision">> | null | undefined): boolean {
+  return research?.status === "failed" && (research.revision ?? 0) > 1;
+}
+
+/** The line under a skill page's title: where the skill is, with a manual being rewritten from answers said as such. */
+export function stageText(stage: SkillStage, research: Pick<ResearchView, "status" | "revision"> | null | undefined): string {
+  if (stage === "researching" && rewritingManual(research)) return "Rewriting the manual with your answers";
+  if (stage === "failed" && manualRewriteFailed(research)) return "Rewriting the manual with your answers failed";
+  return STAGE_TEXT[stage];
+}
+
+/** The first words of the page's notice about a failed run: the research, or the manual rewritten after the owner's answers. */
+export function runFailedText(research: Partial<Pick<ResearchView, "status" | "revision">> | null | undefined): string {
+  return manualRewriteFailed(research) ? "The manual was not rewritten with your answers" : "The research did not finish";
+}
+
+/** The page's button that stops the newest run, named for what the run is doing now, since research is only one step of it. */
+export function cancelRunLabel(status: ResearchStatus): string {
+  switch (status) {
+    case "queued":
+    case "interpreting":
+      return "Stop reading the description";
+    case "awaiting_scope":
+      return "Cancel this run";
+    case "synthesizing":
+      return "Stop writing the manual";
+    default:
+      return "Cancel research";
   }
 }
 
@@ -373,8 +430,12 @@ export function coverageItems(coverage: CoverageInput): { key: string; label: st
   return COVERAGE_TEXT.map(([key, label, hint]) => ({ key, label, hint, value: coverage[key] }));
 }
 
-/** Where a failed run stopped: reading the goal (0 = goal), choosing examples (1), or studying them (2). */
-function failedStepIndex(research: Pick<ResearchView, "brief" | "source"> | null): number {
+/**
+ * Where a failed run stopped: reading the goal (0 = goal), choosing examples (1), studying them (2), or rewriting the manual
+ * from the owner's answers (4 = manual, `manualRewriteFailed`), when the research and the questions were already behind it.
+ */
+function failedStepIndex(research: (Pick<ResearchView, "brief" | "source"> & Partial<Pick<ResearchView, "status" | "revision">>) | null): number {
+  if (manualRewriteFailed(research)) return STEP_ORDER.indexOf("manual");
   return research?.source ? 2 : research?.brief ? 1 : 0;
 }
 
@@ -382,7 +443,8 @@ function failedStepIndex(research: Pick<ResearchView, "brief" | "source"> | null
 // The guided flow
 
 export type StepId = "goal" | "examples" | "research" | "questions" | "manual" | "feed" | "run";
-export type StepState = "done" | "current" | "upcoming" | "failed";
+/** `available`: not the current step, but open to the owner now (after approval, the run step of a skill that is not running while no feed is connected). */
+export type StepState = "done" | "current" | "upcoming" | "failed" | "available";
 export type StepInfo = { id: StepId; label: string; state: StepState };
 
 export const STEP_ORDER: readonly StepId[] = ["goal", "examples", "research", "questions", "manual", "feed", "run"];
@@ -400,9 +462,15 @@ export const STEP_LABEL: Record<StepId, string> = {
 const OPERATING: readonly SkillStage[] = ["ready_to_start", "shadow", "live", "paused"];
 
 /**
- * The seven steps of an email skill and where the owner is in them. After the manual is approved the skill is operating:
- * connecting a feed and running are both open (a person may start in shadow before adding the address, or the other way
- * round), the feed step is done once a feed is enrolled, and the run step stays the current one.
+ * The seven steps of an email skill and where the owner is in them, with one current step at most. After the manual is
+ * approved the skill is operating: connecting a feed and running are both open (a person may start in shadow before adding
+ * the address, or the other way round). Until a feed is enrolled, connecting it is the current step and the run step is
+ * `available` while nothing runs (ready to start, or paused) and `done` once it runs in shadow or live; once a feed is
+ * enrolled, the feed step is done and the run step is the current one.
+ *
+ * While the newest run rewrites the manual from the owner's answers (`rewritingManual`), the research and the questions are
+ * done and the manual is the current step, though the stage is `researching` again. When that rewrite fails
+ * (`manualRewriteFailed`), the manual is the step that failed, with the research and the questions done.
  *
  * A new research run on a skill that already has an approved version moves the stage back to the research steps, but the
  * approved version keeps running. Its feed and run steps stay reachable then (`hasVersion`, `activated`), so the owner can
@@ -410,7 +478,7 @@ const OPERATING: readonly SkillStage[] = ["ready_to_start", "shadow", "live", "p
  */
 export function skillSteps(input: {
   stage: SkillStage;
-  research: Pick<ResearchView, "brief" | "source"> | null;
+  research: (Pick<ResearchView, "brief" | "source"> & Partial<Pick<ResearchView, "status" | "revision">>) | null;
   feeds: number;
   /** An approved version exists. */
   hasVersion?: boolean;
@@ -419,10 +487,12 @@ export function skillSteps(input: {
 }): StepInfo[] {
   const at = (id: StepId) => STEP_ORDER.indexOf(id);
   if (OPERATING.includes(input.stage)) {
+    // Running in shadow or live is a run that has started: it is never offered as something that "can be done now".
+    const running = input.stage === "shadow" || input.stage === "live";
     return STEP_ORDER.map((id) => ({
       id,
       label: STEP_LABEL[id],
-      state: id === "run" ? "current" : id === "feed" ? (input.feeds > 0 ? "done" : "current") : "done",
+      state: id === "run" ? (input.feeds > 0 ? "current" : running ? "done" : "available") : id === "feed" ? (input.feeds > 0 ? "done" : "current") : "done",
     }));
   }
   let current: number;
@@ -435,7 +505,7 @@ export function skillSteps(input: {
       current = at("examples");
       break;
     case "researching":
-      current = at("research");
+      current = rewritingManual(input.research) ? at("manual") : at("research");
       break;
     case "answer_questions":
       current = at("questions");
@@ -495,6 +565,31 @@ export const EXCLUSION_TEXT: Record<ImportExclusionReason, string> = {
   limit: "Over the limit for one import",
   unsupported: "Only .eml files and one .csv can be imported",
 };
+
+/** The same reasons for one row of a CSV import, which reports rows (`row 14`), not files. */
+const CSV_ROW_EXCLUSION_TEXT: Record<ImportExclusionReason, string> = {
+  ...EXCLUSION_TEXT,
+  empty: "The row is empty",
+  oversize: "The row is too long",
+  malformed: "Could not be read",
+};
+
+/**
+ * What one upload kept and left out, in words. A CSV import leaves out rows and an .eml import leaves out files, so the
+ * count says which (`1 row left out`), and each line names the row or file with its reason. At most `shown` lines; `more`
+ * counts the rest.
+ */
+export function importResultText(result: Pick<ImportResultView, "kind" | "accepted" | "excluded">, shown = 8): { added: string; leftOut: string | null; lines: string[]; more: number } {
+  const csv = result.kind === "csv";
+  const reasons = csv ? CSV_ROW_EXCLUSION_TEXT : EXCLUSION_TEXT;
+  const listed = result.excluded.slice(0, shown);
+  return {
+    added: `${plural(result.accepted, "example")} added.`,
+    leftOut: result.excluded.length > 0 ? `${plural(result.excluded.length, csv ? "row" : "file")} left out:` : null,
+    lines: listed.map((entry) => `${entry.name}: ${reasons[entry.reason]}${entry.detail ? ` (${entry.detail})` : ""}`),
+    more: result.excluded.length - listed.length,
+  };
+}
 
 export const IMPORT_MAX_EML_FILES = 200;
 export const IMPORT_MAX_BYTES = 10 * 1024 * 1024;
@@ -680,6 +775,45 @@ export function missingDestinations(rules: readonly Pick<Rule, "action" | "recip
   return missing;
 }
 
+/**
+ * The destination list was emptied while a draft rule still forwards. The platform keeps the run's earlier destinations when
+ * none are sent (submitAnswers: an empty list never replaces them), so an empty list cannot stand for "none here": sending it
+ * would rewrite the rules with the destinations the owner just removed, while the page shows none. Answers and changes wait
+ * until a destination is listed.
+ */
+export function destinationsEmptied(recipients: number, missing: readonly string[]): boolean {
+  return recipients === 0 && missing.length > 0;
+}
+
+/**
+ * Whether the batch of answers can be sent. Destinations the draft rules forward to are not required here: the answers and
+ * the destinations sent with them rewrite the rules, so an owner may remove a destination the history suggested and add
+ * their own under a new id. Whether every forward has its destination is checked where it matters, before approval (the
+ * Manual step), which also shows `missingDestinationsText(..., "approval")`. An emptied list under a forward rule is the
+ * exception (`destinationsEmptied`): the platform would keep the destinations the owner removed.
+ */
+export function canSubmitAnswers(input: { status: ResearchStatus | undefined; answered: number; recipients: number; recipientsValid: boolean; missing: readonly string[] }): boolean {
+  return input.status === "needs_answers" && (input.answered > 0 || input.recipients > 0) && input.recipientsValid && !destinationsEmptied(input.recipients, input.missing);
+}
+
+/**
+ * The hint under the destinations when a rule forwards to an id that is not listed. While answering (`draft`) it is only
+ * information, since the rules are about to be rewritten, unless no destination is listed at all (`listed`, the rows that
+ * will be sent): then it says why nothing can be sent yet (`destinationsEmptied`). Before approval it is what blocks approving.
+ */
+export function missingDestinationsText(missing: readonly string[], when: "draft" | "approval", listed?: number): string | null {
+  if (missing.length === 0) return null;
+  const ids = joinWords(missing.map((id) => `“${id}”`), "and");
+  const rule = missing.length === 1 ? "A rule in the draft manual forwards" : "Rules in the draft manual forward";
+  if (when === "draft" && listed === 0) {
+    return `${rule} to ${ids}, and no destinations are listed. Add the destination this mail should go to before you send this: an empty list does not clear the destinations, so the agent would keep the ones it had before.`;
+  }
+  if (when === "draft") {
+    return `${rule} to ${ids}, which is not in this list. You can still send this: the agent rewrites the rules from your answers and these destinations, and before you approve, every rule that forwards must have its destination here.`;
+  }
+  return `${missing.length === 1 ? "A rule forwards" : "Rules forward"} to ${ids}, which ${missing.length === 1 ? "is" : "are"} not in this list. Add a destination with that id, or the manual cannot be approved.`;
+}
+
 // ---------------------------------------------------------------------------------------------------------------
 // Running: live confirmation
 
@@ -712,6 +846,22 @@ export function describeIdentity(identity: string | null): string {
   if (identity.startsWith("list:")) return `Mailing list ${identity.slice(5)}`;
   if (identity.startsWith("sender:")) return `Sender ${identity.slice(7)}`;
   return identity;
+}
+
+const dateTimeSeconds = new Intl.DateTimeFormat(undefined, { dateStyle: "medium", timeStyle: "medium" });
+
+/**
+ * One captured test message, in lines that tell several apart without showing any of their content: the feed it would
+ * connect, that it carries this skill's code in its text (the only messages listed), when it arrived to the second, and
+ * who it is from. Never the subject: a captured message is unassigned mail, and the platform shows only its metadata.
+ */
+export function capturedMessageText(message: Pick<CapturedMessageView, "identity" | "from" | "receivedAt">, now: Date = new Date()): { title: string; lines: string[] } {
+  const at = new Date(message.receivedAt);
+  const arrived = Number.isNaN(at.getTime()) ? "Arrival time unknown" : `Arrived ${dateTimeSeconds.format(at)} (${relativeTime(message.receivedAt, now)})`;
+  return {
+    title: describeIdentity(message.identity),
+    lines: ["Carries this skill’s code in its text", arrived, `From ${message.from || "an unknown sender"}`],
+  };
 }
 
 /** Why a message was kept without a decision, for the owner. Nothing was sent for it and resuming a skill does not go back for it. */
@@ -753,6 +903,15 @@ const LIVE_CHECK_TEXT: Record<string, string> = {
   no_activation: "The skill is not switched on, so it was held instead of sent.",
 };
 
+/** Why the safety screen held a forward (`safety:<signal>`), whatever the rules said. The agent never forwards such mail. */
+const SAFETY_TEXT: Record<string, string> = {
+  payment_change: "Held for you: it announces a change of bank or payment details. Check it with the sender on a number you already know before anyone pays.",
+  credentials: "Held for you: it asks for a password, a one-time code or login details, or contains one.",
+  instruction_to_agent: "Held for you: it contains instructions aimed at the agent, not at you. The agent never follows them; read it before acting on it.",
+  // The brief's topics are the owner's words and the ones the model inferred from their description; the owner approved them all.
+  sensitive_topic: "Held for you: it touches one of the sensitive topics in this skill’s brief.",
+};
+
 /**
  * Why the agent decided what it did, in a sentence for the owner. The engine records stable codes (`no_rule`,
  * `live_check:recipient_is_source`, `conflict:a,b`); this turns each into words and never shows the code itself, except for a
@@ -783,11 +942,36 @@ export function describeReason(reason: string): string {
       return `The rule “${ruleName(detail)}” needs the agent to recognise the kind of mail, and it could not tell, so it was held for you.`;
     case "live_check":
       return LIVE_CHECK_TEXT[detail] ?? "A last check before sending failed, so it was held instead of sent.";
+    case "safety":
+      return SAFETY_TEXT[detail] ?? "Held for you: a safety check stopped it from being forwarded.";
     case "decide_failed":
       return "The agent could not decide on this message because of an internal error, so it was held for you.";
     default:
       return reason;
   }
+}
+
+/** The guard reasons whose action is skip (policy.ts `guard()`): every other undecided reason sends the message to review. */
+const SKIPPING_GUARDS: readonly string[] = ["loop"];
+
+/**
+ * The test messages that no rule decided, as sentences for the replay panel, by what happens to them: the loop guard (a
+ * bounce, an automatic reply, the agent's own mail) skips, and every other reason (no rule matched, a conflict, a message
+ * that is mostly an attachment or could not be read in full) sends to review. So these agree with the panel's own forward,
+ * review and skip counts. `undecidedBy` is the replay's count per reason code.
+ */
+export function undecidedText(undecidedBy: Readonly<Record<string, number>>): string[] {
+  let skipped = 0;
+  let reviewed = 0;
+  for (const [code, count] of Object.entries(undecidedBy)) {
+    if (!Number.isFinite(count) || count <= 0) continue;
+    if (SKIPPING_GUARDS.includes(code)) skipped += count;
+    else reviewed += count;
+  }
+  const lines: string[] = [];
+  if (skipped > 0) lines.push(`The loop guard skipped ${plural(skipped, "message")} before any rule: bounces, automatic replies or the agent’s own mail.`);
+  if (reviewed > 0) lines.push(`No rule decided ${plural(reviewed, "message")}; ${reviewed === 1 ? "it" : "those"} would go to review.`);
+  return lines;
 }
 
 /**
@@ -877,8 +1061,24 @@ export function attentionItems(counts: { awaitingOwner: number; unknownEffects: 
 // ---------------------------------------------------------------------------------------------------------------
 // Activity
 
-/** What the owner narrowed Activity to. `action` is a decision's outcome (forward, review or skip); empty means any. */
-export type ActivityFilters = { skill: string; mode: string; status: string; action?: string };
+/**
+ * What the owner narrowed Activity to. `action` is a decision's outcome (forward, review or skip); `kind` is the kind of row
+ * (`decision`, `held` or `research`); empty means any.
+ */
+export type ActivityFilters = { skill: string; mode: string; status: string; action?: string; kind?: string };
+
+export type ActivityKindFilter = "" | "decision" | "held" | "research";
+
+/** The kinds of row Activity lists, for its "Show" choice. Statuses are offered only once a kind that has them is chosen. */
+export const ACTIVITY_KIND_CHOICES: readonly { value: ActivityKindFilter; label: string }[] = [
+  { value: "", label: "Everything" },
+  { value: "decision", label: "Decisions on mail" },
+  { value: "held", label: "Mail kept without a decision" },
+  { value: "research", label: "Research" },
+];
+
+/** The Status value of a research run whose manual was approved (lib/platform/activity.ts `RUN_APPROVED_STATUS`). */
+const RUN_APPROVED = "approved";
 
 /** The Status option for mail kept without a decision. It is a kind of item, not a status of one. */
 export const HELD_STATUS_VALUE = "held";
@@ -892,6 +1092,53 @@ const RUN_PREFIX = "run:";
 export const effectStatusValue = (status: EffectStatus): string => `${EFFECT_PREFIX}${status}`;
 export const runStatusValue = (status: ResearchStatus): string => `${RUN_PREFIX}${status}`;
 
+/**
+ * The Status choices for a kind of row: the send statuses for decisions, the run statuses (and approved) for research, and
+ * none for held mail (it has no status) or for everything at once, where a status of one kind would say nothing of the rest.
+ */
+export function activityStatusChoices(kind: string): { value: string; label: string }[] {
+  if (kind === "decision") return EFFECT_STATUSES.map((status) => ({ value: effectStatusValue(status), label: EFFECT_TEXT[status] }));
+  if (kind === "research") {
+    return [
+      ...RESEARCH_STATUSES.map((status) => ({ value: runStatusValue(status), label: RESEARCH_TEXT[status] })),
+      { value: `${RUN_PREFIX}${RUN_APPROVED}`, label: "Approved as a version" },
+    ];
+  }
+  return [];
+}
+
+/** The kind of row the filters narrow to: the one chosen, or the one a status value implies. */
+export function activityKindOf(filters: Pick<ActivityFilters, "status" | "kind">): ActivityKindFilter {
+  const kind = filters.kind || parseStatusFilter(filters.status).kind || "";
+  return kind === "decision" || kind === "held" || kind === "research" ? kind : "";
+}
+
+/**
+ * The filters with another kind of row chosen. What does not apply to that kind is cleared: a status of another kind, the
+ * outcome (decisions only), and the mode (research runs have none).
+ */
+export function withActivityKind(filters: ActivityFilters, kind: ActivityKindFilter): ActivityFilters {
+  const statusKind = parseStatusFilter(filters.status).kind;
+  return {
+    ...filters,
+    kind,
+    status: statusKind !== undefined && statusKind === kind && activityStatusChoices(kind).some((choice) => choice.value === filters.status) ? filters.status : "",
+    action: kind === "" || kind === "decision" ? filters.action : "",
+    mode: kind === "research" ? "" : filters.mode,
+  };
+}
+
+/** The headline and chip tone of a research row: a run whose manual was approved says so, not "Ready for review". */
+export function researchActivityText(item: Pick<ResearchItem, "status" | "approvedVersion">): { title: string; tone: Tone } {
+  if (item.approvedVersion !== null) return { title: `Research: approved as version ${item.approvedVersion}`, tone: "ok" };
+  return { title: `Research: ${RESEARCH_TEXT[item.status]}`, tone: item.status === "failed" ? "bad" : "muted" };
+}
+
+/** Filters as the tab starts with them: a kind is always explicit, and the old held "status" becomes the held kind. */
+export function normalizeActivityFilters(filters: ActivityFilters): ActivityFilters {
+  return withActivityKind(filters, activityKindOf(filters));
+}
+
 /** A Status value as the route's `status` and `kind`. A bare status (no prefix) means either kind. */
 export function parseStatusFilter(value: string): { status?: string; kind?: "decision" | "research" | "held" } {
   if (value === "") return {};
@@ -903,9 +1150,9 @@ export function parseStatusFilter(value: string): { status?: string; kind?: "dec
 
 /** The activity filters an attention item opens the Activity tab with: the sends to check are the effects of unknown outcome. */
 export function attentionActivityFilters(key: Attention["key"]): Partial<ActivityFilters> | undefined {
-  if (key === "effects") return { status: effectStatusValue("unknown") };
-  if (key === "review") return { mode: "live", action: "review" };
-  if (key === "held") return { status: HELD_STATUS_VALUE };
+  if (key === "effects") return { kind: "decision", status: effectStatusValue("unknown") };
+  if (key === "review") return { kind: "decision", mode: "live", action: "review" };
+  if (key === "held") return { kind: "held" };
   return undefined;
 }
 
@@ -915,9 +1162,10 @@ export function activityQuery(filters: ActivityFilters, before?: string | null, 
   if (filters.skill !== "") params.set("skill", filters.skill);
   if (filters.mode !== "") params.set("mode", filters.mode);
   if (filters.action) params.set("action", filters.action);
-  const { status, kind } = parseStatusFilter(filters.status);
-  if (status !== undefined) params.set("status", status);
-  if (kind !== undefined) params.set("kind", kind);
+  const parsed = parseStatusFilter(filters.status);
+  const kind = filters.kind || parsed.kind;
+  if (parsed.status !== undefined) params.set("status", parsed.status);
+  if (kind) params.set("kind", kind);
   if (before) params.set("before", before);
   params.set("limit", String(limit));
   return params.toString();
@@ -997,6 +1245,26 @@ export const NOTIFY_CHANNELS: readonly { value: NotifyChannel; label: string }[]
   { value: "email", label: "Email" },
   { value: "none", label: "Nowhere: only tell me when I ask" },
 ];
+
+/**
+ * The channel choices of the You tab. The email choice names the address it would use and says it is verified, or, with no
+ * verified address, says where to verify one and cannot be chosen: the address is proven on the Updates tab, and a bare
+ * "Email" told the owner neither which address nor whether it works.
+ */
+export function notifyChannelChoices(settings: Pick<OwnerSettingsView, "notifyEmail" | "notifyEmailVerified">): { value: NotifyChannel; label: string; disabled: boolean }[] {
+  return NOTIFY_CHANNELS.map(({ value, label }) => {
+    if (value !== "email") return { value, label, disabled: false };
+    if (settings.notifyEmailVerified) return { value, label: settings.notifyEmail ? `${label} (${settings.notifyEmail}, verified)` : `${label} (verified)`, disabled: false };
+    return { value, label: `${label} (verify an address in the Updates tab first)`, disabled: true };
+  });
+}
+
+/** The line under the channel choice about email: where it goes, or that an address is verified on the Updates tab. */
+export function notifyEmailNote(settings: Pick<OwnerSettingsView, "notifyEmail" | "notifyEmailVerified">): string {
+  return settings.notifyEmailVerified && settings.notifyEmail
+    ? `Email goes to ${settings.notifyEmail}, which you verified. To use another address, verify it on the Updates tab.`
+    : "To get updates by email, verify your address on the Updates tab first, then choose Email here.";
+}
 
 export const WEEKDAY_CHOICES: readonly { value: Weekday; label: string }[] = [
   { value: "mon", label: "Mon" },

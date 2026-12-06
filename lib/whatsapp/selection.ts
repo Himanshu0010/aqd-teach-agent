@@ -26,13 +26,14 @@ function catalogOf(skills: WhatsAppSkill[]) {
 
 /**
  * What the person is told when their request names an email skill: its stored status and where to manage it. Written
- * in code from the catalog entry, so the reply cannot claim anything the platform did not report.
+ * in code from the catalog entry, so the reply cannot claim anything the platform did not report. Whether the skill is
+ * handling mail is the status's to say (paused, shadow and live each word it), never a fixed line next to it.
  */
 function emailStatusReply({ title, status, dashboardUrl }: Pick<CatalogSkill, "title" | "status" | "dashboardUrl">) {
   return [
     `*${title}* is an email skill.`,
     status || "I can't read its status right now.",
-    "It handles mail on its own. Setup, approval, starting and pausing happen in the dashboard, not over WhatsApp.",
+    "Setup, approval, starting and pausing happen in the dashboard, not over WhatsApp.",
     dashboardUrl ? `Open it here: ${dashboardUrl}` : "Open the Teach Agent dashboard to manage it.",
   ].join("\n");
 }
@@ -77,9 +78,10 @@ export type RemindDecision = { kind: "remind"; at: string; note: string; repeat?
 export async function respondToWhatsApp(context: ChatContext, skills: WhatsAppSkill[]): Promise<ChatDecision | RemindDecision> {
   const catalog = catalogOf(skills);
   // What the agent knows about the person goes to the model under its own label, as data about them and never as an instruction.
-  // Their clock goes under `localTime`, so "tomorrow at nine" can be said as a time.
-  const { owner, localTime, ...rest } = context;
-  const reply = await modelInput({ mode: "chat", ...rest, ...(owner ? { ownerContext: owner } : {}), ...(localTime ? { localTime } : {}), catalog });
+  // Their clock goes under `localTime`, so "tomorrow at nine" can be said as a time. `memoryReview` tells the model whether what they say
+  // here is reviewed for memory after the turn, so it neither promises nor denies that it is remembered.
+  const { owner, localTime, memoryReview, ...rest } = context;
+  const reply = await modelInput({ mode: "chat", ...rest, ...(owner ? { ownerContext: owner } : {}), ...(localTime ? { localTime } : {}), ...(memoryReview ? { memoryReview: true } : {}), catalog });
   const data = v.safeParse(ChatTurn, reply.data.turn?.at(-1));
   if (!data.success) throw new Error("The model did not produce a WhatsApp decision.");
 

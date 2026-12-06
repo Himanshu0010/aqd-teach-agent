@@ -326,9 +326,9 @@ test("shows the actual email draft and accepts WhatsApp choices only for the del
 
 const emailSkill: WhatsAppSkill = {
   id: "email-skill", title: "Invoice triage", goal: "Route invoices to Finance.", inputs: [], kind: "email",
-  status: "Live, version 1. Last 24 hours: 3 forward, 0 review, 1 skip.", dashboardUrl,
+  status: "Live (it handles mail on its own), version 1. Last 24 hours: 3 forwarded, 0 flagged for review, 1 skipped.", dashboardUrl,
 };
-const emailStatusReply = `*Invoice triage* is an email skill.\n${emailSkill.status}\nIt handles mail on its own. Setup, approval, starting and pausing happen in the dashboard, not over WhatsApp.\nOpen it here: ${dashboardUrl}`;
+const emailStatusReply = `*Invoice triage* is an email skill.\n${emailSkill.status}\nSetup, approval, starting and pausing happen in the dashboard, not over WhatsApp.\nOpen it here: ${dashboardUrl}`;
 
 test("an email skill's status reply is an ordinary conversation turn: no run, no active state", async () => {
   const f = await fixture();
@@ -359,7 +359,7 @@ test("an email skill's status reply is an ordinary conversation turn: no run, no
 
 test("a start the server refuses because the skill is an email skill is explained once and never retried", async () => {
   const f = await fixture();
-  const refusal = "That is an email skill. It handles mail on its own, and I can only report its status. Open the Teach Agent dashboard to change it.";
+  const refusal = "That is an email skill. It is started and paused in the Teach Agent dashboard, never over WhatsApp, and I can only report its status here.";
   try {
     f.state.skills = [emailSkill];
     let starts = 0;

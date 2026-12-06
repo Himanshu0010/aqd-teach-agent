@@ -80,6 +80,8 @@ test("sanitizeText and sanitizeLine remove control and invisible characters and 
   assert.equal(sanitizeText("a\u0000b​c\r\nd  \n\n\n\ne f\t"), "abc\nd\n\ne f");
   assert.equal(sanitizeLine("  Hello\n\tworld ‮  "), "Hello world");
   assert.equal(sanitizeText(`x${String.fromCodePoint(0xe0041)}y`), "xy");
+  assert.equal(sanitizeText("chan\u2062ged n\u2061ew \u206Aok"), "changed new ok", "invisible operators and deprecated format characters");
+  assert.equal(sanitizeText("\u0645\u06CC\u200C\u062E\u0648\u0627\u0647\u0645"), "\u0645\u06CC\u200C\u062E\u0648\u0627\u0647\u0645", "the joiner Persian needs is kept");
 });
 
 test("clipText cuts without splitting a surrogate pair", () => {

@@ -9,12 +9,19 @@
 //  - the note is written here from the cited source (the earlier skill's own recorded answer, or the memory entry's own text), never taken
 //    from the model;
 //  - the choice stays preselected only when the source supports it: it is worded exactly as an answer the owner gave in the cited earlier
-//    skill, or the cited memory entry says it in so many words. Otherwise the question keeps its note (the owner reads what they said
-//    before) and the owner picks for themselves.
+//    skill, or the cited memory entry says it in so many words and says nothing against it ("Never forward invoices to the accountant"
+//    does not say "Forward invoices to the accountant"). Otherwise the question keeps its note (the owner reads what they said before)
+//    and the owner picks for themselves;
+//  - when this skill's own goal already says everything the cited memory entry says (the addresses it names and every other word of it
+//    are in the goal, or the entry and the goal both say the preselected choice in so many words), the note points at the goal and does
+//    not quote the entry: the owner wrote the goal for this task, and an entry is the agent's own record, whose wording is not theirs.
+//    An entry that says not, never, stop, closed or the like is always quoted, since it may be what the goal no longer reflects; and so
+//    is one that says anything the goal does not (an entry that "invoices now go to ap@" is not stated by a goal naming ap@ for disputes).
 //
 // The sources are read back from the owner block the stage was shown (`renderOwnerContext`, purpose `synthesis`), the way the ids are
 // (`idsInOwnerContext`): every entry in it is one line, so no text of an entry can add a line that looks like another.
 import type { Question } from "../contracts";
+import { handlesIn } from "./own-words";
 
 const UUID = "[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}";
 const MEMORY_LINE = new RegExp(`^\\[(${UUID})\\] (.+)$`);
@@ -81,21 +88,75 @@ const NOTE_LIMIT = 200;
 
 const cut = (text: string): string => (text.length <= NOTE_LIMIT ? text : `${text.slice(0, NOTE_LIMIT - 1).trimEnd()}…`);
 
-/** Whether a memory entry says a choice in so many words: its whole label, as whole words, inside the entry's text. */
+/** A text's words in order, lower case; "don't" is one word ("dont"), so its negation is not lost. */
+const wordList = (text: string): string[] => text.toLowerCase().replace(/(\p{L})['’]t\b/gu, "$1t").match(/[\p{L}\p{N}]+/gu) ?? [];
+
+/** Words that turn a text against what it names: "never forward ...", "stop sending to ...", "that mailbox is being shut down". */
+const TURNING = new Set(
+  (
+    "not never no nor none nothing dont doesnt didnt wont cant cannot shouldnt mustnt isnt arent wasnt stop stopped stopping cease ceased quit " +
+    "avoid without except excluding unless instead rather close closed closing shut shutting cancel cancelled canceled retire retired disable disabled anymore"
+  ).split(" "),
+);
+
+/**
+ * Whether a text says a choice in so many words: its whole label, as whole words, inside the text, and no word that turns the text against
+ * it anywhere else ("Never forward invoices to the accountant again" does not say "Forward invoices to the accountant").
+ */
 function entrySays(entry: string, label: string): boolean {
   const wanted = same(label);
   if (wanted.length < LEAST_LABEL_CHARS) return false;
-  const words = (text: string) => ` ${(text.toLowerCase().match(/[\p{L}\p{N}]+/gu) ?? []).join(" ")} `;
-  return words(entry).includes(words(wanted));
+  const said = ` ${wordList(entry).join(" ")} `;
+  const choice = ` ${wordList(wanted).join(" ")} `;
+  const at = said.indexOf(choice);
+  if (at < 0) return false;
+  return !`${said.slice(0, at)} ${said.slice(at + choice.length)}`.split(" ").some((word) => TURNING.has(word));
+}
+
+/**
+ * The remark the agent may add to an entry about where it came from, "(stated by owner; does not by itself authorise forwarding)": its
+ * words are the platform's, not the owner's. Only a closing parenthesis made of nothing but these clauses is set aside.
+ */
+const STOCK_REMARK = /\(([^()]{1,200})\)\s*$/;
+const STOCK_CLAUSES = /(?:stated|said|told|noted|confirmed|recorded) by (?:the )?(?:owner|user)|does not (?:by itself |on its own |in itself )?authori[sz]e (?:a |any )?forward(?:ing|s)?/gi;
+
+function withoutStockRemark(entry: string): string {
+  const remark = STOCK_REMARK.exec(entry);
+  return remark !== null && remark[1]!.replace(STOCK_CLAUSES, "").replace(/[\s.,;:]+/g, "") === "" ? entry.slice(0, remark.index) : entry;
+}
+
+/** Words that say nothing of their own in an entry ("with", "the", "mail"), and verbs that say where mail goes ("belongs with" is "forward to"). */
+const FILLER = new Set("a an the to for of with and or in on at by from my our me i it its them they their this that these those is are be all any every always should must please mail mails email emails message messages".split(" "));
+const GOES = new Set("go goes going belong belongs send sends sent forward forwards forwarded forwarding route routes routed routing deliver delivers delivered".split(" "));
+const stem = (word: string): string => (GOES.has(word) ? "(goes)" : word.length > 3 && word.endsWith("s") && !word.endsWith("ss") ? word.slice(0, -1) : word);
+
+/** Whether every word of an entry (apart from filler) is also in the goal: the entry adds nothing the goal does not say. */
+function addsNothing(entry: string, goal: string): boolean {
+  const goalWords = new Set(wordList(goal).map(stem));
+  return wordList(entry).every((word) => FILLER.has(word) || goalWords.has(stem(word)));
 }
 
 /**
  * The questions with each `remembered` settled in code (see the top of this file). A `remembered` whose source is not in the block (which
  * the stage runner has already refused, so this does not happen to a validated proposal) is dropped. Questions without one are returned
- * as they are.
+ * as they are. `goal` is this skill's goal and narration as the owner wrote them (the synthesis input's `goal`).
  */
-export function settleRemembered(block: string | undefined, questions: readonly Question[]): Question[] {
+export function settleRemembered(block: string | undefined, questions: readonly Question[], goal?: { text: string; narration?: string }): Question[] {
   const sources = ownerSources(block);
+  const goalText = goal === undefined ? "" : `${goal.text}\n${goal.narration ?? ""}`;
+  const goalEmails = new Set(handlesIn(goalText).emails);
+  /**
+   * The note for a memory entry the goal already states, or undefined (the entry is then quoted): the entry turns against nothing, and
+   * either the addresses it names and all its other words are in the goal, or it and the goal both say the preselected choice.
+   */
+  const statedByGoal = (entry: string, label: string | undefined, preselect: boolean): string | undefined => {
+    const content = withoutStockRemark(entry);
+    if (goalText === "" || wordList(content).some((word) => TURNING.has(word))) return undefined;
+    const emails = [...new Set(handlesIn(content).emails)];
+    if (emails.length > 0 && emails.every((email) => goalEmails.has(email)) && addsNothing(content, goalText)) return `In this skill's description you named ${emails.join(", ")}.`;
+    if (preselect && label !== undefined && entrySays(goalText, label)) return `In this skill's description you wrote: ${label}`;
+    return undefined;
+  };
   return questions.map((question) => {
     const remembered = question.remembered;
     if (remembered === undefined) return question;
@@ -126,7 +187,7 @@ export function settleRemembered(block: string | undefined, questions: readonly 
     }
     if (entry !== undefined && !preselect) {
       preselect = choice !== undefined && entrySays(entry, choice.label);
-      if (skill === undefined || preselect) note = `You told me: ${entry}`;
+      if (skill === undefined || preselect) note = statedByGoal(entry, choice?.label, preselect) ?? `You told me: ${entry}`;
     }
 
     return {

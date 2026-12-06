@@ -13,7 +13,7 @@ import styles from "./agent.module.css";
  * You: what your agent knows about you, how it may reach you, and what you have told it. The agent uses all of this to talk to
  * you. None of it changes what happens to your mail: only the manual you approved does that.
  */
-export default function YouTab() {
+export default function YouTab({ onOpenUpdates }: { onOpenUpdates?: () => void } = {}) {
   const api = useAgentRequest();
   const [profile, setProfile] = useState<ProfileView>();
   const [error, setError] = useState<string>();
@@ -64,7 +64,7 @@ export default function YouTab() {
               <p>You choose where it may message you on its own, and when.</p>
             </div>
             <div className={`${styles.panel} ${styles.panelPad}`}>
-              <NotificationSettings profile={profile} onSaved={saved} />
+              <NotificationSettings profile={profile} onSaved={saved} onOpenUpdates={onOpenUpdates} />
             </div>
           </section>
         </>

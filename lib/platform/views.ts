@@ -994,6 +994,8 @@ export type ResearchItem = ActivityBase & {
   status: ResearchStatus;
   revision: number;
   error: string | null;
+  /** The version approved from this run's manual, or null (the run's own status stays `ready_for_review`). */
+  approvedVersion: number | null;
 };
 
 export type HeldItem = ActivityBase & {
@@ -1019,7 +1021,7 @@ export function activityItem(item: DecisionActivity | ResearchActivity | HeldAct
   if (item.kind === "held") {
     return { ...base, kind: "held", reason: item.reason, mode: item.mode, versionNumber: item.versionNumber, from: item.from, subject: item.subject };
   }
-  if (item.kind === "research") return { ...base, kind: "research", status: item.status, revision: item.revision, error: item.error };
+  if (item.kind === "research") return { ...base, kind: "research", status: item.status, revision: item.revision, error: item.error, approvedVersion: item.approvedVersion };
   return {
     ...base,
     kind: "decision",

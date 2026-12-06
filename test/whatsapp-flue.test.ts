@@ -78,7 +78,7 @@ test("Flue executes the WhatsApp conversation tool", async (t) => {
 
     const invoices: WhatsAppSkill = {
       id: "email-skill-1", title: "Invoice triage", goal: "Route invoices to Finance.", inputs: [], kind: "email",
-      status: "Live, version 2. Last 24 hours: 3 forward, 1 review, 8 skip.", dashboardUrl: "https://example.com/?skill=email-skill-1",
+      status: "Live (it handles mail on its own), version 2. Last 24 hours: 3 forwarded, 1 flagged for review, 8 skipped.", dashboardUrl: "https://example.com/?skill=email-skill-1",
     };
     const browser: WhatsAppSkill = {
       id: "browser-skill-1", title: "Check shipping", goal: "Look up a parcel.",
@@ -87,7 +87,7 @@ test("Flue executes the WhatsApp conversation tool", async (t) => {
     const statusReply = [
       "*Invoice triage* is an email skill.",
       invoices.status,
-      "It handles mail on its own. Setup, approval, starting and pausing happen in the dashboard, not over WhatsApp.",
+      "Setup, approval, starting and pausing happen in the dashboard, not over WhatsApp.",
       "Open it here: https://example.com/?skill=email-skill-1",
     ].join("\n");
     /** The catalog the model was handed, read back from the JSON envelope it received. */
@@ -145,8 +145,18 @@ test("Flue executes the WhatsApp conversation tool", async (t) => {
       const decision = await respondToWhatsApp({ message: "Status?", history: [] }, [withoutLink]);
       assert.deepEqual(decision, {
         kind: "reply",
-        text: ["*Invoice triage* is an email skill.", invoices.status, "It handles mail on its own. Setup, approval, starting and pausing happen in the dashboard, not over WhatsApp.", "Open the Teach Agent dashboard to manage it."].join("\n"),
+        text: ["*Invoice triage* is an email skill.", invoices.status, "Setup, approval, starting and pausing happen in the dashboard, not over WhatsApp.", "Open the Teach Agent dashboard to manage it."].join("\n"),
       });
+    });
+    await t.test("the status reply leaves whether the skill handles mail to its status, so a paused one is never said to", async () => {
+      provider.setResponses([fauxAssistantMessage([fauxToolCall("respond_to_whatsapp", { kind: "start", skillId: "email-skill-1", values: [] })], { stopReason: "toolUse" })]);
+      const paused = "Paused (it is not handling mail), version 1. Last 24 hours, before it was paused: would have forwarded 2, flagged 1 for review and skipped 0 (shadow mode, nothing sent).";
+      const decision = await respondToWhatsApp({ message: "What did my invoice skill do today?", history: [] }, [{ ...invoices, status: paused }]);
+      assert.deepEqual(decision, {
+        kind: "reply",
+        text: ["*Invoice triage* is an email skill.", paused, "Setup, approval, starting and pausing happen in the dashboard, not over WhatsApp.", "Open it here: https://example.com/?skill=email-skill-1"].join("\n"),
+      });
+      assert.doesNotMatch((decision as { text: string }).text, /handles mail on its own/);
     });
     await t.test("an email skill without a status line says so rather than inventing one", async () => {
       provider.setResponses([fauxAssistantMessage([fauxToolCall("respond_to_whatsapp", { kind: "start", skillId: "email-skill-1", values: [] })], { stopReason: "toolUse" })]);

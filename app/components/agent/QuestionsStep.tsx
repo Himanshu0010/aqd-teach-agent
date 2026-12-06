@@ -6,6 +6,7 @@ import { skillPath } from "./client";
 import DiscardRun from "./DiscardRun";
 import {
   buildAnswers,
+  canSubmitAnswers,
   initialAnswerDrafts,
   initialRecipientRows,
   missingDestinations,
@@ -47,8 +48,10 @@ export default function QuestionsStep({
   const answered = Object.keys(answers).length;
   const validation = useMemo(() => validateRecipients(rows), [rows]);
   const recipients = toRecipientInput(rows);
+  // Shown as information only: the answers rewrite the rules, and approval checks every forward has its destination. An
+  // emptied list under a forward rule is the exception: the platform would keep the destinations removed here.
   const missing = research?.proposal ? missingDestinations(research.proposal.rules, recipients) : [];
-  const canSubmit = research?.status === "needs_answers" && (answered > 0 || recipients.length > 0) && validation.ok && missing.length === 0;
+  const canSubmit = canSubmitAnswers({ status: research?.status, answered, recipients: recipients.length, recipientsValid: validation.ok, missing });
 
   useEffect(() => onDirtyChange?.(touched), [touched, onDirtyChange]);
   useEffect(() => () => onDirtyChange?.(false), [onDirtyChange]);
@@ -98,6 +101,7 @@ export default function QuestionsStep({
         rows={rows}
         errors={validation.errors}
         missing={missing}
+        missingWhen="draft"
         suggestions={research.knownDestinations}
         onChange={(next) => {
           setTouched(true);
