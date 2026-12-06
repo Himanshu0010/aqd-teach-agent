@@ -10,7 +10,7 @@
 //
 // Everything is scoped by `agent_id`, and a read sees only what came after the owner's last forget (`personal_agents.forgot_at`).
 import pg from "pg";
-import { memoryReviewEnabled } from "../config";
+import { ConfigError, memoryReviewEnabled } from "../config";
 import { isUuid, type OwnerChannel, type OwnerTurnKind } from "../contracts";
 import type { Queryable } from "../db";
 import { enqueueJob } from "../jobs";
@@ -161,6 +161,8 @@ export async function getOwnerTurn(db: Queryable, agentId: string, turnId: strin
 
 /** The class and database code of a failure, never its message: a database error can quote the text it refused. */
 export function describeError(error: unknown): string {
+  // A setting that cannot be used: its message names the variable and never its value, and the operator needs the name to fix it.
+  if (error instanceof ConfigError) return error.message.slice(0, 200);
   const name = error instanceof Error ? error.name : "Error";
   const code = (error as { code?: unknown } | null)?.code;
   return typeof code === "string" && /^[A-Za-z0-9_]{1,40}$/.test(code) ? `${name} ${code}` : name;

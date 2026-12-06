@@ -14,6 +14,14 @@ const KEY_ID = /^[A-Za-z0-9._-]{1,64}$/;
 const EMAIL_ADDRESS = /^[^\s@<>]+@[^\s@<>]+\.[^\s@<>]+$/;
 const DOMAIN_NAME = /^(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
 
+/**
+ * A setting the operator made that cannot be used. Its message names the variable and never its value, so it carries nothing of the
+ * owner's and is safe to log whole: a log that said only "Error" left the operator to guess which variable stopped the retention sweep.
+ */
+export class ConfigError extends Error {
+  override name = "ConfigError";
+}
+
 /** The trimmed value of an environment variable, or undefined when it is unset or blank. */
 function optional(name: string): string | undefined {
   const value = process.env[name]?.trim();
@@ -78,7 +86,7 @@ export function defaultTimezone(): string {
   // A city or region name, with its capitals put right; a bare offset (GMT+4) is not a zone and is refused.
   const zone = canonicalZone(configured);
   if (zone === null) {
-    throw new Error(
+    throw new ConfigError(
       isEtcOffsetZone(configured)
         ? "AQD_DEFAULT_TIMEZONE must be a city zone such as Asia/Dubai, not an Etc/GMT offset: its sign is the reverse of what people expect and it ignores daylight saving."
         : "AQD_DEFAULT_TIMEZONE must be an IANA time zone name such as Asia/Dubai.",
@@ -92,7 +100,7 @@ export function ownerTurnRetentionDays(): number {
   const configured = optional("AQD_OWNER_TURN_RETENTION_DAYS");
   if (configured === undefined) return 180;
   const days = Number(configured);
-  if (!/^\d{1,4}$/.test(configured) || days < 1 || days > 3650) throw new Error("AQD_OWNER_TURN_RETENTION_DAYS must be a whole number of days from 1 to 3650.");
+  if (!/^\d{1,4}$/.test(configured) || days < 1 || days > 3650) throw new ConfigError("AQD_OWNER_TURN_RETENTION_DAYS must be a whole number of days from 1 to 3650.");
   return days;
 }
 
@@ -101,7 +109,7 @@ export function memoryReviewEnabled(): boolean {
   const value = optional("AQD_MEMORY_REVIEW");
   if (value === undefined || value === "1" || value === "true") return true;
   if (value === "0" || value === "false") return false;
-  throw new Error("AQD_MEMORY_REVIEW must be 1 or 0.");
+  throw new ConfigError("AQD_MEMORY_REVIEW must be 1 or 0.");
 }
 
 /** The shared agent address, lowercased; undefined when unset. */

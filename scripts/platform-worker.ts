@@ -10,7 +10,7 @@
 // AQD_OUTBOUND_DISABLED.
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { agentEmailAddress, composioApiKey, mailTransportKind, platformDatabaseUrl, platformFlueDb } from "../lib/platform/config";
+import { agentEmailAddress, composioApiKey, defaultTimezone, mailTransportKind, memoryReviewEnabled, ownerTurnRetentionDays, platformDatabaseUrl, platformFlueDb } from "../lib/platform/config";
 import type { Connection } from "../lib/platform/connections";
 import { closePlatformPool, getPlatformPool, migrate } from "../lib/platform/db";
 import { rotatePlatformFlue, startPlatformFlue } from "../lib/platform/flue";
@@ -54,7 +54,12 @@ export type WorkerProcess = {
  */
 export async function startWorkerProcess(logger: WorkerLogger = consoleLogger(), log: (line: string) => void = console.log): Promise<WorkerProcess> {
   if (!platformDatabaseUrl()) throw new Error("AQD_PLATFORM_DATABASE_URL is not set; the platform worker needs its PostgreSQL database.");
-  // Fail now, not at the first job, on settings the loop would otherwise only trip over later.
+  // Fail now, not at the first job, on settings the loop would otherwise only trip over later. Three of them are the personal layer's:
+  // a bad AQD_OWNER_TURN_RETENTION_DAYS would stop the owner-data purge every hour with a log line, a bad AQD_MEMORY_REVIEW would stop
+  // every memory review from being queued, and a bad AQD_DEFAULT_TIMEZONE would make every schedule and every digest fall back to Dubai.
+  ownerTurnRetentionDays();
+  memoryReviewEnabled();
+  defaultTimezone();
   composioApiKey();
   const kind = mailTransportKind();
   const transport = createTransport();

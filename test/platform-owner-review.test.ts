@@ -198,6 +198,25 @@ test("AQD_MEMORY_REVIEW=0 turns the review off: nothing is queued, and a job tha
   });
 });
 
+test("a bad AQD_MEMORY_REVIEW is logged by the variable's name when a turn's review cannot be queued, and never touches the owner's action", { skip }, async () => {
+  await withTestSchema(async (pool) => {
+    const agent = await newAgent(pool);
+    const lines: string[] = [];
+    const original = console.warn;
+    console.warn = (...args: unknown[]) => void lines.push(args.map(String).join(" "));
+    try {
+      await withEnv({ AQD_MEMORY_REVIEW: "off" }, async () => {
+        const turn = await recordOwnerTurnSafely(pool, { agentId: agent.id, channel: "whatsapp", kind: "message", ownerText: "I like short manuals" });
+        assert.ok(turn, "the turn was recorded: the owner's action does not fail");
+      });
+    } finally {
+      console.warn = original;
+    }
+    assert.equal((await pool.query("select count(*)::int as n from jobs where kind = 'memory.review'")).rows[0].n, 0);
+    assert.deepEqual(lines, ["The memory review of an owner turn could not be queued (AQD_MEMORY_REVIEW must be 1 or 0.)."]);
+  });
+});
+
 test("a failed stage is retried while the job has attempts and dropped on the last one, and a result that is not valid is dropped at once", { skip }, async () => {
   await withTestSchema(async (pool) => {
     const agent = await newAgent(pool);

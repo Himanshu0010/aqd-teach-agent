@@ -241,13 +241,24 @@ export async function clearJobStageResult(db: Queryable, job: { id: string; agen
  */
 export async function purgeExpiredOwnerData(db: Queryable, now: Date = new Date()): Promise<OwnerPurgeCounts> {
   if (!(now instanceof Date) || Number.isNaN(now.getTime())) throw new TypeError("purgeExpiredOwnerData needs a valid date.");
-  const turnDays = ownerTurnRetentionDays();
-  return inTransaction(db, async (tx) => {
-    const turns = await tx.query("delete from owner_turns where created_at <= $1::timestamptz - $2 * interval '1 day'", [now, turnDays]);
+  // A setting that cannot be used must not stop what does not depend on it: with a bad AQD_OWNER_TURN_RETENTION_DAYS the notices, the
+  // spent codes, the stage results that hold the owner's reworded words and the unconfirmed suggestions are still purged, and the
+  // error (which names the variable) is thrown once they are, for the sweep to log.
+  let turnDays: number | null = null;
+  let misconfigured: unknown;
+  try {
+    turnDays = ownerTurnRetentionDays();
+  } catch (error) {
+    misconfigured = error;
+  }
+  const counts = await inTransaction(db, async (tx) => {
+    const turns = turnDays === null ? null : await tx.query("delete from owner_turns where created_at <= $1::timestamptz - $2 * interval '1 day'", [now, turnDays]);
     const notices = await tx.query("delete from owner_notices where created_at <= $1::timestamptz - $2 * interval '1 day'", [now, OWNER_NOTICE_RETENTION_DAYS]);
     const challenges = await tx.query("delete from email_challenges where expires_at <= $1", [now]);
     const results = await clearOwnerStageResults(tx, { finishedBefore: new Date(now.getTime() - MAIL_RETENTION_DAYS * 86_400_000) });
     const pendingMemory = await expirePendingMemory(tx, now);
-    return { ownerTurns: turns.rowCount ?? 0, ownerNotices: notices.rowCount ?? 0, emailChallenges: challenges.rowCount ?? 0, ownerStageResults: results, pendingMemory };
+    return { ownerTurns: turns?.rowCount ?? 0, ownerNotices: notices.rowCount ?? 0, emailChallenges: challenges.rowCount ?? 0, ownerStageResults: results, pendingMemory };
   });
+  if (misconfigured !== undefined) throw misconfigured;
+  return counts;
 }

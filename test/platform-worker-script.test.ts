@@ -205,6 +205,29 @@ test("as a process it exits 1 with the reason when its configuration is unusable
   assert.match(worker.output(), /AQD_PLATFORM_DATABASE_URL is not set/);
 });
 
+test("as a process it exits 1, naming the variable, on a bad personal-layer setting, instead of logging a failure every hour while owner text is kept past its window", { skip, timeout: 120_000 }, async () => {
+  await withTestSchema(async (pool) => {
+    const schema = (await pool.query<{ schema: string }>("select current_schema() as schema")).rows[0]!.schema;
+    const agent = await newAgent(pool);
+    const job = await enqueueJob(pool, { kind: "mail.decide", agentId: agent.id, refId: "unattended-settings", payload: { eventId: randomUUID() } });
+    const cases: [Record<string, string>, RegExp][] = [
+      [{ AQD_OWNER_TURN_RETENTION_DAYS: "6 months" }, /AQD_OWNER_TURN_RETENTION_DAYS must be a whole number of days/],
+      [{ AQD_MEMORY_REVIEW: "off" }, /AQD_MEMORY_REVIEW must be 1 or 0/],
+      [{ AQD_DEFAULT_TIMEZONE: "GMT+4" }, /AQD_DEFAULT_TIMEZONE must be an IANA time zone name/],
+    ];
+    for (const [bad, message] of cases) {
+      const worker = run({ ...CLEAN_ENV, ...bad, AQD_PLATFORM_DATABASE_URL: urlFor(schema), PLATFORM_FLUE_DB: ":memory:", NODE_NO_WARNINGS: "1" });
+      const { code } = await worker.exited;
+      assert.equal(code, 1, worker.output());
+      assert.match(worker.output(), message);
+      const value = Object.values(bad)[0]!;
+      if (value.length > 3) assert.ok(!worker.output().includes(value), "the value is not echoed");
+    }
+    const left = (await pool.query<{ status: string; attempts: number }>("select status, attempts from jobs where id = $1", [job.id])).rows[0]!;
+    assert.deepEqual(left, { status: "queued", attempts: 0 }, "it never leased a job");
+  });
+});
+
 test("as a process it exits 1, naming the variable, when the shared agent address is not set, instead of starting to lose mail", { skip, timeout: 60_000 }, async () => {
   await withTestSchema(async (pool) => {
     const schema = (await pool.query<{ schema: string }>("select current_schema() as schema")).rows[0]!.schema;

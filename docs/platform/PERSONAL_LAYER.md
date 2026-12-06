@@ -242,7 +242,7 @@ The integration PR adds `lib/platform/migrations/006_command_turns.ts`: the chec
 Check the real constraint names in a scratch database before relying on them. If `subagent_attachments.allowed_stages` or any TypeScript `StageName` list would let a subagent attach to the two new stages, it must not: they never mount a subagent.
 
 Retention (`lib/platform/retention.ts`, existing hourly sweep):
-- `owner_turns` older than `AQD_OWNER_TURN_RETENTION_DAYS` (default 180) are deleted. The summary keeps the gist.
+- `owner_turns` older than `AQD_OWNER_TURN_RETENTION_DAYS` (default 180) are deleted. The summary keeps the gist. The worker process refuses to start on a bad `AQD_OWNER_TURN_RETENTION_DAYS`, `AQD_MEMORY_REVIEW` or `AQD_DEFAULT_TIMEZONE` and names the variable (`ConfigError`, whose message carries no value), as it does for the Composio key and the shared address. If one is bad anyway (an app started with another environment), `purgeExpiredOwnerData` still purges what does not depend on the window (notices, spent codes, stage results, suggestions) and throws the error after, and the sweep's log line and the review's "could not be queued" warning carry the message that names the variable and not just "Error".
 - `owner_notices` older than 90 days are deleted.
 - `email_challenges` past expiry are deleted.
 - The WhatsApp bot's own copy of the conversation is not in this database: it sweeps its short histories and stored turns itself, and a forget is told to it (Integration, item 12).

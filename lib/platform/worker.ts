@@ -33,7 +33,7 @@
 import { randomBytes } from "node:crypto";
 import type pg from "pg";
 import { ValiError } from "valibot";
-import { agentEmailAddress } from "./config";
+import { agentEmailAddress, ConfigError } from "./config";
 import type { Connection } from "./connections";
 import { parseJobPayload, type JobKind } from "./contracts";
 import { CohortsNotAssignedError, EvidenceSourceNotFoundError } from "./evidence";
@@ -1014,6 +1014,8 @@ function isPermanent(error: unknown): boolean {
  */
 function describeFailure(error: unknown): string {
   if (error instanceof PermanentJobError) return error.message.slice(0, 200);
+  // A setting that cannot be used: its message names the variable (never its value), which is what the operator needs to see.
+  if (error instanceof ConfigError) return error.message.slice(0, 200);
   const name = error instanceof Error ? error.name : "Error";
   const code = (error as { code?: unknown } | null)?.code;
   return (typeof code === "string" && /^[A-Za-z0-9_]{1,40}$/.test(code) ? `${name} ${code}` : name).slice(0, 200);
