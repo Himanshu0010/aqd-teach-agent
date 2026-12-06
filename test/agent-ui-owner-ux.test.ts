@@ -154,6 +154,8 @@ test("the email channel choice names the verified address, and without one says 
     assert.deepEqual(notifyChannelChoices(settings).find((choice) => choice.value === "email"), { value: "email", label: "Email (verify an address in the Updates tab first)", disabled: true });
     assert.match(notifyEmailNote(settings), /verify your address on the Updates tab first/);
   }
+  // A verified address can always be chosen, as before, even if its text is missing.
+  assert.deepEqual(notifyChannelChoices({ notifyEmail: null, notifyEmailVerified: true }).find((choice) => choice.value === "email"), { value: "email", label: "Email (verified)", disabled: false });
   assert.deepEqual(verified.map((choice) => choice.value), ["whatsapp", "email", "none"]);
   assert.ok(verified.filter((choice) => choice.value !== "email").every((choice) => !choice.disabled));
 });

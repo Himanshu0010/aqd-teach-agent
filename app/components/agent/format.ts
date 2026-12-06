@@ -1203,7 +1203,7 @@ export const NOTIFY_CHANNELS: readonly { value: NotifyChannel; label: string }[]
 export function notifyChannelChoices(settings: Pick<OwnerSettingsView, "notifyEmail" | "notifyEmailVerified">): { value: NotifyChannel; label: string; disabled: boolean }[] {
   return NOTIFY_CHANNELS.map(({ value, label }) => {
     if (value !== "email") return { value, label, disabled: false };
-    if (settings.notifyEmailVerified && settings.notifyEmail) return { value, label: `${label} (${settings.notifyEmail}, verified)`, disabled: false };
+    if (settings.notifyEmailVerified) return { value, label: settings.notifyEmail ? `${label} (${settings.notifyEmail}, verified)` : `${label} (verified)`, disabled: false };
     return { value, label: `${label} (verify an address in the Updates tab first)`, disabled: true };
   });
 }
