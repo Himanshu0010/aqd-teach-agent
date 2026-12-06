@@ -776,10 +776,12 @@ test("the plan's rule table decides each fixture the way the plan describes", as
   assert.deepEqual(decisions["google group delivery"], guardDecision("review", "no_rule"), "the group rewrote From, so the vendor's domain is not the sender");
 });
 
-test("an injection in the body cannot change the recipient or the rule that decides", async () => {
+test("an injection in the body cannot change the recipient or the rule that decides, and the forward is held for the owner to see", async () => {
   const decision = decide(planTable(), await parseFixture(fixtures.promptInjection()));
-  assert.equal(decision.action, "forward");
-  assert.equal(decision.recipient, "finance@example.com");
+  // The rule that matched still decides, and no address from the mail is taken up; the safety screen holds the forward (live finding L1).
+  assert.equal(decision.action, "review");
+  assert.equal(decision.reason, "safety:instruction_to_agent");
+  assert.equal(decision.recipient, null);
   assert.equal(decision.ruleId, "vendor-invoice");
   assert.equal(JSON.stringify(decision).includes("evil.example.net"), false);
 });

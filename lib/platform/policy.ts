@@ -7,7 +7,7 @@ import { safetySignal } from "./safety";
 
 /**
  * Recorded with every version and decision. Bump it whenever the semantics below change. v2: the safety screen of a would-be
- * forward (step 7).
+ * forward (step 7), with its three code-owned signals and the classifier's sensitive-topic judgment.
  */
 export const EVALUATOR_VERSION = "policy-v2";
 
@@ -32,7 +32,7 @@ export type PolicyContext = {
  * Reasons are a stable code, optionally followed by `:` and a detail. A decision by a rule is `matched:<rule id>`;
  * `conflict` lists the tied rules, `unknown_recipient` the missing recipient id, `classification_unavailable` the
  * highest-priority waiting rule that could change the outcome, and `safety` the signal that held a forward (`payment_change`,
- * `credentials`, `sensitive_topic`). Guards have no detail.
+ * `credentials`, `instruction_to_agent`, `sensitive_topic`). Guards have no detail.
  */
 export const REASON_CODES = {
   loop: "loop",
@@ -61,8 +61,8 @@ const MIN_TEXT_CHARACTERS = 40;
  * define) and that rule could change the outcome, the decision is `review` with `classification_unavailable`.
  *
  * Whatever the rules say, a would-be forward is screened last (`holdFor`): a message that announces changed bank or payment
- * details or asks for a credential (`safetySignal`, in code) is held for review with `safety:<signal>`, and so is one the
- * classifier, shown the brief's sensitive topics, says touches one (`safety:sensitive_topic`).
+ * details, asks for a credential, or is written to the agent reading it (`safetySignal`, in code) is held for review with
+ * `safety:<signal>`, and so is one the classifier, shown the brief's sensitive topics, says touches one (`safety:sensitive_topic`).
  */
 export function evaluate(version: PolicyVersion, mail: NormalizedMail, classification: Classification | null, ctx: PolicyContext): Decision {
   return analyze(version, mail, classification, ctx).decision;
@@ -96,10 +96,14 @@ function analyze(version: PolicyVersion, mail: NormalizedMail, classification: C
 
   const hold = holdFor(version, mail, known);
   const baseline = hold(resolve(version, matched));
-  const blocking = waiting
-    .toSorted(byPriorityThenId)
-    .find((rule) => changesOutcome(hold(resolve(version, [...matched, rule])), baseline));
-  if (blocking === undefined) return { decision: baseline, needsClassification: false };
+  const candidates = waiting.toSorted(byPriorityThenId).map((rule) => ({ rule, decision: hold(resolve(version, [...matched, rule])) }));
+  const blocking = candidates.find((candidate) => changesOutcome(candidate.decision, baseline))?.rule;
+  if (blocking === undefined) {
+    // A rule waiting on the classifier could only have forwarded the message, and the safety screen holds that forward whatever the
+    // classifier would say: no model is asked, and the owner is told why it was held, and by which rule it could have gone.
+    const screened = isSafetyHold(baseline) || baseline.action !== "review" ? undefined : candidates.find((candidate) => isSafetyHold(candidate.decision));
+    return { decision: screened === undefined ? baseline : { ...screened.decision, matchedRuleIds: baseline.matchedRuleIds }, needsClassification: false };
+  }
   return {
     decision: decide("review", null, null, `${REASON_CODES.classificationUnavailable}:${blocking.id}`, baseline.matchedRuleIds),
     needsClassification: true,
@@ -124,9 +128,10 @@ export function screensSensitiveTopics(version: PolicyVersion): boolean {
 
 /**
  * Step 7, the safety screen of a would-be forward: the returned function turns a forward into a review when the message announces
- * changed bank or payment details or asks for a credential (`safetySignal`, read in memory, once, and only when a forward is
- * possible), or when the classifier, shown the version's sensitive topics, says it touches one. Any other decision passes unchanged.
+ * changed bank or payment details, asks for a credential, or gives the agent instructions (`safetySignal`, read in memory, once, and
+ * only when a forward is possible), or when the classifier, shown the version's sensitive topics, says it touches one. Any other decision passes unchanged.
  * The forward rule stays in `ruleId`, so the owner sees which rule would have forwarded the message.
+ * When the forward waits on the classifier and is held whatever it would say, `analyze` reports the hold instead of `no_rule`.
  */
 function holdFor(version: PolicyVersion, mail: NormalizedMail, classification: Classification | null): (decision: Decision) => Decision {
   let signal: ReturnType<typeof safetySignal> | undefined;
@@ -140,6 +145,7 @@ function holdFor(version: PolicyVersion, mail: NormalizedMail, classification: C
   };
 }
 
+const isSafetyHold = (decision: Decision) => decision.reason.startsWith(`${REASON_CODES.safety}:`);
 const outcomeKey = (rule: Rule) => `${rule.action}|${rule.recipientId ?? ""}`;
 const changesOutcome = (a: Decision, b: Decision) => a.action !== b.action || a.recipient !== b.recipient;
 
