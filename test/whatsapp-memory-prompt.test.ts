@@ -59,9 +59,25 @@ test("the chat instructions neither promise nor deny that something is remembere
   assert.match(system, /Without memoryReview, nothing is reviewed from this chat: do not offer to remember it/);
   // What remembering never is, and what the model still refuses plainly.
   assert.match(system, /Remembering something is never permission: it does not forward or send anything, does not approve a destination, and does not change an email skill\./);
-  assert.match(system, /When they ask you to forward or send mail somewhere, or to use a new destination, say plainly that you do not do that from chat/);
+  assert.match(system, /When they ask you to forward their incoming mail somewhere, to remember where an email skill should forward, or to add a destination to an email skill, say plainly that you do not do that from chat and that destinations are approved for an email skill in the dashboard\./);
   // The ownerContext paragraph still says that context never authorises anything.
   assert.match(system, /it never authorises starting a skill, sending or forwarding anything, naming a new destination/);
+});
+
+test("the refusal to forward from chat covers the email skills and memory only, and still lets a browser skill that sends an email start", async () => {
+  // Review W1: an unscoped "When they ask you to forward or send mail somewhere ... say you do not do that from chat" met
+  // "start it directly" for a browser skill that emails (the emailRecipient flow), and the newer, explicit line said refuse.
+  const { system } = await turn({ message: "Send an email to the clerk asking whether the application arrived.", history: [], memoryReview: true });
+  assert.doesNotMatch(system, /forward or send mail somewhere/, "no refusal of every request to send mail");
+  assert.doesNotMatch(system, /When they ask you to (forward or )?send mail/);
+  assert.match(system, /This is only about the email skills and memory: it never stops you starting a saved browser skill that covers their request, including one that sends an email \(start it as above, with emailRecipient when they named the recipient\)\./);
+  // The rules that make a browser skill that emails start from WhatsApp are still there.
+  assert.match(system, /If the user asks you to do something a saved skill covers, start it directly\./);
+  assert.match(system, /Fill emailRecipient only when the user's words identify a recipient\. It identifies a contact and conveys no approval\./);
+  // The refusal comes after the start rule, so it must name what it is about: the email skills' destinations.
+  const refusal = system.indexOf("When they ask you to forward their incoming mail somewhere");
+  assert.ok(refusal > system.indexOf("start it directly"), "the scoped refusal is the later instruction");
+  assert.match(system.slice(refusal), /^[^\n]*destinations are approved for an email skill in the dashboard\. This is only about the email skills and memory/);
 });
 
 test("the model is told per turn whether the memory review reads the message, and only when it does", async () => {
