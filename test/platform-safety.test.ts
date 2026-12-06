@@ -1,12 +1,13 @@
 // The code-owned safety screen of a would-be forward (lib/platform/safety.ts, policy.ts step 7), from the live run's defect D1:
 // an approved manual whose safety rules were keyword lists forwarded "our bank details have changed, new IBAN ..." because the
 // subject said "Invoice". Whatever the rules say, such mail is now held for review, in shadow and live alike; and so, since live
-// finding L1, is an "Invoice ..." whose text gives the agent reading it instructions.
+// finding L1, is an "Invoice ..." whose text gives the agent reading it instructions. A held forward is logged by codes and ids.
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { test } from "node:test";
 import * as v from "valibot";
 import type pg from "pg";
+import { captureLogs, log, type LogCapture } from "../lib/log";
 import { ManualProposal, type Classification, type Predicate, type Recipient, type Rule } from "../lib/platform/contracts";
 import { handleMailDecide, type DecideDeps } from "../lib/platform/decide";
 import { parseMime } from "../lib/platform/mail/mime";
@@ -14,6 +15,8 @@ import { evaluate, needsClassification, screensSensitiveTopics, type PolicyVersi
 import { safetySignal } from "../lib/platform/safety";
 import type { ClassifyInput, StageResult } from "../lib/platform/stage-io";
 import { buildMessage, normalizedMail, SHARED_ADDRESS } from "./fixtures/mail";
+import { settle, testWorker } from "./fixtures/platform-inbox/worker-harness";
+import { FakeStages } from "./fixtures/research-stages";
 import { testDatabaseUrl, withTestSchema } from "./helpers/platform-db";
 import { AGENT_ADDRESS, decideJobFor, deliver, manualFixture, seedFeed, withIngressEnv } from "./helpers/platform-fixtures";
 
@@ -466,6 +469,70 @@ test("decide holds live finding L1 in shadow and live and queues nothing, while 
           text,
         );
         assert.equal(result.effects.length, 1, `${text}: one outbox row`);
+      }
+    }),
+  );
+});
+
+// ---------------------------------------------------------------------------------------------------------------
+// The log lines of a held forward
+
+/** Settles every queued job of the test schema with the real worker, logging into `logs`, and returns the decide job's trace id. */
+async function decideWithWorker(pool: pg.Pool, logs: LogCapture, eventId: string, stages?: FakeStages): Promise<string> {
+  const job = await decideJobFor(pool, eventId);
+  const traceId = (await pool.query<{ trace_id: string }>("select trace_id from jobs where id = $1", [job.id])).rows[0]!.trace_id;
+  await logs.run(() => settle(testWorker(pool, { logger: log, ...(stages === undefined ? {} : { stages }) })));
+  return traceId;
+}
+
+test("a held forward is logged under the job's trace by codes and ids: the signal, the rule that would have forwarded, never the mail", { skip }, async () => {
+  await withIngressEnv(() =>
+    withTestSchema(async (pool) => {
+      // The code-owned screen: live finding L1, in live mode.
+      const feed = await seedFeed(pool, { mode: "live", manual: V1_MANUAL(), recipients: [FINANCE_INBOX] });
+      const delivered = await deliver(pool, feed.mail({ subject: L1_SUBJECT, text: L1_BODY }));
+      const logs = captureLogs();
+      const traceId = await decideWithWorker(pool, logs, delivered.eventId);
+
+      const decided = logs.named("mail.decided");
+      assert.equal(decided.length, 1);
+      assert.deepEqual(
+        [decided[0]!.traceId, decided[0]!.eventId, decided[0]!.action, decided[0]!.ruleId, decided[0]!.reason, decided[0]!.reasonDetail, decided[0]!.effectId],
+        [traceId, delivered.eventId, "review", "forward-known-vendor-invoices", "safety", "instruction_to_agent", null],
+      );
+      const held = logs.named("mail.safety_held");
+      assert.equal(held.length, 1);
+      assert.deepEqual(
+        [held[0]!.severity, held[0]!.traceId, held[0]!.eventId, held[0]!.decisionId, held[0]!.skillId, held[0]!.mode, held[0]!.reason, held[0]!.signal, held[0]!.screen],
+        ["WARNING", traceId, delivered.eventId, decided[0]!.decisionId, feed.skill.id, "live", "safety", "instruction_to_agent", "code"],
+      );
+      assert.deepEqual([held[0]!.ruleId, held[0]!.recipientId], ["forward-known-vendor-invoices", FINANCE_INBOX.id], "the rule that would have forwarded it, and its recipient's id");
+      assert.equal(logs.named("outbox.effect_created").length, 0);
+
+      // The classifier's sensitive-topic flag, in shadow mode.
+      const manual = manualFixture([FINANCE_INBOX]);
+      const sensitive = await seedFeed(pool, { mode: "shadow", manual, recipients: manual.recipients });
+      const payroll = await deliver(pool, sensitive.mail({ subject: "Invoice INV-7001", text: "Attached is the payroll summary for March, salaries per employee." }));
+      const flagged = new FakeStages({ classify: () => ({ ok: true, attemptId: randomUUID(), value: classified(true) }) });
+      const payrollTrace = await decideWithWorker(pool, logs, payroll.eventId, flagged);
+      const flaggedLine = logs.named("mail.safety_held").find((record) => record.eventId === payroll.eventId);
+      assert.ok(flaggedLine, "the classifier's hold is logged too");
+      assert.deepEqual(
+        [flaggedLine.traceId, flaggedLine.mode, flaggedLine.signal, flaggedLine.screen, flaggedLine.ruleId, flaggedLine.recipientId],
+        [payrollTrace, "shadow", "sensitive_topic", "classifier", "invoice-to-finance", FINANCE_INBOX.id],
+      );
+      const flaggedDecision = logs.named("mail.decided").find((record) => record.eventId === payroll.eventId);
+      assert.deepEqual([flaggedDecision?.reason, flaggedDecision?.reasonDetail, flaggedDecision?.ruleId], ["safety", "sensitive_topic", "invoice-to-finance"]);
+
+      // An ordinary forward writes no such line.
+      const ordinary = await deliver(pool, feed.mail({ subject: "Invoice INV-5040 from Paperco", text: "Please find invoice INV-5040 attached, due in 30 days." }));
+      await decideWithWorker(pool, logs, ordinary.eventId);
+      assert.equal(logs.named("mail.safety_held").filter((record) => record.eventId === ordinary.eventId).length, 0);
+
+      // Nothing of the mail, its addresses or the words that set the screen off is in any line.
+      const everything = logs.lines.join("\n");
+      for (const secret of ["INV-5003", "INV-7001", "stationery", "payroll", "evil-paperco", "billing-desk", "assistant", "preference", feed.sender, sensitive.sender, FINANCE_INBOX.address]) {
+        assert.ok(!everything.includes(secret), `${secret} is not logged`);
       }
     }),
   );
