@@ -2,7 +2,7 @@
 // GET and PATCH /api/agent/schedules, POST (new) and DELETE /api/agent/schedules/[id], GET /api/agent/notices, POST /api/agent/digest/send,
 // and the two email verification routes. Only the caller's own agent is read or changed, and another owner's id is as missing as one that
 // never existed.
-import { send, testDatabaseUrl, withApi, withEnv, type Api } from "./helpers/platform-api";
+import { send, testDatabaseUrl, withApi, withoutPlatform, type Api } from "./helpers/platform-api";
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { test } from "node:test";
@@ -63,13 +63,12 @@ test("every route needs a signed-in owner, and a change needs the app's own orig
 });
 
 test("without the platform database every route says so, as every owner route does", async () => {
-  await withApi(async (api) => {
-    await withEnv({ AQD_PLATFORM_DATABASE_URL: undefined }, async () => {
-      assert.equal((await getSchedules(api)).body.code, "platform_not_configured");
-      for (const reply of [await getNotices(api), await patchSchedule(api, { id: randomUUID(), enabled: false }), await addReminder(api, { at: "in 2h", note: "x" }), await send(digestRoute.POST, api.alice, "POST", "/api/agent/digest/send")]) {
-        assert.equal(reply.status, 503);
-      }
-    });
+  // Needs no database lane: the point is that there is none, so it is neither red nor skipped when the lane is off.
+  await withoutPlatform(async (api) => {
+    assert.equal((await getSchedules(api)).body.code, "platform_not_configured");
+    for (const reply of [await getNotices(api), await patchSchedule(api, { id: randomUUID(), enabled: false }), await addReminder(api, { at: "in 2h", note: "x" }), await send(digestRoute.POST, api.alice, "POST", "/api/agent/digest/send")]) {
+      assert.equal(reply.status, 503);
+    }
   });
 });
 

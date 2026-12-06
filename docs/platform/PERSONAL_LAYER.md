@@ -842,7 +842,7 @@ Two pilot notes. Migration `006_command_turns` has to be run before the app rest
   - comments that explain *why*.
 - **No new npm dependencies.**
 - **Tests.**
-  - Use `node:test` through `npm test`. PostgreSQL tests use the existing per-test-schema helpers in `test/helpers/platform-db.ts` and run when `AQD_TEST_PLATFORM_DB_URL` is set. Run them with `AQD_TEST_PLATFORM_DB_URL=postgresql://postgres:aqd@127.0.0.1:55432/aqd_platform`.
+  - Use `node:test` through `npm test`. PostgreSQL tests use the existing per-test-schema helpers in `test/helpers/platform-db.ts` and run when `AQD_TEST_PLATFORM_DB_URL` is set. Run them with `AQD_TEST_PLATFORM_DB_URL=postgresql://postgres:aqd@127.0.0.1:55432/aqd_platform`. Without it they skip, never fail (a test of what happens with no platform database uses `withoutPlatform` and needs no lane), and `test/platform-lane-canary.test.ts` fails when `CI` is set and the lane is not, so a pipeline cannot go green with the hard-boundary tests skipped.
   - Flue stages use the faux provider as the existing stage tests do. No test reaches a real model or the network.
 - **Every behaviour above needs a test, and so does every hard boundary the PR touches.** In particular:
   - memory and recall never reach `evaluate()` or the classify input (B);

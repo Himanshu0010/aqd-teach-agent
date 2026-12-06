@@ -1,7 +1,7 @@
 // The owner APIs of the personal layer, through the real routes and real sessions: GET and PATCH /api/agent/profile,
 // GET /api/agent/turns, and the owner turns that the routes where the owner already acts record (a skill created or edited,
 // research started, answers submitted, a version approved, an activation changed), best-effort and isolated per agent.
-import { formOf, send, testDatabaseUrl, withApi, withEnv, worker, type Api } from "./helpers/platform-api";
+import { formOf, send, testDatabaseUrl, withApi, withoutPlatform, worker, type Api } from "./helpers/platform-api";
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import * as profileRoute from "../app/api/agent/profile/route";
@@ -45,14 +45,13 @@ test("the profile is for the signed-in owner only, never cached, and says what i
 });
 
 test("without the platform database the profile says so, as every owner route does", async () => {
-  await withApi(async (api) => {
-    await withEnv({ AQD_PLATFORM_DATABASE_URL: undefined }, async () => {
-      const reply = await getProfile(api);
-      assert.equal(reply.status, 503);
-      assert.equal(reply.body.code, "platform_not_configured");
-      assert.equal((await patchProfile(api, { fields: { role: "CFO" } })).status, 503);
-      assert.equal((await getTurns(api)).status, 503);
-    });
+  // Needs no database lane: the point is that there is none, so it is neither red nor skipped when the lane is off.
+  await withoutPlatform(async (api) => {
+    const reply = await getProfile(api);
+    assert.equal(reply.status, 503);
+    assert.equal(reply.body.code, "platform_not_configured");
+    assert.equal((await patchProfile(api, { fields: { role: "CFO" } })).status, 503);
+    assert.equal((await getTurns(api)).status, 503);
   });
 });
 

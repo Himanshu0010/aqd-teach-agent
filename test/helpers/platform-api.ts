@@ -153,6 +153,19 @@ export async function withApi(fn: (api: Api) => Promise<void>, options: { env?: 
   });
 }
 
+/**
+ * For a test of what the owner routes do with no platform database configured: the three signed-in people and the base environment, with
+ * `AQD_PLATFORM_DATABASE_URL` unset, and no PostgreSQL lane needed (so such a test is never red, and never skipped, for lack of one). `pool`
+ * and `agentOf` throw: there is no database to reach.
+ */
+export async function withoutPlatform(fn: (api: Api) => Promise<void>): Promise<void> {
+  const users = await signedInUsers();
+  const none = (): never => {
+    throw new Error("This test runs with no platform database.");
+  };
+  await withEnv({ ...BASE_ENV, AQD_PLATFORM_DATABASE_URL: undefined }, () => fn({ ...users, get pool(): pg.Pool { return none(); }, agentOf: none }));
+}
+
 /** The platform worker's research handlers over fake stages, run to quiescence on demand. */
 export function worker(pool: pg.Pool, hooks: StageHooks = {}) {
   const stages = new FakeStages(hooks);
