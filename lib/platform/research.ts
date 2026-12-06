@@ -40,6 +40,7 @@ import {
   trainItemsById,
 } from "./evidence";
 import { cancelJobs, enqueueJob, type Job } from "./jobs";
+import { settleRemembered } from "./owner/remembered";
 import { interpretOwnerContext, synthesisOwnerContext } from "./owner/stage-context";
 import { freshSimulation, policyReplay, ReplayError, ReplayInterruptedError, type ReplayMetrics } from "./replay";
 import { AuthoringTransitionError, getSkill, ResearchRunNotFoundError, SkillNotFoundError, transitionAuthoring } from "./skills";
@@ -868,8 +869,10 @@ async function runSynthesis(db: Queryable, job: Job, deps: ResearchDeps, run: Ru
   if (!proposal.success || !citesTraining(proposal.output, new Set(index.map((entry) => entry.id)))) {
     return stageFailed(db, job, run.id, ["synthesizing"], "Writing the manual", { ok: false, reason: "invalid_result", detail: "The manual was not valid or cited evidence it was not given." });
   }
-  // The evidence base the owner sees beside the rules is what the platform counted, never what the stage reported.
-  const manual: ManualProposal = { ...proposal.output, coverage: input.coverage };
+  // The evidence base the owner sees beside the rules is what the platform counted, never what the stage reported. A question that says
+  // it remembered an answer keeps its preselected choice only when the source it cites supports it, and its note is written here from
+  // that source, not by the model: a preselected answer is a statement about what the owner said (owner/remembered.ts).
+  const manual: ManualProposal = { ...proposal.output, coverage: input.coverage, questions: settleRemembered(input.owner, proposal.output.questions) };
 
   // The proposal is stored for the replay to read, but not published: the run stays `synthesizing` until the replay is stored.
   const { rowCount } = await db.query(
