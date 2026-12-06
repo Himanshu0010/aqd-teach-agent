@@ -43,7 +43,7 @@ Everything here runs from a checkout on the operator's machine with `gcloud` sig
 | The tunnel token | `/etc/aqd-teach-tunnel.env` (0600 `root`, `TUNNEL_TOKEN=...`) |
 | Data that every deploy and rollback keeps | `/var/lib/aqd-teach-agent` (`AQD_RUNS_DIR=/var/lib/aqd-teach-agent/runs`) |
 | Units | `/etc/systemd/system/aqd-teach-agent.service`, `aqd-platform-worker.service`, `aqd-teach-whatsapp.service`, `aqd-teach-tunnel.service` |
-| Deploy state (each release's recorded units, the deploy history) | `/var/lib/aqd-teach-deploy` (root only) |
+| Deploy state (each release's recorded units, the deploy history, the hand deploy's drop-ins set aside in `legacy-dropins/`) | `/var/lib/aqd-teach-deploy` (root only) |
 | The last install's log | `/var/log/aqd-teach-install.log` (the one before it: `.1`) |
 | The installer a rollback uses | `/usr/local/sbin/aqd-teach-install` (a copy of the last successful deploy's `install.sh`) |
 | Logs | journald only (the VM has no service account, so no Cloud Logging); read over SSH with `ops.sh logs` |
@@ -82,9 +82,18 @@ The VM already runs a hand-deployed version: the app in `/opt/aqd-teach-agent` w
    - replaces a quick-tunnel `AQD_PUBLIC_URL` (`*.trycloudflare.com`) with `https://app.suomoto.law/`, and adds `AQD_RUNS_DIR` and `AQD_PLATFORM_DATABASE_URL=postgresql://aqd-teach@/aqd_platform?host=/var/run/postgresql` when they are missing;
    - adds a 2 GB swapfile once if the VM has no swap (`next build` on 4 GB beside the running platform can run out of memory);
    - unpacks the release into `/opt/aqd-teach-agent.next`, runs `npm ci` and `npm run build` there as `aqd-teach` (the running version keeps serving), creates the role `aqd-teach` and the database `aqd_platform` if they are missing, and runs `npm run platform:migrate`;
-   - records the old units, so a rollback can put the hand-deployed version back exactly; stops the bot (and the worker, from the second deploy on), then the app; moves `/opt/aqd-teach-agent` to `/opt/aqd-teach-agent.prev` and the new tree into its place; installs the four new units (the tunnel unit replaces the quick tunnel); starts them; and waits up to 90 s for `http://127.0.0.1:4310/api/health`.
+   - records the old units, so a rollback can put the hand-deployed version back exactly; stops the bot (and the worker, from the second deploy on), then the app; moves `/opt/aqd-teach-agent` to `/opt/aqd-teach-agent.prev` and the new tree into its place; installs the four new units (the tunnel unit replaces the quick tunnel); starts them; and waits up to 90 s for `http://127.0.0.1:4310/api/health`;
+   - sets aside, with the new units, the hand deploy's drop-ins that point a unit at its old env files (see "The hand deploy's drop-ins" below), so that nothing the old files hold overrides `/etc/aqd-teach-agent.env`.
 
    It ends with a warning that names every required variable without a value. The worker is enabled but not started while `AQD_AGENT_EMAIL_ADDRESS` or `AQD_PLATFORM_DATABASE_URL` is missing.
+
+   **The hand deploy's drop-ins.** The hand-deployed VM had drop-ins such as `aqd-teach-agent.service.d/whatsapp.conf` (`EnvironmentFile=/etc/aqd-teach-whatsapp.env`) and `aqd-teach-whatsapp.service.d/postgres.conf` (`After=` and `Requires=postgresql.service`, and `EnvironmentFile=/etc/aqd-teach-whatsapp-db.env`). A drop-in's `EnvironmentFile=` comes after the unit's own, so its values win over `/etc/aqd-teach-agent.env`: left in place, the old files bring back old values (a dead quick-tunnel `AQD_PUBLIC_URL`) over anything set with `ops.sh set-env`. The carry-over has merged their values by then, so whenever `install.sh` installs the units of a release other than the hand-deployed one, it looks at every drop-in of the app, worker and bot for `EnvironmentFile=` lines in `[Service]` that name one of the hand deploy's env files (`/etc/aqd-teach-whatsapp.env`, `/etc/aqd-teach-whatsapp-db.env`, the old tree's `.env`), and then reloads systemd before the units start:
+   - a drop-in whose only settings are such lines is moved to `/var/lib/aqd-teach-deploy/legacy-dropins/<unit>.<name>` (for example `aqd-teach-agent.whatsapp.conf`);
+   - a drop-in that sets other things too keeps them: its original is saved there under the same naming, and it is rewritten in place with each of those lines turned into a comment that says where the original is (`postgres.conf` keeps `After=` and `Requires=postgresql.service`);
+   - a drop-in it cannot rewrite safely (a line continuation, or an empty `EnvironmentFile=`, which resets the list and with it `/etc/aqd-teach-agent.env`), or one whose saved copy already exists with other text, is left in place with a warning that says what to move by hand; it never stops the deploy;
+   - a drop-in that names none of those files (an operator's own) is left in place with a `NOTE`.
+
+   This runs on every deploy and rollback, so a drop-in that a rollback to the hand-deployed version put back, or that an install from before this step left in place, goes aside on the next one, and once they are aside it does nothing. A rollback to the hand-deployed version puts them back exactly (a rewritten one is replaced by its original, mode and all), since its units read their env files through them.
 4. **Set what the hand deploy never had.** The platform's mail settings are the same values the Email Worker holds as secrets; take them from the operator's local `.env` (or password manager) without printing them:
 
    ```sh
@@ -127,7 +136,7 @@ Deploying the commit that is already running replaces its tree and keeps the rea
 
 - **Automatic.** When the new release's app does not answer `/api/health` within 90 s, `install.sh` prints the app's last log lines, swaps the previous release back (tree and units), restarts it, and exits 1. The failed release is kept in `/opt/aqd-teach-agent.prev` for a look. The last line says whether the release swapped back answers `/api/health`; if a rename or a unit install in that swap fails, it stops there and says what is where.
 - **By hand.** `deploy/vm/ops.sh rollback` swaps `/opt/aqd-teach-agent` and `/opt/aqd-teach-agent.prev`, with the units each release was deployed with, and restarts. Run it again to swap back. It needs one finished deploy (it uses `/usr/local/sbin/aqd-teach-install`).
-- **To the hand-deployed version.** Its own units come back exactly: the app reads its old `.env`, the bot `/etc/aqd-teach-whatsapp.env`, the tunnel is the quick tunnel again (so `app.suomoto.law` stops answering and the public address is a new `trycloudflare.com` one), and the worker unit is removed (`ops.sh restart all` then restarts the other three and notes the worker; `ops.sh restart worker` says it is not installed). Use it only to get going again, then deploy a fixed release.
+- **To the hand-deployed version.** Its own units come back exactly, with the drop-ins set aside in `/var/lib/aqd-teach-deploy/legacy-dropins`: the app reads its old `.env`, the bot `/etc/aqd-teach-whatsapp.env`, the tunnel is the quick tunnel again (so `app.suomoto.law` stops answering and the public address is a new `trycloudflare.com` one), and the worker unit is removed (`ops.sh restart all` then restarts the other three and notes the worker; `ops.sh restart worker` says it is not installed). Use it only to get going again, then deploy a fixed release.
 - **Never rolled back:** the database schema (migrations are forward-only), `/etc/aqd-teach-agent.env`, and the data in `/var/lib/aqd-teach-agent`.
 
 ## Logs and traces
@@ -180,7 +189,8 @@ The tunnel publishes the whole app at `app.suomoto.law` (the dashboard and owner
 | Mail sent to the agent address never shows up | `ops.sh logs app --since 1h` | "Platform email ingress refused a request: …" means the signature or key id differs from the Worker's; "misconfigured" names a missing variable. Nothing at all: the Worker's `INGRESS_URL`. |
 | No mail goes out | `ops.sh status`, `ops.sh logs worker` | `AQD_MAIL_TRANSPORT` unset (the fake transport), `AQD_OUTBOUND_DISABLED=1`, or the dashboard's outbound stop. Sends in `unknown` need an operator (PILOT_RUNBOOK.md, "Incidents"). |
 | `psql` or migrations: "Peer authentication failed" | `/etc/postgresql/15/main/pg_hba.conf` | Local connections need `peer` for the role `aqd-teach`, which matches the system user. |
-| `NOTE: …service.d overrides parts of …` | `systemctl cat <unit>` on the VM | A drop-in from the hand deploy or an operator; it is left in place and wins over the shipped unit. Remove it if it is stale. |
+| `NOTE: …service.d/<name>.conf overrides parts of …` | `systemctl cat <unit>` on the VM | A drop-in from an operator, or what is left of one of the hand deploy's; it is left in place and wins over the shipped unit. Remove it if it is stale. |
+| `WARNING: …conf names an env file of the hand deploy …` | the drop-in, `systemctl cat <unit>` on the VM | A drop-in `install.sh` would not rewrite (see "The hand deploy's drop-ins"); its old env file overrides `/etc/aqd-teach-agent.env`. Move it to the path the warning names (a rollback to the hand-deployed version puts it back from there) or take those lines out, then `sudo systemctl daemon-reload` and `ops.sh restart all`. |
 
 ## Running it locally
 

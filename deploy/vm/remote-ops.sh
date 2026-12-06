@@ -71,7 +71,14 @@ status() {
   done
   printf '%-22s %s\n' health "$(curl -sS --max-time 5 "$HEALTH_URL" 2>&1 || true)"
   for unit in $UNITS; do
-    [ ! -d "$UNIT_DIR/$unit.service.d" ] || echo "NOTE: $UNIT_DIR/$unit.service.d overrides parts of $unit"
+    for file in "$UNIT_DIR/$unit.service.d"/*.conf; do
+      [ ! -f "$file" ] || echo "NOTE: $file overrides parts of $unit"
+    done
+  done
+  for file in "$STATE_DIR/legacy-dropins"/*.conf; do
+    [ -f "$file" ] || continue
+    echo "NOTE: the hand-deployed release's drop-ins are set aside in $STATE_DIR/legacy-dropins (a rollback to it puts them back)"
+    break
   done
   missing=""
   for key in $REQUIRED_KEYS; do grep -q "^$key=..*" "$ENV_FILE" 2>/dev/null || missing="$missing $key"; done

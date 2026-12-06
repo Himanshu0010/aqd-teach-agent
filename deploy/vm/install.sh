@@ -29,8 +29,14 @@ ENV_FILE=/etc/aqd-teach-agent.env
 TUNNEL_ENV=/etc/aqd-teach-tunnel.env
 LEGACY_APP_ENV=$APP_DIR/.env
 LEGACY_WHATSAPP_ENV=/etc/aqd-teach-whatsapp.env
+LEGACY_WHATSAPP_DB_ENV=/etc/aqd-teach-whatsapp-db.env
+# The hand deploy's env files, which the carry-over merges into $ENV_FILE (the last one through the drop-in naming it).
+LEGACY_ENV_FILES="$LEGACY_APP_ENV $LEGACY_WHATSAPP_ENV $LEGACY_WHATSAPP_DB_ENV"
 STATE_DIR=/var/lib/aqd-teach-deploy
 ENV_MIGRATED=$STATE_DIR/env-migrated
+# The hand deploy's drop-ins that point a unit at those files, set aside while a release whose units read $ENV_FILE
+# runs, as <unit>.<drop-in name> (retire_legacy_dropins); a rollback to the hand-deployed release puts them back.
+LEGACY_DROPINS=$STATE_DIR/legacy-dropins
 UNIT_DIR=/etc/systemd/system
 LOG=/var/log/aqd-teach-install.log
 LOCK=/run/lock/aqd-teach-install.lock
@@ -50,6 +56,8 @@ MIN_FREE_KB=$((2 * 1024 * 1024))
 # the tunnel keeps running through the swap (the edge answers 502 for those seconds, and the Email Worker asks the
 # sender to retry) and is restarted last, which also moves it onto a changed unit.
 UNITS="aqd-teach-agent aqd-platform-worker aqd-teach-whatsapp aqd-teach-tunnel"
+# The units that read $ENV_FILE.
+ENV_UNITS="aqd-teach-agent aqd-platform-worker aqd-teach-whatsapp"
 # Names only. Without these the app, the bot or the worker cannot do its job.
 REQUIRED_KEYS="AQD_RUNS_DIR AQD_PUBLIC_URL AQD_WHATSAPP_RPC_TOKEN ANTHROPIC_API_KEY STEEL_API_KEY AQD_PLATFORM_DATABASE_URL AQD_AGENT_EMAIL_ADDRESS AQD_EMAIL_INGRESS_SECRET AQD_EMAIL_INGRESS_KEY_ID"
 WORKER_KEYS="AQD_PLATFORM_DATABASE_URL AQD_AGENT_EMAIL_ADDRESS"
@@ -80,7 +88,8 @@ if [ "${AQD_INSTALL_DETACHED:-}" != 1 ]; then
   exit "$status"
 fi
 
-# Temp files that hold env values: each is renamed into place when complete, and removed if the install stops first.
+# Temp files that hold env values (and rewritten drop-ins): each is renamed into place when complete, and removed if
+# the install stops first.
 ENV_TEMPS=""
 remove_env_temps() {
   for env_temp in $ENV_TEMPS; do rm -f "$env_temp"; done
@@ -147,7 +156,7 @@ as_postgres() { (cd / && runuser -u postgres -- "$@"); }
 
 preflight() {
   step "preflight"
-  for tool in curl flock runuser setsid systemctl tar psql; do
+  for tool in cmp curl flock runuser setsid systemctl tar psql; do
     command -v "$tool" >/dev/null 2>&1 || fail "$tool is not installed"
   done
   [ -x "$NODE_BIN/node" ] || fail "Node 22 is expected at $NODE_BIN/node (a symlink to the unpacked Node 22 release)"
@@ -177,9 +186,6 @@ preflight() {
   [ "$free_kb" -ge "$MIN_FREE_KB" ] ||
     fail "only $((free_kb / 1024)) MB free on /opt; a release needs about 1 GB (ops.sh cleanup removes old /opt/aqd-teach-agent.pre-* trees)"
   say "free on /opt: $((free_kb / 1024)) MB"
-  for unit in $UNITS; do
-    [ ! -d "$UNIT_DIR/$unit.service.d" ] || warn "$UNIT_DIR/$unit.service.d overrides parts of $unit.service; it is left in place (systemctl cat $unit)"
-  done
 }
 
 # A rerun after a failure inside the swap finds a release out of place; put a runnable one back in $APP_DIR first.
@@ -560,6 +566,122 @@ stop_units() {
   [ ! -f "$UNIT_DIR/aqd-teach-agent.service" ] || systemctl stop aqd-teach-agent.service || true
 }
 
+# The hand deploy's drop-ins. A drop-in's EnvironmentFile= comes after the unit's own, so systemd lets its values win
+# over $ENV_FILE: one that still names an old env file brings back the old values (a dead quick-tunnel AQD_PUBLIC_URL)
+# over everything set with ops.sh set-env. What to do with one drop-in ($1) of a unit that reads $ENV_FILE, by its
+# EnvironmentFile= lines in [Service] that name a file of $LEGACY_ENV_FILES ("legacy lines"); prints one word:
+#   keep     it has none (an operator's own drop-in, or one rewritten already)
+#   move     the legacy lines are all it sets: the whole file goes aside
+#   rewrite  it sets other things too (After=postgresql.service, Requires=, Environment=, ...): when $2 is given, the
+#            file without its legacy lines is written there, each replaced by a comment with $3
+#   unsafe   it has legacy lines, but also a line continuation (a trailing backslash) or an empty EnvironmentFile= (which
+#            resets the list, $ENV_FILE included): taking lines out one by one could change what the rest means
+legacy_dropin_plan() {
+  awk -v legacy="$LEGACY_ENV_FILES" -v out="${2:-}" -v note="${3:-}" '
+    BEGIN { n = split(legacy, files, " "); for (i = 1; i <= n; i++) known[files[i]] = 1 }
+    {
+      text = $0
+      sub(/^[ \t]+/, "", text)
+      sub(/[ \t]+$/, "", text)
+      if (text ~ /\\$/) unsafe = 1
+      if (text ~ /^\[.*\]$/) { section = text; kept[++k] = $0; next }
+      if (section == "[Service]" && text ~ /^EnvironmentFile[ \t]*=/) {
+        value = text
+        sub(/^EnvironmentFile[ \t]*=[ \t]*/, "", value)
+        sub(/^-/, "", value)
+        if (value == "") unsafe = 1
+        else if (value in known) { legacy_lines++; kept[++k] = "# " text " " note; next }
+      }
+      if (text != "" && text !~ /^[#;]/) other = 1
+      kept[++k] = $0
+    }
+    END {
+      if (!legacy_lines) print "keep"
+      else if (unsafe) print "unsafe"
+      else if (!other) print "move"
+      else {
+        if (out != "") { for (i = 1; i <= k; i++) print kept[i] > out; close(out) }
+        print "rewrite"
+      }
+    }
+  ' "$1"
+}
+
+# Sets the hand deploy's drop-ins aside, for a release whose units read $ENV_FILE. The carry-over merged the values of
+# every env file the old units and their drop-ins name, before the first such release was activated; the files stay
+# where they are. On every activation, so it also catches drop-ins that a rollback to the hand-deployed release put
+# back or that an install from before this step left in place, and does nothing once they are aside. Not in
+# prepare_env: until the swap the hand-deployed release runs, and must still read its own files if it restarts.
+# A drop-in it cannot set aside stays in place with a warning; it never stops the activation. activate_units reloads
+# systemd afterwards.
+retire_legacy_dropins() {
+  for unit in $ENV_UNITS; do
+    for file in "$UNIT_DIR/$unit.service.d"/*.conf; do
+      [ -f "$file" ] || continue
+      plan=$(legacy_dropin_plan "$file") || plan=""
+      case $plan in move | rewrite | unsafe) ;; *) continue ;; esac
+      saved=$LEGACY_DROPINS/$unit.${file##*/}
+      if [ "$plan" = unsafe ]; then
+        warn "$file names an env file of the hand deploy, whose values then override $ENV_FILE, but it has a line continuation or an empty EnvironmentFile=, which this does not rewrite: it is left in place. Move it to $saved by hand (a rollback to the hand-deployed release puts it back from there), or take those lines out; then systemctl daemon-reload and ops.sh restart all"
+        continue
+      fi
+      # A copy kept from before: the same file (a run cut off after saving it) is fine, another one is not replaced.
+      if [ -e "$saved" ] && ! cmp -s "$file" "$saved"; then
+        warn "$file names an env file of the hand deploy, whose values then override $ENV_FILE; it is left in place because $saved, kept from before, differs from it. Compare the two and move one of them by hand"
+        continue
+      fi
+      if [ ! -d "$LEGACY_DROPINS" ] && ! install -d -m 0700 "$LEGACY_DROPINS"; then
+        warn "could not create $LEGACY_DROPINS; $file is left in place and overrides $ENV_FILE"
+        continue
+      fi
+      if [ "$plan" = move ]; then
+        if mv -f "$file" "$saved"; then
+          say "moved $file to $saved: it only pointed $unit.service at env files of the hand deploy, whose values are in $ENV_FILE"
+        else
+          warn "could not move $file to $saved; it is left in place and overrides $ENV_FILE"
+        fi
+        continue
+      fi
+      # The original first (a copy renamed into place), then the file without its legacy lines in its place.
+      if [ ! -e "$saved" ] && ! { cp -p "$file" "$saved.new" && mv -f "$saved.new" "$saved"; }; then
+        warn "could not save $file to $saved; it is left in place and overrides $ENV_FILE"
+        continue
+      fi
+      dropin_temp=$(mktemp "$file.XXXXXX") || { warn "could not rewrite $file; it is left in place and overrides $ENV_FILE"; continue; }
+      ENV_TEMPS="$ENV_TEMPS $dropin_temp"
+      if legacy_dropin_plan "$file" "$dropin_temp" "(set aside by install.sh: its values are in $ENV_FILE; the original drop-in is $saved)" >/dev/null &&
+        chmod 0644 "$dropin_temp" && chown root:root "$dropin_temp" && mv -f "$dropin_temp" "$file"; then
+        say "rewrote $file without its EnvironmentFile= lines naming env files of the hand deploy (their values are in $ENV_FILE); the original is $saved"
+      else
+        warn "could not rewrite $file; it is left in place and overrides $ENV_FILE (the original is saved as $saved)"
+      fi
+    done
+  done
+}
+
+# Puts the drop-ins retire_legacy_dropins set aside back exactly as they were (a rewritten one is replaced by its
+# original), for the hand-deployed release, whose units read their env files through them.
+restore_legacy_dropins() {
+  for saved in "$LEGACY_DROPINS"/*.conf; do
+    [ -f "$saved" ] || continue
+    entry=${saved##*/}
+    unit=""
+    for candidate in $ENV_UNITS; do
+      case $entry in "$candidate".?*) unit=$candidate ;; esac
+    done
+    if [ -z "$unit" ]; then
+      warn "$saved is not named <unit>.<drop-in> for one of the units $ENV_UNITS; it is not put back"
+      continue
+    fi
+    dropin=$UNIT_DIR/$unit.service.d/${entry#"$unit".}
+    if { [ -d "${dropin%/*}" ] || install -d -m 0755 "${dropin%/*}"; } && mv -f "$saved" "$dropin"; then
+      say "put back $dropin, a drop-in of the hand-deployed release"
+    else
+      warn "could not put $saved back as $dropin; the hand-deployed $unit.service reads its env files through it: move it back by hand, then systemctl daemon-reload and ops.sh restart all"
+    fi
+  done
+}
+
 # Installs the recorded units of a release: each unit it has is installed, enabled and started; a unit it does not have
 # (the worker, for the hand-deployed release) is stopped, disabled and removed. Every step that matters checks its own
 # result: swap_releases calls this from an `if`, where set -e does nothing.
@@ -580,6 +702,17 @@ activate_units() {
       say "removed $unit.service (release $id has none)"
     fi
   done
+  # The hand deploy's drop-ins: back for its own release, aside for every other (they would override $ENV_FILE).
+  if [ "$id" = legacy ]; then
+    restore_legacy_dropins
+  else
+    retire_legacy_dropins
+    for unit in $present; do
+      for file in "$UNIT_DIR/$unit.service.d"/*.conf; do
+        [ ! -f "$file" ] || say "NOTE: $file overrides parts of $unit.service and is left in place (systemctl cat $unit)"
+      done
+    done
+  fi
   systemctl daemon-reload ||
     fail "systemctl daemon-reload failed after installing the units of release $id (now in $APP_DIR); its units are stopped"
   for unit in $present; do

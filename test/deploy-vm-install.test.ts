@@ -31,6 +31,12 @@ const SHELLS = has("dash") ? ["dash", "sh"] : ["sh"];
 const which = (command: string) => execFileSync("sh", ["-c", `command -v ${command}`], { encoding: "utf8" }).trim();
 const REAL_MV = which("mv");
 const REAL_INSTALL = which("install");
+const ENV_UNITS = ["aqd-teach-agent", "aqd-platform-worker", "aqd-teach-whatsapp"];
+const AGENT_DROPIN = "etc/systemd/system/aqd-teach-agent.service.d/whatsapp.conf";
+const WHATSAPP_DROPIN = "etc/systemd/system/aqd-teach-whatsapp.service.d/postgres.conf";
+const LEGACY_DROPINS = "var/lib/aqd-teach-deploy/legacy-dropins";
+// The env file as the shipped units name it (the units are installed as shipped, not moved under the temp root).
+const UNIT_ENV_FILE = "/etc/aqd-teach-agent.env";
 
 /** Paths a rewritten script may still name outside the temp root: none of them is reached with the stubs below. */
 const UNREACHED_PATHS: Record<string, string[]> = {
@@ -109,12 +115,15 @@ printf 'node %s\\n' "$*" >> "${root}/node.log"
     );
     writeExecutable(this.p("usr/local/bin/cloudflared"), "exit 0");
     writeFileSync(this.p("etc/aqd-teach-tunnel.env"), "TUNNEL_TOKEN=test-tunnel-token-value\n");
-    // systemd: records every call; daemon-reload fails when asked to.
+    // systemd: records every call; daemon-reload fails when asked to, and otherwise notes the drop-ins it would read
+    // now, each with its number of EnvironmentFile= lines.
     this.stub("systemctl", `printf '%s\\n' "$*" >> "${root}/systemctl.log"
 case $1 in
   is-active) echo active ;;
   show) echo 0 ;;
-  daemon-reload) [ ! -f "${root}/flags/fail-daemon-reload" ] || exit 1 ;;
+  daemon-reload)
+    [ ! -f "${root}/flags/fail-daemon-reload" ] || exit 1
+    (cd "${root}/etc/systemd/system" && for f in *.service.d/*.conf; do [ ! -f "$f" ] || printf '%s:%s ' "$f" "$(grep -c '^EnvironmentFile' "$f")"; done; echo) >> "${root}/daemon-reloads" ;;
 esac
 exit 0`);
     // /api/health answers for the release in /opt/aqd-teach-agent unless flags/unhealthy names it.
@@ -272,11 +281,53 @@ exec ${REAL_MV} "$@"`);
     return values;
   }
 
+  /** The EnvironmentFile= list systemd builds for a unit: its unit file, then its drop-ins in lexical order. */
+  environmentFiles(unit: string): string[] {
+    const dir = this.p(`etc/systemd/system/${unit}.service.d`);
+    const dropIns = existsSync(dir) ? readdirSync(dir).filter((name) => name.endsWith(".conf")).sort() : [];
+    let files: string[] = [];
+    for (const file of [this.p(`etc/systemd/system/${unit}.service`), ...dropIns.map((name) => path.join(dir, name))]) {
+      if (!existsSync(file)) continue;
+      let section = "";
+      for (const raw of readFileSync(file, "utf8").split("\n")) {
+        const line = raw.trim();
+        if (/^\[.*\]$/.test(line)) section = line;
+        const setting = /^EnvironmentFile\s*=\s*(.*)$/.exec(line);
+        if (section !== "[Service]" || !setting) continue;
+        files = setting[1] === "" ? [] : [...files, setting[1]!.replace(/^-/, "")];
+      }
+    }
+    return files;
+  }
+
+  /** Every drop-in installed or set aside, as path to text and mode. */
+  dropIns(): Record<string, { text: string; mode: number }> {
+    const found: Record<string, { text: string; mode: number }> = {};
+    const unitDir = "etc/systemd/system";
+    const dirs = [
+      ...readdirSync(this.p(unitDir)).filter((name) => name.endsWith(".service.d")).map((name) => `${unitDir}/${name}`),
+      ...(existsSync(this.p(LEGACY_DROPINS)) ? [LEGACY_DROPINS] : []),
+    ];
+    for (const dir of dirs) {
+      for (const name of readdirSync(this.p(dir))) {
+        const file = this.p(`${dir}/${name}`);
+        found[`${dir}/${name}`] = { text: readFileSync(file, "utf8"), mode: statSync(file).mode & 0o777 };
+      }
+    }
+    return found;
+  }
+
+  /** What the last daemon-reload saw: each drop-in with its number of EnvironmentFile= lines. */
+  lastDaemonReload(): string {
+    return readFileSync(this.p("daemon-reloads"), "utf8").trim().split("\n").at(-1)!.trim();
+  }
+
   /**
-   * The hand-deployed platform the first deploy finds: the app's tree with its .env, the bot's env file, units that
-   * set variables every way systemd allows, and the quick tunnel.
+   * The hand-deployed platform the first deploy finds: the app's tree with its .env, the bot's env files, units that
+   * set variables every way systemd allows, the drop-ins the live VM had, and the quick tunnel. Returns those
+   * drop-ins as path to text and mode.
    */
-  handDeployed() {
+  handDeployed(): Record<string, { text: string; mode: number }> {
     const root = this.root;
     mkdirSync(this.p("opt/aqd-teach-agent"), { recursive: true });
     writeFileSync(this.p("opt/aqd-teach-agent/package.json"), "{}\n");
@@ -297,7 +348,11 @@ exec ${REAL_MV} "$@"`);
         "",
       ].join("\n"),
     );
-    writeFileSync(this.p("etc/aqd-teach-whatsapp.env"), "SHARED=from-whatsapp\nAQD_WHATSAPP_RPC_TOKEN=test-rpc-token-value\n");
+    writeFileSync(
+      this.p("etc/aqd-teach-whatsapp.env"),
+      "SHARED=from-whatsapp\nAQD_WHATSAPP_RPC_TOKEN=test-rpc-token-value\nAQD_PUBLIC_URL=https://dead-quick-tunnel.trycloudflare.com\n",
+    );
+    writeFileSync(this.p("etc/aqd-teach-whatsapp-db.env"), "AQD_WHATSAPP_DATABASE_URL=postgresql://whatsapp-db-test-value\n");
     writeFileSync(this.p("etc/extra-a.env"), "LATER_FILE=from-a\nONLY_A=a\n");
     writeFileSync(this.p("etc/extra-b.env"), "LATER_FILE=from-b\n");
     const unitDir = this.p("etc/systemd/system");
@@ -331,6 +386,21 @@ exec ${REAL_MV} "$@"`);
       ].join("\n"),
     );
     writeFileSync(path.join(unitDir, "aqd-teach-tunnel.service"), "[Service]\nExecStart=/usr/local/bin/cloudflared tunnel --url http://127.0.0.1:4310\n");
+    // The live VM's drop-ins: one that only points the app at the bot's env file, one that also orders the bot after
+    // PostgreSQL (and is 0640, to show the mode comes back too).
+    const dropIns: Record<string, { text: string; mode: number }> = {
+      [AGENT_DROPIN]: { text: `[Service]\nEnvironmentFile=${root}/etc/aqd-teach-whatsapp.env\n`, mode: 0o644 },
+      [WHATSAPP_DROPIN]: {
+        text: `[Unit]\nAfter=postgresql.service\nRequires=postgresql.service\n\n[Service]\nEnvironmentFile=${root}/etc/aqd-teach-whatsapp-db.env\n`,
+        mode: 0o640,
+      },
+    };
+    for (const [relative, { text, mode }] of Object.entries(dropIns)) {
+      mkdirSync(path.dirname(this.p(relative)), { recursive: true });
+      writeFileSync(this.p(relative), text);
+      chmodSync(this.p(relative), mode);
+    }
+    return dropIns;
   }
 
   cleanup() {
@@ -364,7 +434,7 @@ function deployedTwice(vm: Vm): { c1: string; c2: string } {
 for (const shell of SHELLS) {
   test(`install.sh (${shell}): the first deploy moves the hand-deployed release aside and carries its configuration over`, () => {
     withVm((vm) => {
-      vm.handDeployed();
+      const dropIns = vm.handDeployed();
       const c1 = vm.release();
       const run = vm.deploy(c1);
       assertOk(run, "deploy");
@@ -411,11 +481,31 @@ for (const shell of SHELLS) {
       // What it cannot carry over exactly it names, so the operator sets it by hand.
       assert.match(run.output, /WARNING: not carried over from Environment= of aqd-teach-agent\.service[^\n]*: ESCAPED SPECIFIER HASHED \(set each/);
       assert.match(run.output, /NOTE: [^\n]*\.env sets DUP more than once; the last value/);
-      assert.match(run.output, /NOTE: [^\n]*aqd-teach-whatsapp\.env has other values for SHARED;/);
+      assert.match(run.output, /NOTE: [^\n]*aqd-teach-whatsapp\.env has other values for SHARED AQD_PUBLIC_URL;/);
       assert.match(run.output, /NOTE: [^\n]*extra-a\.env has other values for LATER_FILE;/);
       assert.doesNotMatch(run.output, /has other values for DUP/, "a name repeated within one file is no conflict between sources");
+      // The hand deploy's drop-ins (O1): their values are carried over (the bot's database through postgres.conf), and
+      // then none of them points a unit at an old env file, so nothing overrides the env file. Before the fix
+      // whatsapp.conf stayed, and the app read the dead quick tunnel's AQD_PUBLIC_URL from the bot's env file.
+      assert.equal(env.get("AQD_WHATSAPP_DATABASE_URL"), "postgresql://whatsapp-db-test-value");
+      for (const unit of ENV_UNITS) assert.deepEqual(vm.environmentFiles(unit), [UNIT_ENV_FILE], `${unit} reads the env file only`);
+      assert.ok(!existsSync(vm.p(AGENT_DROPIN)), "the drop-in that only named an old env file is set aside");
+      const saved = vm.dropIns();
+      assert.deepEqual(saved[`${LEGACY_DROPINS}/aqd-teach-agent.whatsapp.conf`], dropIns[AGENT_DROPIN]);
+      assert.deepEqual(saved[`${LEGACY_DROPINS}/aqd-teach-whatsapp.postgres.conf`], dropIns[WHATSAPP_DROPIN], "the original of the rewritten drop-in, mode and all");
+      // The one that also orders the bot after PostgreSQL keeps that, and only that.
+      const postgres = readFileSync(vm.p(WHATSAPP_DROPIN), "utf8");
+      assert.match(postgres, /^\[Unit\]\nAfter=postgresql\.service\nRequires=postgresql\.service\n/);
+      assert.doesNotMatch(postgres, /^\s*EnvironmentFile/m);
+      assert.match(postgres, /^# EnvironmentFile=\S+aqd-teach-whatsapp-db\.env \(set aside by install\.sh: its values are in \S+aqd-teach-agent\.env; the original drop-in is \S+aqd-teach-whatsapp\.postgres\.conf\)$/m);
+      assert.deepEqual(readdirSync(path.dirname(vm.p(WHATSAPP_DROPIN))), ["postgres.conf"], "no temp file is left beside it");
+      // systemd was reloaded with them aside, before the units started.
+      assert.equal(vm.lastDaemonReload(), "aqd-teach-agent.service.d/override.conf:0 aqd-teach-whatsapp.service.d/postgres.conf:0");
+      assert.match(run.output, /moved \S+aqd-teach-agent\.service\.d\/whatsapp\.conf to \S+legacy-dropins\/aqd-teach-agent\.whatsapp\.conf/);
+      assert.match(run.output, /rewrote \S+aqd-teach-whatsapp\.service\.d\/postgres\.conf without its EnvironmentFile= lines/);
+      assert.match(run.output, /NOTE: \S+override\.conf overrides parts of aqd-teach-agent\.service and is left in place/);
       // Names only, never a value.
-      for (const value of ["dup-second-value", "from-app", "from-whatsapp", "test-rpc-token-value", "test-tunnel-token-value", "one two", "drop-in-value", "from-b", "a quoted value"]) {
+      for (const value of ["dup-second-value", "from-app", "from-whatsapp", "test-rpc-token-value", "test-tunnel-token-value", "one two", "drop-in-value", "from-b", "a quoted value", "whatsapp-db-test-value", "dead-quick-tunnel"]) {
         assert.ok(!run.output.includes(value), `the install printed a value: ${value}`);
       }
 
@@ -536,6 +626,114 @@ test("install.sh: a rollback to the hand-deployed release puts its own units bac
     assert.equal(readFileSync(vm.p("etc/systemd/system/aqd-teach-agent.service"), "utf8"), legacyAgent);
     assert.ok(!existsSync(vm.p("etc/systemd/system/aqd-platform-worker.service")));
     assert.match(readFileSync(vm.p("systemctl.log"), "utf8"), /^disable --now aqd-platform-worker\.service$/m);
+  });
+});
+
+test("install.sh: a rollback to the hand-deployed release puts its drop-ins back exactly; the next release sets them aside again (O1)", () => {
+  withVm((vm) => {
+    const originals = vm.handDeployed();
+    const before = vm.dropIns();
+    const c1 = vm.release();
+    assertOk(vm.deploy(c1), "deploy");
+    const aside = vm.dropIns();
+    // ops.sh status names each drop-in still in place, and says where the hand deploy's went.
+    const status = vm.remoteOps("main status");
+    assert.match(status.output, /NOTE: \S+aqd-teach-whatsapp\.service\.d\/postgres\.conf overrides parts of aqd-teach-whatsapp\n/);
+    assert.doesNotMatch(status.output, /whatsapp\.conf overrides/);
+    assert.match(status.output, /NOTE: the hand-deployed release's drop-ins are set aside in \S+legacy-dropins/);
+
+    const back = vm.rollback();
+    assertOk(back, "rollback to the hand-deployed release");
+    assert.doesNotMatch(vm.remoteOps("main status").output, /set aside in/);
+    assert.deepEqual(vm.dropIns(), before, "every drop-in as it was, text and mode, and nothing left aside");
+    assert.deepEqual(readdirSync(vm.p(LEGACY_DROPINS)), []);
+    assert.deepEqual(vm.environmentFiles("aqd-teach-agent"), [vm.p("etc/aqd-teach-whatsapp.env")]);
+    assert.deepEqual(vm.environmentFiles("aqd-teach-whatsapp"), [
+      vm.p("etc/aqd-teach-whatsapp.env"),
+      vm.p("etc/extra-a.env"),
+      vm.p("etc/extra-b.env"),
+      vm.p("etc/aqd-teach-whatsapp-db.env"),
+    ]);
+    assert.equal(vm.lastDaemonReload(), "aqd-teach-agent.service.d/override.conf:0 aqd-teach-agent.service.d/whatsapp.conf:1 aqd-teach-whatsapp.service.d/postgres.conf:1");
+    assert.match(back.output, /put back \S+aqd-teach-agent\.service\.d\/whatsapp\.conf, a drop-in of the hand-deployed release/);
+    assert.match(back.output, /put back \S+aqd-teach-whatsapp\.service\.d\/postgres\.conf/);
+    assert.ok(Object.keys(originals).every((relative) => existsSync(vm.p(relative))));
+
+    // Rolling forward again (ops.sh rollback a second time) sets them aside as the deploy did.
+    assertOk(vm.rollback(), "rollback to c1");
+    assert.equal(vm.releaseIn("opt/aqd-teach-agent"), c1);
+    assert.deepEqual(vm.dropIns(), aside);
+    for (const unit of ENV_UNITS) assert.deepEqual(vm.environmentFiles(unit), [UNIT_ENV_FILE], unit);
+
+    // Once they are aside, a deploy has nothing to do with them.
+    const c2 = vm.release();
+    const run = vm.deploy(c2);
+    assertOk(run, "deploy c2");
+    assert.deepEqual(vm.dropIns(), aside);
+    assert.doesNotMatch(run.output, /moved \S+\.conf|rewrote \S+\.conf|WARNING: \S+\.conf/);
+  });
+});
+
+test("install.sh: drop-ins an earlier install left in place on a migrated VM are set aside by the next deploy, without a second carry-over (O1)", () => {
+  withVm((vm) => {
+    const originals = vm.handDeployed();
+    const c1 = vm.release();
+    assertOk(vm.deploy(c1), "deploy c1");
+    // The live VM after the install before this fix: the env file written and marked migrated, the drop-ins still in
+    // place, and the operator having set a value the bot's old env file also has.
+    for (const [relative, { text, mode }] of Object.entries(originals)) {
+      writeFileSync(vm.p(relative), text);
+      chmodSync(vm.p(relative), mode);
+    }
+    rmSync(vm.p(LEGACY_DROPINS), { recursive: true });
+    assertOk(vm.remoteOps("main set-env AQD_PUBLIC_URL <<'END'\nhttps://app.example.test/\nEND"), "set-env");
+    const envBefore = readFileSync(vm.p("etc/aqd-teach-agent.env"), "utf8");
+    assert.deepEqual(vm.environmentFiles("aqd-teach-agent"), [UNIT_ENV_FILE, vm.p("etc/aqd-teach-whatsapp.env")], "the stale file wins (the defect)");
+
+    const c2 = vm.release();
+    const run = vm.deploy(c2);
+    assertOk(run, "deploy c2");
+    assert.doesNotMatch(run.output, /carrying over/, "the carry-over ran once, on the first deploy");
+    assert.equal(readFileSync(vm.p("etc/aqd-teach-agent.env"), "utf8"), envBefore);
+    assert.equal(vm.envFile().get("AQD_PUBLIC_URL"), "https://app.example.test/");
+    for (const unit of ENV_UNITS) assert.deepEqual(vm.environmentFiles(unit), [UNIT_ENV_FILE], unit);
+    const saved = vm.dropIns();
+    assert.deepEqual(saved[`${LEGACY_DROPINS}/aqd-teach-agent.whatsapp.conf`], originals[AGENT_DROPIN]);
+    assert.deepEqual(saved[`${LEGACY_DROPINS}/aqd-teach-whatsapp.postgres.conf`], originals[WHATSAPP_DROPIN]);
+  });
+});
+
+test("install.sh: a drop-in it cannot safely rewrite, or whose kept copy differs, stays in place with a warning (O1)", () => {
+  withVm((vm) => {
+    const originals = vm.handDeployed();
+    const root = vm.root;
+    const write = (relative: string, text: string) => {
+      mkdirSync(path.dirname(vm.p(relative)), { recursive: true });
+      writeFileSync(vm.p(relative), text);
+    };
+    const kept: Record<string, string> = {
+      // A reset before the old file: taking only that line out would leave the unit without the env file.
+      "etc/systemd/system/aqd-teach-whatsapp.service.d/reset.conf": `[Service]\nEnvironmentFile=\nEnvironmentFile=${root}/etc/aqd-teach-whatsapp.env\n`,
+      // A continued line, which a line-by-line rewrite could join to another.
+      "etc/systemd/system/aqd-teach-whatsapp.service.d/continued.conf": `[Service]\nExecStartPre=/bin/true \\\n  --flag\nEnvironmentFile=${root}/etc/aqd-teach-whatsapp-db.env\n`,
+      // An operator's own env file, which is none of the hand deploy's.
+      "etc/systemd/system/aqd-teach-agent.service.d/operator.conf": `[Service]\nEnvironmentFile=${root}/etc/extra-b.env\n`,
+      // A copy kept from before where whatsapp.conf would go, with other text.
+      [`${LEGACY_DROPINS}/aqd-teach-agent.whatsapp.conf`]: "[Service]\n# kept by hand\n",
+    };
+    for (const [relative, text] of Object.entries(kept)) write(relative, text);
+
+    const run = vm.deploy(vm.release());
+    assertOk(run, "deploy");
+    for (const [relative, text] of Object.entries(kept)) assert.equal(readFileSync(vm.p(relative), "utf8"), text, `${relative} is untouched`);
+    assert.equal(readFileSync(vm.p(AGENT_DROPIN), "utf8"), originals[AGENT_DROPIN]!.text, "whatsapp.conf is left in place");
+    assert.match(run.output, /WARNING: \S+reset\.conf names an env file of the hand deploy[^\n]*line continuation or an empty EnvironmentFile=[^\n]*left in place/);
+    assert.match(run.output, /WARNING: \S+continued\.conf names an env file of the hand deploy[^\n]*left in place/);
+    assert.match(run.output, /WARNING: \S+aqd-teach-agent\.service\.d\/whatsapp\.conf [^\n]*left in place because \S+aqd-teach-agent\.whatsapp\.conf, kept from before, differs/);
+    assert.match(run.output, /NOTE: \S+operator\.conf overrides parts of aqd-teach-agent\.service/);
+    assert.doesNotMatch(run.output, /operator\.conf names an env file/);
+    // The drop-ins it can handle still are.
+    assert.doesNotMatch(readFileSync(vm.p(WHATSAPP_DROPIN), "utf8"), /^EnvironmentFile/m);
   });
 });
 
@@ -677,11 +875,11 @@ test("remote-ops restart all restarts the units that are installed, and a named 
 // --- the parsers, on their own -------------------------------------------------------------------------------------
 
 /** One shell function of install.sh, run on its own with the given stdin. */
-function runFunction(name: string, input: string, args: string[] = []): string {
+function runFunction(name: string, input: string, args: string[] = [], env: Record<string, string> = {}): string {
   const text = readFileSync(path.join(deployDir, "install.sh"), "utf8");
   const match = new RegExp(`^${name}\\(\\) \\{\\n[\\s\\S]*?\\n\\}\\n`, "m").exec(text);
   assert.ok(match, `install.sh has no ${name}()`);
-  return execFileSync(SHELLS[0]!, ["-c", `set -eu\n${match[0]}\n${name} "$@"`, "sh", ...args], { input, encoding: "utf8" });
+  return execFileSync(SHELLS[0]!, ["-c", `set -eu\n${match[0]}\n${name} "$@"`, "sh", ...args], { input, encoding: "utf8", env: { ...process.env, ...env } });
 }
 
 test("install.sh splits Environment= as systemd does, and names what an env file cannot hold as written (F4)", () => {
@@ -716,6 +914,42 @@ test("install.sh reads an env file as dotenv, node --env-file and systemd do: th
     writeFileSync(file, "export A=1\nB=x\r\n# A=comment\n  A=2\n\nC\n=x\n1X=2\nA=3\nexport\tD=4\n");
     const items = runFunction("env_file_items", "", [file]).split("\n").filter(Boolean);
     assert.deepEqual(items, ["+B=x", "+A=3", "+D=4", "~A"]);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("install.sh sets a drop-in aside only when its EnvironmentFile= lines naming the hand deploy's env files come out cleanly (O1)", () => {
+  const dir = mkdtempSync(path.join(tmpdir(), "aqd-dropin-"));
+  try {
+    const legacy = "/etc/aqd-teach-whatsapp.env /etc/aqd-teach-whatsapp-db.env /opt/aqd-teach-agent/.env";
+    const cases: [string, string, string?][] = [
+      ["[Service]\nEnvironmentFile=/etc/aqd-teach-whatsapp.env\n", "move"],
+      ["# by hand\n[Service]\nEnvironmentFile=-/etc/aqd-teach-whatsapp.env\n\n; done\n", "move"],
+      ["  [Service]\n  EnvironmentFile = /etc/aqd-teach-whatsapp-db.env  \nEnvironmentFile=/opt/aqd-teach-agent/.env\n", "move"],
+      [
+        "[Unit]\nAfter=postgresql.service\n[Service]\nEnvironmentFile=/etc/aqd-teach-whatsapp-db.env\n",
+        "rewrite",
+        "[Unit]\nAfter=postgresql.service\n[Service]\n# EnvironmentFile=/etc/aqd-teach-whatsapp-db.env NOTE\n",
+      ],
+      ["[Service]\nEnvironmentFile=/etc/aqd-teach-whatsapp.env\nEnvironment=X=1\n", "rewrite", "[Service]\n# EnvironmentFile=/etc/aqd-teach-whatsapp.env NOTE\nEnvironment=X=1\n"],
+      ["[Service]\nEnvironment=X=1\n", "keep"],
+      ["[Service]\nEnvironmentFile=/etc/some-other.env\n", "keep"],
+      ["[Service]\nEnvironmentFile=/etc/aqd-teach-whatsapp.env.bak\n", "keep"],
+      ["[Unit]\nEnvironmentFile=/etc/aqd-teach-whatsapp.env\n", "keep"],
+      ["[Service]\nEnvironmentFile=\nEnvironmentFile=/etc/aqd-teach-whatsapp.env\n", "unsafe"],
+      ["[Service]\nExecStartPre=/bin/true \\\n  --flag\nEnvironmentFile=/etc/aqd-teach-whatsapp.env\n", "unsafe"],
+    ];
+    for (const [input, plan, rewritten] of cases) {
+      const file = path.join(dir, "drop-in.conf");
+      const out = path.join(dir, "out");
+      writeFileSync(file, input);
+      rmSync(out, { force: true });
+      assert.equal(runFunction("legacy_dropin_plan", "", [file], { LEGACY_ENV_FILES: legacy }).trim(), plan, JSON.stringify(input));
+      // Asked to write the rewrite, it writes one only for a drop-in that gets one.
+      assert.equal(runFunction("legacy_dropin_plan", "", [file, out, "NOTE"], { LEGACY_ENV_FILES: legacy }).trim(), plan);
+      assert.equal(existsSync(out) ? readFileSync(out, "utf8") : undefined, rewritten, JSON.stringify(input));
+    }
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
