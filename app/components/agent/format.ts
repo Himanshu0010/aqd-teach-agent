@@ -443,7 +443,7 @@ function failedStepIndex(research: (Pick<ResearchView, "brief" | "source"> & Par
 // The guided flow
 
 export type StepId = "goal" | "examples" | "research" | "questions" | "manual" | "feed" | "run";
-/** `available`: not the current step, but open to the owner now (after approval, the run step while no feed is connected). */
+/** `available`: not the current step, but open to the owner now (after approval, the run step of a skill that is not running while no feed is connected). */
 export type StepState = "done" | "current" | "upcoming" | "failed" | "available";
 export type StepInfo = { id: StepId; label: string; state: StepState };
 
@@ -465,7 +465,8 @@ const OPERATING: readonly SkillStage[] = ["ready_to_start", "shadow", "live", "p
  * The seven steps of an email skill and where the owner is in them, with one current step at most. After the manual is
  * approved the skill is operating: connecting a feed and running are both open (a person may start in shadow before adding
  * the address, or the other way round). Until a feed is enrolled, connecting it is the current step and the run step is
- * `available`; once one is, the feed step is done and the run step is the current one.
+ * `available` while nothing runs (ready to start, or paused) and `done` once it runs in shadow or live; once a feed is
+ * enrolled, the feed step is done and the run step is the current one.
  *
  * While the newest run rewrites the manual from the owner's answers (`rewritingManual`), the research and the questions are
  * done and the manual is the current step, though the stage is `researching` again. When that rewrite fails
@@ -486,10 +487,12 @@ export function skillSteps(input: {
 }): StepInfo[] {
   const at = (id: StepId) => STEP_ORDER.indexOf(id);
   if (OPERATING.includes(input.stage)) {
+    // Running in shadow or live is a run that has started: it is never offered as something that "can be done now".
+    const running = input.stage === "shadow" || input.stage === "live";
     return STEP_ORDER.map((id) => ({
       id,
       label: STEP_LABEL[id],
-      state: id === "run" ? (input.feeds > 0 ? "current" : "available") : id === "feed" ? (input.feeds > 0 ? "done" : "current") : "done",
+      state: id === "run" ? (input.feeds > 0 ? "current" : running ? "done" : "available") : id === "feed" ? (input.feeds > 0 ? "done" : "current") : "done",
     }));
   }
   let current: number;

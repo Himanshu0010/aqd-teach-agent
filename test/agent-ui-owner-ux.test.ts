@@ -135,6 +135,22 @@ test("when rewriting the manual after answers fails, the manual is the step that
   assert.equal(rerun, "done,done,done,done,failed,done,done");
 });
 
+test("a skill running in shadow or live with no feed connected shows its run step as started, not as something to do now", () => {
+  // Review D8: shadow with no feed gave "run:available", shown as "Ready" and ", can be done now", while the chip said Shadow.
+  for (const stage of ["shadow", "live"] as const) {
+    const steps = skillSteps({ stage, research: null, feeds: 0, hasVersion: true, activated: true });
+    assert.deepEqual(steps.slice(-2).map((step) => `${step.id}:${step.state}`), ["feed:current", "run:done"], stage);
+    assert.equal(steps.filter((step) => step.state === "current").length, 1, stage);
+  }
+  // Only a skill that is not running offers the run step beside connecting the feed.
+  for (const stage of ["ready_to_start", "paused"] as const) {
+    const run = skillSteps({ stage, research: null, feeds: 0, hasVersion: true, activated: stage === "paused" }).at(-1)!;
+    assert.equal(run.state, "available", stage);
+  }
+  // With a feed connected, the run step is the current one whatever the mode.
+  for (const stage of ["ready_to_start", "shadow", "live", "paused"] as const) assert.equal(skillSteps({ stage, research: null, feeds: 1 }).at(-1)!.state, "current", stage);
+});
+
 // ---------------------------------------------------------------------------------------------------------------
 // D9: captured test messages
 
