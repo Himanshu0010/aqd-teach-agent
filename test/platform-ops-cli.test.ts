@@ -6,7 +6,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { Readable } from "node:stream";
 import { test } from "node:test";
-import { newTraceId } from "../lib/log";
+import { captureLogs, errorFields, formatPrettyLine, log, newTraceId, withLogContext } from "../lib/log";
 import { matchesLogFilter, parseLogLine, parseSince, renderLogLine } from "../lib/log-view";
 import type { OpsStatus } from "../lib/platform/ops";
 import { duration, formatStatus, parseOpsArgs, runOps, table, USAGE, when, type OpsCommand } from "../scripts/platform-ops";
@@ -139,6 +139,40 @@ test("the logs reader filters JSON log lines, prints them readably after redacti
   assert.deepEqual(parseSince("2h", NOW), new Date(NOW.getTime() - 7_200_000));
   assert.deepEqual(parseSince("2026-12-06T08:00:00Z", NOW), new Date("2026-12-06T08:00:00Z"));
   assert.equal(parseSince("soon", NOW), null);
+});
+
+test("the logs reader reads back exactly what lib/log.ts writes: each record whole after redacting it again, errors and masked contacts included", () => {
+  const trace = newTraceId();
+  const capture = captureLogs({ level: "debug" });
+  const format = process.env.AQD_LOG_FORMAT;
+  delete process.env.AQD_LOG_FORMAT; // production's JSON lines, whatever the shell running the tests set
+  try {
+    capture.run(() =>
+      withLogContext({ traceId: trace, jobId: JOB, kind: "mail.decide", agentId: JOB, attempt: 2 }, () => {
+        log.info("job.started", { waitMs: 12 });
+        log.warn("job.failed", { willRetry: true, reason: "transient", error: Object.assign(new Error('relation "jobs" could not be locked'), { code: "55P03" }), ...errorFields(new TypeError("x")) });
+        log.error("db.pool_error", { error: Object.assign(new Error(""), { code: "ECONNRESET" }), causes: [new RangeError("out of range")] });
+        log.info("mail.ingress.routed", { outcome: "matched", from: "bob@example.com", phone: "+919876543321", counts: { messages: 3 }, at: new Date(0), name: "binding" });
+        log.debug("whatsapp.message_ignored", { mediaType: "image", body: "never written" });
+      }),
+    );
+  } finally {
+    if (format !== undefined) process.env.AQD_LOG_FORMAT = format;
+  }
+  assert.equal(capture.lines.length, 5);
+  for (const [index, written] of capture.lines.entries()) {
+    const record = capture.records[index]!;
+    assert.deepEqual(parseLogLine(written), record, record.event);
+    assert.deepEqual(JSON.parse(renderLogLine(written, { traceId: trace.slice(0, 8) }, { json: true })!), record, `${record.event}: redacting again changes nothing`);
+    assert.equal(renderLogLine(`Dec 06 10:04:05 vm node[812]: ${written}`, {}), formatPrettyLine(record), `${record.event}: the line AQD_LOG_FORMAT=pretty writes`);
+  }
+  assert.deepEqual(capture.records[1]!.error, { name: "Error", code: "55P03", message: 'relation "jobs" could not be locked' });
+  assert.deepEqual(capture.records[2]!.error, { name: "Error", code: "ECONNRESET" });
+  assert.deepEqual([capture.records[3]!.from, capture.records[3]!.phone], ["b…@example.com", "+91…3321"]);
+  assert.equal(renderLogLine(capture.lines[0]!, { traceId: newTraceId() }), null);
+  // A line some other writer produced is still redacted: an error-shaped object only keeps what serializeError would.
+  const foreign = JSON.parse(renderLogLine(line({ error: { name: "Error", message: "first line\nsecond line" }, detail: { code: "123456" } }), {}, { json: true })!);
+  assert.deepEqual([foreign.error, foreign.detail], [{ name: "Error" }, {}]);
 });
 
 test("logs reads a file or stdin and tail follows stdin, printing what passes the filters", async () => {

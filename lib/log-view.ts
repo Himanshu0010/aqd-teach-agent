@@ -5,7 +5,10 @@
 // is filtered by trace, service, level and age, then printed in the pretty form AQD_LOG_FORMAT=pretty uses, after the log redaction runs over
 // it again: the lines were redacted when they were written, and redacting again costs nothing and covers a line some other writer produced.
 // Anything that is not a log record (Next's own start-up lines, a stack trace) is passed through unchanged.
-import { formatPrettyLine, type LogLevel, type LogRecord } from "./log";
+//
+// Redacting again must not change a line lib/log.ts wrote: the sink wrote each Error as `{ name, code, message }` (serializeError), and the
+// generic walk would drop that `message` by its name, so an error-shaped object is read back as an Error and serialized by the same rule.
+import { formatPrettyLine, type LogLevel, type LogRecord, type Severity } from "./log";
 import { redactForLog } from "./redact";
 
 export type LogFilter = {
@@ -18,7 +21,7 @@ export type LogFilter = {
   since?: Date;
 };
 
-const SEVERITY_RANK: Readonly<Record<string, number>> = { DEBUG: 10, INFO: 20, WARNING: 30, ERROR: 40 };
+const SEVERITY_RANK: Readonly<Record<Severity, number>> = { DEBUG: 10, INFO: 20, WARNING: 30, ERROR: 40 };
 const LEVEL_RANK: Readonly<Record<LogLevel, number>> = { debug: 10, info: 20, warn: 30, error: 40 };
 const MIN_TRACE_PREFIX = 8;
 
@@ -56,6 +59,37 @@ export function matchesLogFilter(record: LogRecord, filter: LogFilter): boolean 
   return true;
 }
 
+const ERROR_KEYS: ReadonlySet<string> = new Set(["name", "code", "message"]);
+const MAX_REVIVE_DEPTH = 8;
+
+/**
+ * Whether `value` is what the sink makes of an Error: a `name` with a `code` or a `message`, and nothing else. In a line the sink wrote,
+ * a `code` or a text `message` property can only have come from serializeError: the walk drops both names everywhere else.
+ */
+function isSerializedError(value: Record<string, unknown>): boolean {
+  const keys = Object.keys(value);
+  const message = value.message;
+  return typeof value.name === "string" && (message === undefined || typeof message === "string") && (value.code !== undefined || message !== undefined) && keys.every((key) => ERROR_KEYS.has(key));
+}
+
+/** A copy of a parsed record with each serialized error turned back into an Error, so redacting it again keeps what the sink kept. */
+function reviveErrors(value: unknown, depth = 0): unknown {
+  if (value === null || typeof value !== "object" || depth > MAX_REVIVE_DEPTH) return value;
+  if (Array.isArray(value)) return value.map((item) => reviveErrors(item, depth + 1));
+  const object = value as Record<string, unknown>;
+  if (depth > 0 && isSerializedError(object)) {
+    const error = new Error((object.message as string | undefined) ?? "");
+    error.name = object.name as string;
+    return object.code === undefined ? error : Object.assign(error, { code: object.code });
+  }
+  return Object.fromEntries(Object.entries(object).map(([key, item]) => [key, reviveErrors(item, depth + 1)]));
+}
+
+/** A parsed record after the log redaction ran over it again: unchanged for a line lib/log.ts wrote. */
+export function redactLogRecord(record: LogRecord): LogRecord {
+  return redactForLog(reviveErrors(record)) as LogRecord;
+}
+
 /**
  * What to print for one input line: a log record that passes the filter as a pretty line (or, with `json`, as one redacted JSON object), a
  * line that is not a log record unchanged, and null for a record the filter drops.
@@ -64,7 +98,7 @@ export function renderLogLine(line: string, filter: LogFilter, options: { json?:
   const record = parseLogLine(line);
   if (record === null) return line;
   if (!matchesLogFilter(record, filter)) return null;
-  const safe = redactForLog(record) as LogRecord;
+  const safe = redactLogRecord(record);
   return options.json ? JSON.stringify(safe) : formatPrettyLine(safe);
 }
 
