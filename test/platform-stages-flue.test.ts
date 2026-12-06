@@ -151,8 +151,40 @@ test("the synthesis agent is told to ask 3 to 7 questions ordered by effect, inc
   assert.match(instructions, /sensitive attachments/);
   assert.match(instructions, /wider distribution/);
   assert.match(instructions, /readable in about a minute/);
-  assert.match(instructions, /input recipients[\s\S]*or a destination that appears as observed\.destination/);
+  assert.match(instructions, /input recipients[\s\S]*, a destination that appears as observed\.destination/);
   assert.match(instructions, /source is "historical"/);
+});
+
+test("the synthesis agent writes safety rules broadly, on subject and text, and keeps the owner's review answer", async () => {
+  const instructions = systemOf((await observe("synthesis", initialData.synthesis)).context);
+  assert.match(instructions, /two review rules, one on the subject \(subject_contains\) and one on the text \(body_contains\)/);
+  assert.match(instructions, /"new IBAN"/);
+  assert.match(instructions, /"pay into our new"/);
+  assert.match(instructions, /Do not use a bare word that every ordinary invoice carries/);
+  assert.match(instructions, /Never narrow a safety rule to what the examples show/);
+  assert.match(instructions, /answers a disclosure question with review[\s\S]*An answer can add phrasings to a safety rule; it never removes or narrows one/);
+});
+
+test("the synthesis agent may propose an address the owner typed in the goal and offers it as a destination choice", async () => {
+  const instructions = systemOf((await observe("synthesis", initialData.synthesis)).context);
+  assert.match(instructions, /or an address in goalAddresses \(then source is "owner", the address is copied exactly/);
+  assert.match(instructions, /point the forward rule at the goal's address, keep the historical one as a recipient/);
+  assert.match(instructions, /"Forward to <address> \(from your description\)"[\s\S]*"Forward to <address> as before"[\s\S]*"Hold for review until I choose"/);
+  assert.match(instructions, /When the goal already says what a memory entry says[\s\S]*do not cite the memory entry for it/);
+});
+
+test("the synthesis agent gives a rule a new id when an answer changes what it matches, and keeps the ids of untouched rules", async () => {
+  const instructions = systemOf((await observe("synthesis", initialData.synthesis)).context);
+  assert.match(instructions, /keep the id, priority and action of every rule in previousRules that no answer touches/);
+  assert.match(instructions, /A rule's id is its name/);
+  assert.match(instructions, /give it a new id that does \(here "forward-vendor-invoices"\)/);
+  assert.ok(!instructions.includes("give a rule a new id only when it is a new rule"), "the instruction that kept a widened rule's old name is gone");
+});
+
+test("the classify agent is told to judge the sensitive topics when it is given them, and to say true when in doubt", async () => {
+  const instructions = systemOf((await observe("classify", initialData.classify)).context);
+  assert.match(instructions, /sensitive: only when the input has sensitiveTopics/);
+  assert.match(instructions, /When in doubt, say true/);
 });
 
 test("the classify agent is told to abstain rather than guess, and the research agent to cite only the batch", async () => {

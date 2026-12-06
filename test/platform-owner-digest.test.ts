@@ -272,6 +272,28 @@ test("a digest says what each skill did in words that match its mode, what is he
   );
 });
 
+test("a forward the safety screen held reads in words in the digest, live and shadow, never as its code", () => {
+  const held = skillFacts({
+    live: { forward: 2, review: 2, skip: 0 }, shadow: { forward: 0, review: 2, skip: 0 }, total: 6, noRule: 0, effects: { sent: 2, failed: 0, unknown: 0 }, reviewCount: 4,
+    review: [
+      { at: "2026-11-10T10:05:00.000Z", local: "Tue 14:05", mode: "live", subject: "Invoice INV-5003 from Paperco", senderDomain: "paperco.example", reason: "safety:instruction_to_agent" },
+      { at: "2026-11-10T09:05:00.000Z", local: "Tue 13:05", mode: "live", subject: "Invoice INV-5002 from Paperco", senderDomain: "paperco.example", reason: "safety:payment_change" },
+      { at: "2026-11-10T08:05:00.000Z", local: "Tue 12:05", mode: "shadow", subject: "Your portal login", senderDomain: "portal.example", reason: "safety:credentials" },
+      { at: "2026-11-10T07:05:00.000Z", local: "Tue 11:05", mode: "shadow", subject: "March payroll", senderDomain: "payroll.example", reason: "safety:sensitive_topic" },
+    ],
+  });
+  const { body } = renderDigest(factsOf({ skills: [held] }), options);
+  for (const line of [
+    '- "Invoice INV-5003 from Paperco" from paperco.example, Tue 14:05: Held for you: it contains instructions aimed at the agent, not at you. The agent never follows them; read it before acting on it.',
+    '- "Invoice INV-5002 from Paperco" from paperco.example, Tue 13:05: Held for you: it announces a change of bank or payment details. Check it with the sender on a number you already know before anyone pays.',
+    '- "Your portal login" from portal.example, Tue 12:05: Held for you: it asks for a password, a one-time code or login details, or contains one. (shadow)',
+    '- "March payroll" from payroll.example, Tue 11:05: Held for you: it touches one of the sensitive topics in this skill’s brief. (shadow)',
+  ]) {
+    assert.ok(body.split("\n").includes(line), `${line}\n---\n${body}`);
+  }
+  assert.doesNotMatch(body, /safety:|payment_change|instruction_to_agent|sensitive_topic/);
+});
+
 test("a shadow skill never reads as if it had acted: it says what it would have done and that nothing was sent", () => {
   const shadow = skillFacts({
     mode: "shadow", live: { forward: 0, review: 0, skip: 0 }, shadow: { forward: 5, review: 2, skip: 1 }, total: 8, noRule: 0, effects: { sent: 0, failed: 0, unknown: 0 }, reviewCount: 2,

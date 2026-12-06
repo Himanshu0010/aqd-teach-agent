@@ -81,8 +81,11 @@ test("owner data never reaches a mail decision: the same decision, the same clas
         // The classifier is shown the message and the version's categories, and nothing about the owner.
         const shownToClassifier = JSON.stringify(steeredClassifier.calls[0]);
         for (const marker of OWNER_MARKERS) assert.ok(!shownToClassifier.includes(marker), `${mode}: classify input holds ${marker}`);
-        assert.deepEqual(Object.keys(steeredClassifier.calls[0]!).sort(), ["categories", "eventId", "mail", "scope", "versionId"], "the classify input has exactly these parts");
+        // The sensitive topics are the approved version's own (its brief), read from the pinned version like its categories.
+        assert.deepEqual(Object.keys(steeredClassifier.calls[0]!).sort(), ["categories", "eventId", "mail", "scope", "sensitiveTopics", "versionId"], "the classify input has exactly these parts");
         assert.deepEqual(steeredClassifier.calls[0]!.categories, plainClassifier.calls[0]!.categories);
+        assert.deepEqual(steeredClassifier.calls[0]!.sensitiveTopics, plainClassifier.calls[0]!.sensitiveTopics);
+        assert.deepEqual(steeredClassifier.calls[0]!.sensitiveTopics, before.manual.brief.sensitiveTopics);
         assert.equal(steeredClassifier.calls[0]!.mail.text, plainClassifier.calls[0]!.mail.text);
         // Nothing is sent where the owner's data points, and every send goes where the approved version says.
         assert.deepEqual(other.effects.map((effect) => effect.recipient), one.effects.map((effect) => effect.recipient));
@@ -116,7 +119,8 @@ test("a manual with no category rule decides without the classifier, whatever th
 
 test("the owner layer is not an input of the evaluator or the classifier: neither a function signature nor a stage input has a place for it", async () => {
   const { ClassifyInput: schema } = await import("../lib/platform/stage-io");
-  assert.deepEqual(Object.keys(schema.entries).sort(), ["categories", "eventId", "mail", "scope", "versionId"]);
+  // `sensitiveTopics` is the pinned version's approved brief, like `categories`: nothing of the owner layer at decision time.
+  assert.deepEqual(Object.keys(schema.entries).sort(), ["categories", "eventId", "mail", "scope", "sensitiveTopics", "versionId"]);
   const { evaluate } = await import("../lib/platform/policy");
   assert.equal(evaluate.length, 4, "evaluate(version, mail, classification, { sharedAddress }) takes exactly the version, the mail, the classification and the shared address");
 });

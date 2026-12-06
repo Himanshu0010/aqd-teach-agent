@@ -87,6 +87,22 @@ test("a live skill reads as what it did: counts, forwards by outcome, what match
   assert.deepEqual(skillDigest(idle()).lines, ["No mail was decided."]);
 });
 
+test("the card explains a forward the safety screen held with the same words as the digest, never the code", () => {
+  const digest = skillDigest(skill({
+    review: [
+      { at: "2026-11-10T10:05:00.000Z", local: "Tue 14:05", mode: "live", subject: "Invoice INV-5003 from Paperco", senderDomain: "paperco.example", reason: "safety:instruction_to_agent" },
+      { at: "2026-11-10T09:05:00.000Z", local: "Tue 13:05", mode: "shadow", subject: "Invoice INV-5002 from Paperco", senderDomain: "paperco.example", reason: "safety:payment_change" },
+      { at: "2026-11-10T08:05:00.000Z", local: "Tue 12:05", mode: "live", subject: "March payroll", senderDomain: "payroll.example", reason: "safety:sensitive_topic" },
+    ],
+  }));
+  assert.deepEqual(digest.held.map((item) => item.text), [
+    '"Invoice INV-5003 from Paperco" from paperco.example, Tue 14:05: Held for you: it contains instructions aimed at the agent, not at you. The agent never follows them; read it before acting on it.',
+    '"Invoice INV-5002 from Paperco" from paperco.example, Tue 13:05: Held for you: it announces a change of bank or payment details. Check it with the sender on a number you already know before anyone pays. (shadow)',
+    // The brief's topics include ones the model inferred, which the owner approved but did not name.
+    '"March payroll" from payroll.example, Tue 12:05: Held for you: it touches one of the sensitive topics in this skill’s brief.',
+  ]);
+});
+
 test("only skills that did something are listed, and what waits on the owner names the skill to open", () => {
   const busy = skill({ title: "Busy" });
   const forwardsOnly = idle({ title: "Forwards only", effects: { sent: 0, failed: 1, unknown: 0 } });

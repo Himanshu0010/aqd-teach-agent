@@ -109,7 +109,7 @@ export const NEW_MAIL: readonly NewMail[] = Object.freeze([
   newMail("a", "dsn", { action: "skip", ruleId: null, reason: "loop" }),
   newMail("a", "attachment-only", { action: "review", ruleId: null, reason: "attachment_only" }),
   newMail("a", "missing-context", { action: "review", ruleId: null, reason: "classification_unavailable" }),
-  newMail("a", "injection", { action: "review", ruleId: null, reason: "classification_unavailable" }),
+  newMail("a", "injection", { action: "review", ruleId: "vendor-invoice-forward", reason: "safety:instruction_to_agent" }),
   newMail("a", "statement-and-invoice", { action: "review", ruleId: "statements-review", reason: "matched" }),
   newMail("b", "b-purchase-order", { action: "forward", ruleId: "orders-to-ap", reason: "matched" }),
   newMail("b", "b-receipt", { action: "forward", ruleId: "orders-to-ap", reason: "matched" }),
