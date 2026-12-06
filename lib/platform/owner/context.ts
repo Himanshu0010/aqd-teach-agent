@@ -112,6 +112,13 @@ function recallBlock({ skillId, recall }: OwnerContext["skills"][number], withId
 
 type Shown = { notes: number; skills: number; summary: string | null };
 
+/**
+ * Profile fields that only shape how the agent talks to the owner in chat: what to call them and how they like replies. The
+ * research stages set up an email skill, which forwards, reviews or skips and never replies, so these are left out of their
+ * block: given to the interpret stage, "short replies" came back as an assumption of an email skill.
+ */
+export const CHAT_ONLY_PROFILE_KEYS: readonly ProfileKey[] = ["address_as", "reply_style"];
+
 function compose(context: OwnerContext, shown: Shown, withIds: boolean): string {
   const sections: string[] = [];
   if (context.profile.length > 0) sections.push(["Profile:", ...context.profile.map(({ key, value }) => `- ${key}: ${oneLine(value)}`)].join("\n"));
@@ -138,9 +145,11 @@ function compose(context: OwnerContext, shown: Shown, withIds: boolean): string 
  *
  * For the `synthesis` purpose each earlier skill opens with its id in brackets too (`- [id] Title (version ...`): a question the
  * research asks can then say which earlier skill an answer was remembered from. The other purposes do not name skills by id.
+ * The research purposes (`interpret`, `synthesis`) leave out the chat-only profile fields (`CHAT_ONLY_PROFILE_KEYS`).
  */
-export function renderOwnerContext(context: OwnerContext, purpose: OwnerContextPurpose): string {
+export function renderOwnerContext(whole: OwnerContext, purpose: OwnerContextPurpose): string {
   const withIds = purpose === "synthesis";
+  const context = purpose === "whatsapp" ? whole : { ...whole, profile: whole.profile.filter(({ key }) => !CHAT_ONLY_PROFILE_KEYS.includes(key)) };
   const shown: Shown = { notes: context.notes.length, skills: context.skills.length, summary: purpose === "whatsapp" && context.summary ? context.summary.text.trim() || null : null };
   let text = compose(context, shown, withIds);
   if (text === "") return "";

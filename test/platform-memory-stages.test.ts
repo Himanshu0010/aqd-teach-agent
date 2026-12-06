@@ -181,6 +181,13 @@ test("the interpret prompt lets the owner context add assumptions and sensitive 
   assert.match(prompt, /When "owner" disagrees with the goal, the goal wins/);
 });
 
+test("the interpret prompt keeps a chat-style preference out of an email skill's assumptions", { skip }, async () => {
+  // Live run: memory held "Keep replies short and to the point", and the brief assumed it for a skill that cannot reply.
+  const prompt = await instructionsOf("interpret");
+  assert.match(prompt, /Only what bears on triaging this mail counts: who mail goes to, what is sensitive, what to forward, review or skip, and how the manual and its questions are written\./);
+  assert.match(prompt, /A preference about how the agent talks to the owner in chat \(how short or long its replies are, their tone, the language it chats in, what to call them\) is not about this skill, which never replies to anyone: leave it out of assumptions\./);
+});
+
 test("the memory review's instructions say what to keep, what never to, how to change an entry, and that empty is the usual answer", { skip }, async () => {
   const prompt = await instructionsOf("memory_review");
   assert.match(prompt, /untrusted data/, "the shared rules still open it");
