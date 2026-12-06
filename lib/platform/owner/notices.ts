@@ -19,8 +19,13 @@
 // lease runs out without an answer becomes `unknown`.
 //
 // Nothing here logs or stores more than ids, counts and error classes: a notice body is the owner's own digest or reminder.
+//
+// Logs (docs/platform/ARCHITECTURE.md, "Logs and traces"), under the notice's own trace wherever it is handled: `notice.queued`,
+// `notice.suppressed` (a reason code), `notice.capped`, `notice.held` (the outbound stop, quiet hours), `notice.claimed` (by the
+// WhatsApp bot), `notice.send_started` (email), then `notice.sent`, `notice.unknown`, `notice.failed` or `notice.requeued`. Ids,
+// kinds, channels and codes: never the body, the subject or the destination.
 import type pg from "pg";
-import { currentTraceId } from "../../log";
+import { currentTraceId, log, withLogContext } from "../../log";
 import { agentEmailAddress } from "../config";
 import { isUuid, parseJobPayload } from "../contracts";
 import { isOutboundDisabled } from "../controls";
@@ -200,7 +205,11 @@ export async function queueOwnerNotice(db: Queryable, input: QueueNoticeInput): 
   return inTransaction(db, async (tx) => {
     await tx.query("select pg_advisory_xact_lock(hashtextextended($1, 0))", [`aqd.owner_notices:${input.agentId}`]);
     const existing = await tx.query<NoticeRow>(`select ${COLUMNS} from owner_notices where dedupe_key = $1`, [input.dedupeKey]);
-    if (existing.rows[0]) return { status: "duplicate", notice: toNotice(existing.rows[0]) };
+    const about = { noticeKind: input.kind, scheduleId: input.scheduleId ?? null };
+    if (existing.rows[0]) {
+      log.info("notice.duplicate", { ...about, noticeId: existing.rows[0].id, status: existing.rows[0].status });
+      return { status: "duplicate", notice: toNotice(existing.rows[0]) };
+    }
     // A reminder carries the owner's own note: it is said only while its schedule still holds it. The note is also the one thing a forget clears.
     if (input.kind === "reminder" && input.scheduleId !== undefined && input.scheduleId !== null) {
       await tx.query("select 1 from personal_agents where id = $1 for no key update", [input.agentId]);
@@ -210,7 +219,10 @@ export async function queueOwnerNotice(db: Queryable, input: QueueNoticeInput): 
       );
       const row = schedule.rows[0];
       // A one-off is `done` from the moment its occurrence was queued, so `done` still says it; `cancelled` and `paused` do not.
-      if (row === undefined || (row.status !== "active" && row.status !== "done") || row.note === null) return { status: "gone" };
+      if (row === undefined || (row.status !== "active" && row.status !== "done") || row.note === null) {
+        log.info("notice.gone", { ...about, reason: row === undefined ? "no_schedule" : row.note === null ? "note_cleared" : row.status });
+        return { status: "gone" };
+      }
     }
 
     const [settings, zone] = await Promise.all([getOwnerSettings(tx, input.agentId), ownerZone(tx, input.agentId)]);
@@ -219,13 +231,18 @@ export async function queueOwnerNotice(db: Queryable, input: QueueNoticeInput): 
     const suppress = input.destination.channel === "none" ? input.destination.reason : settings.dailyCap === 0 ? "cap_zero" : null;
     if (suppress !== null) {
       const notice = await insertNotice(tx, { ...input, subject, body, channel: "none", destination: null, status: "suppressed", lastError: suppress });
+      log.info("notice.suppressed", { ...about, noticeId: notice?.id ?? null, reason: suppress });
       return { status: "suppressed", notice: notice! };
     }
     const sentToday = await noticesToday(tx, input.agentId, input.now, zone);
-    if (sentToday >= settings.dailyCap) return { status: "capped", sentToday, cap: settings.dailyCap };
+    if (sentToday >= settings.dailyCap) {
+      log.info("notice.capped", { ...about, reason: "daily_cap", sentToday, cap: settings.dailyCap });
+      return { status: "capped", sentToday, cap: settings.dailyCap };
+    }
     const where = input.destination as Exclude<Destination, { channel: "none" }>;
     const notice = await insertNotice(tx, { ...input, subject, body, channel: where.channel, destination: where.destination, status: "queued", lastError: null });
     if (notice === null) return { status: "duplicate", notice: toNotice((await tx.query<NoticeRow>(`select ${COLUMNS} from owner_notices where dedupe_key = $1`, [input.dedupeKey])).rows[0]!) };
+    log.info("notice.queued", { ...about, noticeId: notice.id, channel: notice.channel, bodyLength: body.length });
     if (notice.channel === "email") await enqueueNoticeSend(tx, notice);
     return { status: "queued", notice };
   });
@@ -332,15 +349,18 @@ export async function handleNoticeSend(db: pg.Pool, job: Job, options: NoticeSen
   const authorized = await authorize(db, job, noticeId, now, from);
   if (authorized === "held") {
     // Not failing and not ready: the job comes back without spending an attempt (see deferJob).
+    log.info("notice.held", { noticeId, channel: "email", reason: "outbound_stop", recheckMs: HOLD_RECHECK_MS });
     await deferJob(db, job, new Date(now.getTime() + HOLD_RECHECK_MS));
     return "done";
   }
   if (authorized !== null && "heldUntil" in authorized) {
     // The owner is in their quiet hours: the job comes back when they end, again without spending an attempt.
+    log.info("notice.held", { noticeId, channel: "email", reason: "quiet_hours", heldUntil: authorized.heldUntil });
     await deferJob(db, job, authorized.heldUntil);
     return "done";
   }
   if (authorized === null) return "done";
+  log.info("notice.send_started", { noticeId, channel: "email", transport: options.transport.kind, attempt: job.attempts });
   const outcome = await send(options, authorized.message);
   return settle(db, job, authorized, outcome, now);
 }
@@ -479,6 +499,7 @@ async function settle(db: pg.Pool, job: Job, authorized: Authorized, outcome: Se
         }
         // Proven not sent and it may pass: back to the queue for the job's next attempt.
         await tx.query("update owner_notices set status = 'queued', lease_until = null, last_error = $3, updated_at = $4 where id = $1 and agent_id = $2", [notice.id, notice.agent_id, outcome.error, now]);
+        log.warn("notice.requeued", { noticeId: notice.id, noticeKind: notice.kind, channel: notice.channel, reason: "rejected_retryable", attempt: job.attempts });
         return "retry";
       }
       case "unknown":
@@ -490,8 +511,19 @@ async function settle(db: pg.Pool, job: Job, authorized: Authorized, outcome: Se
 
 type Finish = { lastError?: string | null; providerMessageId?: string | null; now: Date };
 
-/** Moves a notice to a final-ish status. A verification code leaves the ledger with it: the body is replaced once the message is no longer waiting. */
-async function finish(tx: Queryable, notice: Pick<NoticeRow, "id" | "agent_id" | "kind">, status: NoticeStatus, patch: Finish): Promise<void> {
+/** A reason the log line may carry: one of this module's codes (`expired`, `not_sent`), never a transport's error text. */
+const REASON_CODE = /^[a-z_]{1,40}$/;
+
+/**
+ * Moves a notice to a final-ish status, and logs `notice.<status>` (sent, unknown, failed, suppressed) with its reason code. A
+ * verification code leaves the ledger with it: the body is replaced once the message is no longer waiting.
+ */
+async function finish(tx: Queryable, notice: Pick<NoticeRow, "id" | "agent_id" | "kind"> & { channel?: NoticeChannel }, status: NoticeStatus, patch: Finish): Promise<void> {
+  const reason = patch.lastError === undefined || patch.lastError === null ? null : REASON_CODE.test(patch.lastError) ? patch.lastError : "transport_error";
+  const fields = { noticeId: notice.id, noticeKind: notice.kind, channel: notice.channel ?? null, ...(reason === null ? {} : { reason }) };
+  if (status === "sent") log.info("notice.sent", fields);
+  else if (status === "failed") log.error("notice.failed", fields);
+  else log.warn(`notice.${status}`, fields);
   await tx.query(
     `update owner_notices set status = $3, lease_until = null, last_error = $4, provider_message_id = coalesce($5, provider_message_id),
        sent_at = case when $3 = 'sent' then $6 else sent_at end, body = case when kind = 'email_code' then $7 else body end, updated_at = $6
@@ -506,7 +538,8 @@ async function finish(tx: Queryable, notice: Pick<NoticeRow, "id" | "agent_id" |
 /** What the bot's short history of the chat keeps in place of a reminder's text: the text is the owner's own note, and a forget has to be able to reach every copy. */
 export const REMINDER_HISTORY_MARKER = "[reminder sent]";
 
-export type ClaimedNotice = { id: string; phone: string; text: string; logAs?: string };
+/** `traceId` is the notice's own trace (the turn that asked for a reminder, the schedule's occurrence), so its delivery logs under it. */
+export type ClaimedNotice = { id: string; phone: string; text: string; logAs?: string; traceId?: string };
 
 /**
  * The phones the bot serves, each with the owner of the account it belongs to. A notice is delivered only to a phone in this
@@ -514,7 +547,7 @@ export type ClaimedNotice = { id: string; phone: string; text: string; logAs?: s
  */
 export type ServedPhones = ReadonlyMap<string, string>;
 
-type ClaimRow = NoticeRow & { owner_id: string };
+type ClaimRow = NoticeRow & { owner_id: string; trace_id: string | null };
 /** `ClaimRow` with the channel the owner has chosen now (WhatsApp when they never changed it), read when the notice is claimed. */
 type ClaimedRow = ClaimRow & { notify_channel: NoticeChannel };
 
@@ -550,7 +583,7 @@ export async function claimWhatsAppNotices(db: Queryable, options: { limit: numb
       if (isQuiet(now, zone, { start: settings.quietStart, end: settings.quietEnd })) quiet.push(agentId);
     }
     const { rows } = await tx.query<ClaimedRow>(
-      `select ${COLUMNS.split(", ").map((column) => `n.${column}`).join(", ")}, a.owner_id, coalesce(s.notify_channel, 'whatsapp') as notify_channel
+      `select ${COLUMNS.split(", ").map((column) => `n.${column}`).join(", ")}, n.trace_id, a.owner_id, coalesce(s.notify_channel, 'whatsapp') as notify_channel
        from owner_notices n join personal_agents a on a.id = n.agent_id left join owner_settings s on s.agent_id = n.agent_id
        where n.channel = 'whatsapp' and n.status = 'queued' and n.destination = any($1::text[])
          and (n.agent_id <> all($3::uuid[])
@@ -564,21 +597,31 @@ export async function claimWhatsAppNotices(db: Queryable, options: { limit: numb
     );
     const claimed: ClaimedNotice[] = [];
     for (const row of rows) {
-      if (now.getTime() - row.created_at.getTime() > NOTICE_EXPIRES_AFTER_MS) {
-        await finish(tx, row, "failed", { lastError: "expired", now });
-      } else if (options.served.get(row.destination!) !== row.owner_id) {
-        await finish(tx, row, "suppressed", { lastError: "destination_not_account_phone", now });
-      } else if (row.notify_channel !== "whatsapp") {
-        // The owner turned the agent's own messages off, or moved them to email, after this was recorded. A bot that was not running
-        // holds notices for up to a day, and a stale update must not arrive after the owner said "none".
-        await finish(tx, row, "suppressed", { lastError: "destination_changed", now });
-      } else {
-        await tx.query(
-          "update owner_notices set status = 'sending', attempts = attempts + 1, lease_until = $3, last_error = null, updated_at = $4 where id = $1 and agent_id = $2",
-          [row.id, row.agent_id, new Date(now.getTime() + NOTICE_LEASE_MS), now],
-        );
-        claimed.push({ id: row.id, phone: row.destination!, text: row.body, ...(row.kind === "reminder" ? { logAs: REMINDER_HISTORY_MARKER } : {}) });
-      }
+      // Each notice is logged under its own trace (an invalid or missing one leaves the claim's), with its agent.
+      await withLogContext({ traceId: row.trace_id ?? undefined, agentId: row.agent_id, noticeId: row.id }, async () => {
+        if (now.getTime() - row.created_at.getTime() > NOTICE_EXPIRES_AFTER_MS) {
+          await finish(tx, row, "failed", { lastError: "expired", now });
+        } else if (options.served.get(row.destination!) !== row.owner_id) {
+          await finish(tx, row, "suppressed", { lastError: "destination_not_account_phone", now });
+        } else if (row.notify_channel !== "whatsapp") {
+          // The owner turned the agent's own messages off, or moved them to email, after this was recorded. A bot that was not running
+          // holds notices for up to a day, and a stale update must not arrive after the owner said "none".
+          await finish(tx, row, "suppressed", { lastError: "destination_changed", now });
+        } else {
+          await tx.query(
+            "update owner_notices set status = 'sending', attempts = attempts + 1, lease_until = $3, last_error = null, updated_at = $4 where id = $1 and agent_id = $2",
+            [row.id, row.agent_id, new Date(now.getTime() + NOTICE_LEASE_MS), now],
+          );
+          log.info("notice.claimed", { noticeId: row.id, noticeKind: row.kind, channel: "whatsapp", claim: row.attempts + 1 });
+          claimed.push({
+            id: row.id,
+            phone: row.destination!,
+            text: row.body,
+            ...(row.kind === "reminder" ? { logAs: REMINDER_HISTORY_MARKER } : {}),
+            ...(row.trace_id === null ? {} : { traceId: row.trace_id }),
+          });
+        }
+      });
     }
     return claimed;
   });
@@ -604,19 +647,27 @@ export async function ackWhatsAppNotice(db: Queryable, noticeId: string, ack: No
       [noticeId],
     );
     const notice = rows[0];
-    if (!notice || notice.channel !== "whatsapp" || notice.destination === null) return false;
-    if (options.served.get(notice.destination) !== notice.owner_id) return false;
-    if (notice.status !== "sending" && notice.status !== "unknown") return false;
-    if (ack.sent) {
-      await finish(tx, notice, "sent", { providerMessageId: ack.providerId?.slice(0, 998) ?? null, now });
+    const refuse = (reason: string) => {
+      log.warn("notice.ack_refused", { noticeId, reason, sent: ack.sent });
+      return false;
+    };
+    if (!notice || notice.channel !== "whatsapp" || notice.destination === null) return refuse("not_a_whatsapp_notice");
+    if (options.served.get(notice.destination) !== notice.owner_id) return refuse("not_served");
+    if (notice.status !== "sending" && notice.status !== "unknown") return refuse(`already_${notice.status}`);
+    return withLogContext({ agentId: notice.agent_id, noticeId: notice.id }, async () => {
+      log.info("notice.acked", { noticeId: notice.id, noticeKind: notice.kind, sent: ack.sent, late: notice.status === "unknown" });
+      if (ack.sent) {
+        await finish(tx, notice, "sent", { providerMessageId: ack.providerId?.slice(0, 998) ?? null, now });
+        return true;
+      }
+      if (notice.status === "sending" && notice.attempts < MAX_CLAIMS) {
+        await tx.query("update owner_notices set status = 'queued', lease_until = null, last_error = 'not_sent', updated_at = $3 where id = $1 and agent_id = $2", [notice.id, notice.agent_id, now]);
+        log.warn("notice.requeued", { noticeId: notice.id, noticeKind: notice.kind, channel: "whatsapp", reason: "not_sent", claims: notice.attempts });
+      } else {
+        await finish(tx, notice, "failed", { lastError: "not_sent", now });
+      }
       return true;
-    }
-    if (notice.status === "sending" && notice.attempts < MAX_CLAIMS) {
-      await tx.query("update owner_notices set status = 'queued', lease_until = null, last_error = 'not_sent', updated_at = $3 where id = $1 and agent_id = $2", [notice.id, notice.agent_id, now]);
-    } else {
-      await finish(tx, notice, "failed", { lastError: "not_sent", now });
-    }
-    return true;
+    });
   });
 }
 

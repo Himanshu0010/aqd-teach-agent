@@ -9,9 +9,10 @@
 //
 // Building it is best-effort. Research must not stop because the owner's context could not be read (the database blinked, one
 // row is odd): the stage then runs without it, as it did before memory existed. The failure is logged by class and code.
+import { log } from "../../log";
 import type { Queryable } from "../db";
 import { idsInOwnerContext, ownerContext, renderOwnerContext } from "./context";
-import { describeError } from "./turns";
+import { failureFields } from "./turns";
 
 export type InterpretOwnerContext = { owner?: string };
 export type SynthesisOwnerContext = { owner?: string; memoryIds?: string[]; recallSkillIds?: string[] };
@@ -22,7 +23,8 @@ export async function interpretOwnerContext(db: Queryable, agentId: string, skil
     const text = renderOwnerContext(await ownerContext(db, agentId, { purpose: "interpret", excludeSkillId: skillId }), "interpret");
     return text === "" ? {} : { owner: text };
   } catch (error) {
-    console.warn(`Research could not read what the agent knows about the owner (${describeError(error)}); the stage runs without it.`);
+    // The stage runs without it.
+    log.warn("owner.context_unavailable", { stage: "interpret", skillId, ...failureFields(error) });
     return {};
   }
 }
@@ -35,7 +37,8 @@ export async function synthesisOwnerContext(db: Queryable, agentId: string, skil
     const { memoryIds, skillIds } = idsInOwnerContext(text);
     return { owner: text, memoryIds, recallSkillIds: skillIds };
   } catch (error) {
-    console.warn(`Research could not read what the agent knows about the owner (${describeError(error)}); the stage runs without it.`);
+    // The stage runs without it.
+    log.warn("owner.context_unavailable", { stage: "synthesis", skillId, ...failureFields(error) });
     return {};
   }
 }

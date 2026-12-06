@@ -3,6 +3,7 @@
 // whole list or the whole HELP text, because other features register into the same registry. The "before any model call"
 // side is tested through whatsappServer.respond in whatsapp-platform.test.ts.
 import assert from "node:assert/strict";
+import { captureLogs } from "../lib/log";
 import { test } from "node:test";
 import {
   commandText,
@@ -77,19 +78,15 @@ test("HELP lists the help line of every registered command, including ones regis
 test("a command whose match throws is skipped, not fatal: the lookup goes on and the log names the command and never the message", async () => {
   registerOwnerCommand({ name: "test-match-throws", match: () => { throw new Error("boom: the secret value is hunter22"); }, help: "BREAKS: a command whose match throws.", run: async () => "never" });
   registerOwnerCommand({ name: "test-after-the-broken-one", match: (text) => text === "AFTER THE BROKEN ONE", help: "AFTER THE BROKEN ONE: registered after it.", run: async () => "found" });
-  const warnings: string[] = [];
-  const original = console.warn;
-  console.warn = (...args: unknown[]) => void warnings.push(args.map(String).join(" "));
-  try {
+  const logs = captureLogs();
+  logs.run(() => {
     assert.equal(findOwnerCommand("help")?.name, "help", "a command registered before it is still found");
     assert.equal(findOwnerCommand("after the broken one")?.name, "test-after-the-broken-one", "and one registered after it");
     assert.equal(findOwnerCommand("hunter22 is my password"), undefined, "a message for the model stays one");
-  } finally {
-    console.warn = original;
-  }
-  assert.equal(warnings.length, 2, "once for every lookup that went past it");
-  for (const line of warnings) {
-    assert.match(line, /^The WhatsApp command test-match-throws failed to match a message and was skipped\.$/);
+  });
+  assert.equal(logs.lines.length, 2, "once for every lookup that went past it");
+  for (const [index, line] of logs.lines.entries()) {
+    assert.deepEqual([logs.records[index]!.event, logs.records[index]!.command, logs.records[index]!.outcome], ["owner.command_match_failed", "test-match-throws", "skipped"]);
     assert.ok(!/hunter22|boom|after the broken/i.test(line), "the command's name, nothing of the message or the error");
   }
 });

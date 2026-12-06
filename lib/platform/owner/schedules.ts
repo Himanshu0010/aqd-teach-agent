@@ -18,9 +18,13 @@
 // to (no usable handle: record it as suppressed, so the dashboard shows it); quiet hours (an occurrence that is not `exact` waits
 // until they end, by handing the job back with a later `run_after`); the daily cap (a one-off waits for tomorrow, a series skips
 // this one). What it says is built in code (schedule-content.ts); what leaves is a notice (notices.ts).
+//
+// Logs: `schedule.due` (the sweep queued an occurrence), `schedule.ran` (its notices were recorded), `schedule.held` (quiet hours or
+// the daily cap: the job comes back later), `schedule.skipped` (with the reason: missed, paused, cancelled, gone, daily_cap,
+// nothing_to_say) and `schedule.updated`. Ids, kinds, times and codes: never a reminder's note.
 import { randomUUID } from "node:crypto";
 import type pg from "pg";
-import { currentTraceId } from "../../log";
+import { currentTraceId, log } from "../../log";
 import { getAgent } from "../agents";
 import { isUuid, parseJobPayload, type Weekday } from "../contracts";
 import { inTransaction, withTransaction, type Queryable } from "../db";
@@ -229,6 +233,7 @@ export async function updateSystemSchedule(db: Queryable, agentId: string, sched
       `update agent_schedules set status = $3, local_time = $4, next_run_at = $5, updated_at = $6 where id = $1 and agent_id = $2 returning ${SCHEDULE_COLUMNS}`,
       [scheduleId, agentId, status, localTime, next, now],
     );
+    log.info("schedule.updated", { scheduleId, scheduleKind: current.kind, status, previousStatus: current.status, moved });
     return toSchedule(updated.rows[0]!);
   });
 }
@@ -275,10 +280,12 @@ export async function sweepDueSchedules(db: pg.Pool, options: { now?: Date; limi
       const recurrence = recurrenceOf(schedule, owner.weekend);
       if (recurrence !== null && now.getTime() - due.getTime() > MISSED_AFTER_MS) {
         await tx.query("update agent_schedules set next_run_at = $3, updated_at = $4 where id = $1 and agent_id = $2", [schedule.id, schedule.agentId, nextOccurrence(recurrence, now, owner.zone), now]);
+        log.info("schedule.skipped", { scheduleId: schedule.id, agentId: schedule.agentId, scheduleKind: schedule.kind, reason: "missed", lateMs: now.getTime() - due.getTime() });
         counts.skipped++;
         continue;
       }
       const occurrence = due.toISOString();
+      log.info("schedule.due", { scheduleId: schedule.id, agentId: schedule.agentId, scheduleKind: schedule.kind, occurrence, repeats: recurrence !== null });
       await enqueueJob(tx, {
         kind: "schedule.run",
         agentId: schedule.agentId,
@@ -347,12 +354,17 @@ export async function handleScheduleRun(db: pg.Pool, job: Job, options: Schedule
   const { scheduleId, occurrence } = parseJobPayload("schedule.run", job.payload);
   const now = (options.now ?? (() => new Date()))();
   const schedule = await getSchedule(db, job.agentId, scheduleId);
+  const skipped = (reason: string) => {
+    log.info("schedule.skipped", { scheduleId, scheduleKind: schedule?.kind ?? null, occurrence, reason });
+    return "done" as const;
+  };
   // Cancelled or paused after the occurrence was queued: the owner no longer wants it. A one-off is `done` from the moment it was queued.
-  if (schedule === null || schedule.status === "paused" || schedule.status === "cancelled") return "done";
-  if (schedule.status === "done" && schedule.kind !== "reminder") return "done";
+  if (schedule === null) return skipped("gone");
+  if (schedule.status === "paused" || schedule.status === "cancelled") return skipped(schedule.status);
+  if (schedule.status === "done" && schedule.kind !== "reminder") return skipped("done");
 
   const agent = await getAgent(db, job.agentId);
-  if (agent === null) return "done";
+  if (agent === null) return skipped("no_agent");
   const [settings, zone, destination] = await Promise.all([getOwnerSettings(db, agent.id), ownerZone(db, agent.id), resolveDestination(db, agent.id)]);
   const occurredAt = new Date(occurrence);
   const contents = await buildScheduleContent({
@@ -368,27 +380,34 @@ export async function handleScheduleRun(db: pg.Pool, job: Job, options: Schedule
     channel: destination.channel === "email" ? "email" : "whatsapp",
   });
   // A quiet result (nothing happened, nothing is waiting) records nothing.
-  if (contents.length === 0) return "done";
+  if (contents.length === 0) return skipped("nothing_to_say");
 
   // Quiet hours wait for their end, unless the owner asked for this minute. With nowhere to send it there is nothing to disturb.
   const quiet = { start: settings.quietStart, end: settings.quietEnd };
   if (destination.channel !== "none" && !schedule.exact && isQuiet(now, zone, quiet)) {
-    await deferJob(db, job, afterQuietHours(now, zone, quiet));
+    const until = afterQuietHours(now, zone, quiet);
+    log.info("schedule.held", { scheduleId, scheduleKind: schedule.kind, occurrence, reason: "quiet_hours", heldUntil: until });
+    await deferJob(db, job, until);
     return "done";
   }
 
+  const about = { scheduleId, scheduleKind: schedule.kind, occurrence, channel: destination.channel, notices: contents.length };
   for (const content of contents) {
     const input = { agentId: agent.id, scheduleId: schedule.id, kind: schedule.kind, dedupeKey: `${schedule.id}:${occurrence}${content.suffix}`, subject: content.subject, body: content.body, destination, now };
     const result = await queueOwnerNotice(db, input);
     if (result.status !== "capped") continue;
     // The cap holds a series occurrence back for good (the next one is a day or a week away), and a one-off until tomorrow, up to a limit.
-    if (schedule.repeat !== null) return "done";
+    if (schedule.repeat !== null) return skipped("daily_cap");
     if (now.getTime() - occurredAt.getTime() > MAX_CAP_DEFER_MS) {
-      await insertNotice(db, { ...input, channel: "none", destination: null, status: "suppressed", lastError: "daily_cap" });
-      return "done";
+      const notice = await insertNotice(db, { ...input, channel: "none", destination: null, status: "suppressed", lastError: "daily_cap" });
+      log.info("notice.suppressed", { noticeKind: schedule.kind, scheduleId, noticeId: notice?.id ?? null, reason: "daily_cap" });
+      return skipped("daily_cap");
     }
-    await deferJob(db, job, tomorrowAt(now, zone, settings.quietEnd));
+    const until = tomorrowAt(now, zone, settings.quietEnd);
+    log.info("schedule.held", { scheduleId, scheduleKind: schedule.kind, occurrence, reason: "daily_cap", heldUntil: until });
+    await deferJob(db, job, until);
     return "done";
   }
+  log.info("schedule.ran", about);
   return "done";
 }

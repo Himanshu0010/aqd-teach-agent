@@ -19,7 +19,7 @@
 // A refusal names the rule and never repeats the text, which might be the secret. All the writes of one call happen in one
 // transaction under a lock on the agent's row, so parallel writes (and a forget, which updates that row) cannot interleave.
 import { randomUUID } from "node:crypto";
-import { currentTraceId } from "../../log";
+import { currentTraceId, log } from "../../log";
 import { isUuid, type MemorySource, type MemoryState, type MemoryTarget } from "../contracts";
 import { inTransaction, type Queryable } from "../db";
 import { ownWordsChecker, type OwnWordsVerdict } from "./own-words";
@@ -281,8 +281,25 @@ type Plan = { inserted: Set<string>; changed: Set<string>; removed: Set<string> 
  * MemoryError and writes nothing. See the gates in the header. An `add` of a text the owner has already left waiting as a
  * pending entry confirms that entry (they have now said it in words the check accepts); a `patch` or a `remove` only ever
  * names active entries, so a review cannot touch a pending one, and a review cannot `remove` at all.
+ *
+ * Logs `memory.applied` (the target, the source, how many operations, and what each came to as `outcome:count`) or `memory.refused`
+ * (the refusal's code): never the text of an entry.
  */
 export async function applyMemory(db: Queryable, agentId: string, input: ApplyMemoryInput): Promise<ApplyMemoryResult> {
+  const about = { target: input.target, source: input.source, operations: input.operations.length, turnId: input.turnId ?? null };
+  try {
+    const result = await applyMemoryBatch(db, agentId, input);
+    const outcomes = new Map<string, number>();
+    for (const change of result.changes) outcomes.set(change.outcome, (outcomes.get(change.outcome) ?? 0) + 1);
+    log.info("memory.applied", { ...about, outcomes: [...outcomes].map(([outcome, n]) => `${outcome}:${n}`).join(",") });
+    return result;
+  } catch (error) {
+    if (error instanceof MemoryError) log.info("memory.refused", { ...about, reason: error.code });
+    throw error;
+  }
+}
+
+async function applyMemoryBatch(db: Queryable, agentId: string, input: ApplyMemoryInput): Promise<ApplyMemoryResult> {
   const operations = input.operations;
   if (operations.length === 0) throw new MemoryError("invalid", "There was nothing to change.");
   if (operations.length > MEMORY_LIMITS.operations) throw new MemoryError("too_many_operations", `At most ${MEMORY_LIMITS.operations} changes at a time.`);

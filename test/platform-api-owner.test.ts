@@ -3,6 +3,7 @@
 // research started, answers submitted, a version approved, an activation changed), best-effort and isolated per agent.
 import { formOf, send, testDatabaseUrl, withApi, withoutPlatform, worker, type Api } from "./helpers/platform-api";
 import assert from "node:assert/strict";
+import { captureLogs } from "../lib/log";
 import { test } from "node:test";
 import * as profileRoute from "../app/api/agent/profile/route";
 import * as turnsRoute from "../app/api/agent/turns/route";
@@ -377,24 +378,19 @@ test("a failure to record a turn never fails the owner's action", { skip }, asyn
   await withApi(async (api) => {
     const { alice } = api;
     await api.pool.query("alter table owner_turns rename to owner_turns_gone");
-    const original = console.warn;
-    const warned: string[] = [];
-    console.warn = (...args: unknown[]) => void warned.push(args.map(String).join(" "));
-    try {
-      const marker = "MARKER-NEVER-LOGGED";
+    const logs = captureLogs();
+    const marker = "MARKER-NEVER-LOGGED";
+    await logs.run(async () => {
       const created = await send(skillsRoute.POST, alice, "POST", "/api/agent/skills", { body: { title: "Invoice triage", goal: `Route invoices. ${marker}` } });
       assert.equal(created.status, 201, created.text);
       const skillId = (created.body as EmailSkillDetail).skill.id;
       assert.equal((await send(skillRoute.PATCH, alice, "PATCH", `/api/agent/skills/${skillId}`, { id: skillId, body: { goal: `Changed. ${marker}` } })).status, 200);
       assert.equal((await patchProfile(api, { fields: { role: "CFO" } })).status, 200, "the profile edit stands without its turn");
       assert.equal(((await getProfile(api)).body as ProfileView).fields[0]!.value, "CFO");
-      assert.ok(warned.length >= 3);
-      for (const line of warned) {
-        assert.match(line, /could not be recorded \(error 42P01\)/);
-        assert.ok(!line.includes(marker) && !line.includes("Invoice triage"));
-      }
-    } finally {
-      console.warn = original;
-    }
+    });
+    const failed = logs.named("owner.turn_failed");
+    assert.ok(failed.length >= 3);
+    for (const record of failed) assert.deepEqual([record.errorName, record.errorCode], ["error", "42P01"]);
+    for (const line of logs.lines) assert.ok(!line.includes(marker) && !line.includes("Invoice triage"));
   });
 });
