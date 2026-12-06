@@ -59,15 +59,26 @@ test("007 adds a nullable trace_id and a partial index to every table on an inbo
       assert.equal(applied[0], "007_trace_ids");
       assert.deepEqual(await migrate(pool), [], "applied once");
 
+      // From pg_catalog, filtered to this schema first: information_schema checks privileges on every relation in the database, and
+      // fails when another test drops its schema at that moment.
       const columns = (
-        await pool.query<{ table_name: string; data_type: string; is_nullable: string }>(
-          "select table_name, data_type, is_nullable from information_schema.columns where table_schema = current_schema() and column_name = 'trace_id' order by table_name",
+        await pool.query<{ table_name: string; data_type: string; nullable: boolean }>(
+          `select c.relname as table_name, format_type(a.atttypid, a.atttypmod) as data_type, not a.attnotnull as nullable
+           from pg_attribute a join pg_class c on c.oid = a.attrelid
+           where c.relnamespace = current_schema()::regnamespace and c.relkind = 'r' and a.attname = 'trace_id' and not a.attisdropped
+           order by 1`,
         )
       ).rows;
       assert.deepEqual(columns.map((column) => column.table_name), [...TRACED_TABLES].sort());
-      for (const column of columns) assert.deepEqual([column.data_type, column.is_nullable], ["text", "YES"], column.table_name);
+      for (const column of columns) assert.deepEqual([column.data_type, column.nullable], ["text", true], column.table_name);
 
-      const indexes = (await pool.query<{ indexdef: string }>("select indexdef from pg_indexes where schemaname = current_schema() and indexdef like '%(trace_id)%'")).rows.map((row) => row.indexdef);
+      const indexes = (
+        await pool.query<{ indexdef: string }>(
+          `select pg_get_indexdef(i.indexrelid) as indexdef from pg_index i join pg_class c on c.oid = i.indexrelid
+           where c.relnamespace = current_schema()::regnamespace and c.relname like '%\\_trace\\_idx'`,
+        )
+      ).rows.map((row) => row.indexdef);
+      assert.equal(indexes.length, TRACED_TABLES.length, indexes.join("\n"));
       for (const table of TRACED_TABLES) {
         assert.ok(indexes.some((definition) => new RegExp(`INDEX ${table}_trace_idx ON \\S*\\.?${table} USING btree \\(trace_id\\) WHERE \\(trace_id IS NOT NULL\\)`).test(definition)), `missing index on ${table}`);
       }
