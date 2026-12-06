@@ -6,7 +6,9 @@ import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { after, test } from "node:test";
 import * as v from "valibot";
+import { OWNER_CONTEXT_RELEVANCE } from "../agents/platform/common";
 import { Question, Remembered } from "../lib/platform/contracts";
+import { idsInOwnerContext, renderOwnerContext, type OwnerContext } from "../lib/platform/owner/context";
 import { InterpretInput, SynthesisInput } from "../lib/platform/stage-io";
 import { manualProblem, rememberedProblems } from "../lib/platform/stages";
 import { callTool, systemOf, type SeenContext } from "./fixtures/platform-stage-faux";
@@ -155,6 +157,24 @@ async function instructionsOf(stage: "interpret" | "synthesis" | "memory_review"
   return systemOf(context);
 }
 
+/** One run of a research stage given this owner block: its instruction document, and everything the model was shown. */
+async function stageRun(stage: "interpret" | "synthesis", owner: string): Promise<{ system: string; shown: string }> {
+  let context!: SeenContext;
+  const record = (tool: string, result: unknown) => (seen: unknown) => ((context = seen as SeenContext), callTool(tool, result));
+  await withStages(async (stages, pool) => {
+    if (stage === "interpret") {
+      const seeded = await seedStageJob(pool, "research.interpret");
+      faux.setResponses([record("save_brief", brief())]);
+      assert.ok((await stages.interpret(interpretInput(seeded.scope, { owner }))).ok);
+    } else {
+      const seeded = await seedStageJob(pool, "research.synthesize");
+      faux.setResponses([record("save_manual", manual())]);
+      assert.ok((await stages.synthesize(synthesisInput(seeded.scope, { owner, memoryIds: idsInOwnerContext(owner).memoryIds, recallSkillIds: [] }))).ok);
+    }
+  });
+  return { system: systemOf(context), shown: JSON.stringify(context) };
+}
+
 test("the synthesis prompt says that disclosure questions are still asked, with the remembered choice preselected, and that nothing from memory authorises a destination", { skip }, async () => {
   const prompt = await instructionsOf("synthesis");
   assert.match(prompt, /Disclosure questions are still asked/);
@@ -181,11 +201,29 @@ test("the interpret prompt lets the owner context add assumptions and sensitive 
   assert.match(prompt, /When "owner" disagrees with the goal, the goal wins/);
 });
 
-test("the interpret prompt keeps a chat-style preference out of an email skill's assumptions", { skip }, async () => {
-  // Live run: memory held "Keep replies short and to the point", and the brief assumed it for a skill that cannot reply.
-  const prompt = await instructionsOf("interpret");
-  assert.match(prompt, /Only what bears on triaging this mail counts: who mail goes to, what is sensitive, what to forward, review or skip, and how the manual and its questions are written\./);
-  assert.match(prompt, /A preference about how the agent talks to the owner in chat \(how short or long its replies are, their tone, the language it chats in, what to call them\) is not about this skill, which never replies to anyone: leave it out of assumptions\./);
+test("both research stages are given the live chat-style preference together with the line that keeps it out of the brief", { skip }, async () => {
+  // Live run: memory held the preference "Keep replies short and to the point." and the profile reply_style "Short, to the point";
+  // brief.assumptions came back with "Keep replies short and to the point (you told me before)", the preference word for word.
+  // The code leaves out the chat-only profile fields; a preference is free text it cannot sort, so it reaches both research
+  // stages as written, and what keeps it out is the same line in both prompts (review D7: synthesis had none).
+  const live: OwnerContext = {
+    profile: [{ key: "reply_style", value: "Short, to the point" }, { key: "role", value: "Partner" }],
+    preferences: [{ id: memoryId, text: "Keep replies short and to the point." }],
+    notes: [],
+    summary: null,
+    skills: [],
+    forgotAt: null,
+  };
+  for (const stage of ["interpret", "synthesis"] as const) {
+    const owner = renderOwnerContext(live, stage);
+    assert.doesNotMatch(owner, /reply_style|Short, to the point/, `${stage}: the chat-only profile field is left out in code`);
+    assert.match(owner, new RegExp(`\\[${memoryId}\\] Keep replies short and to the point\\.`), `${stage}: the preference is not, as the code cannot tell what it is about`);
+    const { system, shown } = await stageRun(stage, owner);
+    assert.ok(shown.includes("Keep replies short and to the point."), `${stage}: the model is shown the live preference`);
+    assert.ok(system.includes(OWNER_CONTEXT_RELEVANCE), `${stage}: and told it is not about this skill`);
+    assert.match(system, /A preference about how the agent talks to the owner in chat \(how short or long its replies are, their tone, the language it chats in, what to call them\) is not about this skill, which never replies to anyone: leave it out of assumptions, and never let it settle or skip a question\./, stage);
+    assert.match(system, /Only what bears on triaging this mail counts: who mail goes to, what is sensitive, what to forward, review or skip, and how the manual and its questions are written\./, stage);
+  }
 });
 
 test("the memory review's instructions say what to keep, what never to, how to change an entry, and that empty is the usual answer", { skip }, async () => {

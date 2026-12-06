@@ -58,6 +58,14 @@ export function useResultTool<S extends ToolInputSchema>(options: { stage: Stage
   });
 }
 
+/**
+ * What both research stages (interpret and synthesis) are told about which of the owner block counts. The block leaves out
+ * the chat-only profile fields in code (CHAT_ONLY_PROFILE_KEYS in lib/platform/owner/context.ts), but preferences and notes are
+ * free text the code cannot sort: a chat-style preference such as "Keep replies short and to the point." reaches both stages
+ * as written, and this line is what keeps it out of an email skill's brief and questions.
+ */
+export const OWNER_CONTEXT_RELEVANCE = "Only what bears on triaging this mail counts: who mail goes to, what is sensitive, what to forward, review or skip, and how the manual and its questions are written. A preference about how the agent talks to the owner in chat (how short or long its replies are, their tone, the language it chats in, what to call them) is not about this skill, which never replies to anyone: leave it out of assumptions, and never let it settle or skip a question.";
+
 /** What every stage agent is told first. */
 export const SHARED_RULES = `You are one stage of a personal email assistant that triages a person's mail. You cannot read a mailbox, browse, run code, or send anything. You read the stage input and record exactly one result by calling your result tool, then you stop. Do not answer in prose.
 

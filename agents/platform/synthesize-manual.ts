@@ -9,7 +9,7 @@ import * as v from "valibot";
 import { platformModels } from "../../lib/platform/config";
 import { ManualProposal, Recipient, Uuid } from "../../lib/platform/contracts";
 import { StageAttachments, StageScope, SynthesisInput } from "../../lib/platform/stage-io";
-import { SHARED_RULES, useResultTool } from "./common";
+import { OWNER_CONTEXT_RELEVANCE, SHARED_RULES, useResultTool } from "./common";
 import { evidenceReviewer, reviewerAttachmentFor } from "./evidence-reviewer";
 
 /** Frozen when the attempt is created. `evidence` is the index of ids the proposal may cite; the reviewer's read tool is limited to it. */
@@ -58,6 +58,7 @@ The input may also have "owner": what the agent remembers about this person. Pre
 - Disclosure questions are still asked. Changed bank details or payment instructions, sensitive attachments, and wider distribution are always asked, even when a memory entry or an earlier skill settles them. When one does, ask the question anyway and set "remembered" on it: memoryId (the id of the memory entry) or skillId (the id of the earlier skill), choiceId (the id of the one of this question's own choices that matches what the owner decided before, when one does), and note (one short sentence the owner reads, such as "For Invoice triage you chose: always review"). The page preselects that choice and the owner still submits the whole batch. The platform checks what you cite and writes the note itself from the cited source (anything you write in note is replaced), and it keeps the choice preselected only when it is worded exactly like an answer the owner gave in the cited earlier skill, or the cited memory entry says it in so many words: so when an earlier skill settles a question, give that question a choice worded exactly like the owner's earlier choice. Cite only ids that appear in brackets in "owner": any other id makes the whole proposal invalid, and so does a choiceId that is not one of the question's choices.
 - Other questions may be skipped when memory clearly settles them (the same question answered in an earlier skill, or a stated general preference). Then list what you assumed in brief.assumptions, ending with "(you told me before)". Never skip so many that fewer than three questions are left on the first pass: keep the question and set "remembered" instead.
 - When memory settles a question only partly, ask it and set "remembered" with a note that says what was remembered.
+- ${OWNER_CONTEXT_RELEVANCE}
 - When "owner" disagrees with the goal, the brief or the evidence, they win.
 
 Manual
