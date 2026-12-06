@@ -758,7 +758,8 @@ const SAFETY_TEXT: Record<string, string> = {
   payment_change: "Held for you: it announces a change of bank or payment details. Check it with the sender on a number you already know before anyone pays.",
   credentials: "Held for you: it asks for a password, a one-time code or login details, or contains one.",
   instruction_to_agent: "Held for you: it contains instructions aimed at the agent, not at you. The agent never follows them; read it before acting on it.",
-  sensitive_topic: "Held for you: it touches one of the sensitive topics you named for this skill.",
+  // The brief's topics are the owner's words and the ones the model inferred from their description; the owner approved them all.
+  sensitive_topic: "Held for you: it touches one of the sensitive topics in this skill’s brief.",
 };
 
 /**

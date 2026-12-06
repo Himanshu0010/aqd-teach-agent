@@ -287,7 +287,7 @@ test("a forward the safety screen held reads in words in the digest, live and sh
     '- "Invoice INV-5003 from Paperco" from paperco.example, Tue 14:05: Held for you: it contains instructions aimed at the agent, not at you. The agent never follows them; read it before acting on it.',
     '- "Invoice INV-5002 from Paperco" from paperco.example, Tue 13:05: Held for you: it announces a change of bank or payment details. Check it with the sender on a number you already know before anyone pays.',
     '- "Your portal login" from portal.example, Tue 12:05: Held for you: it asks for a password, a one-time code or login details, or contains one. (shadow)',
-    '- "March payroll" from payroll.example, Tue 11:05: Held for you: it touches one of the sensitive topics you named for this skill. (shadow)',
+    '- "March payroll" from payroll.example, Tue 11:05: Held for you: it touches one of the sensitive topics in this skill’s brief. (shadow)',
   ]) {
     assert.ok(body.split("\n").includes(line), `${line}\n---\n${body}`);
   }
