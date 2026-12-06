@@ -622,16 +622,23 @@ test("health reports the queue, the oldest due job, unknown sends and unknown ow
       );
     }
 
+    // One that became unknown three days ago is not counted: nothing an operator can do settles a notice, and it stays in the ledger for
+    // 90 days, so counting it would keep the alert on every health line for three months.
+    await pool.query(
+      "insert into owner_notices (agent_id, kind, channel, destination, dedupe_key, subject, body, status, updated_at) values ($1, 'daily_digest', 'whatsapp', '+12025550100', 'health:old', 's', 'Your update', 'unknown', now() - interval '3 days')",
+      [agent.id],
+    );
+
     const health = await worker.health();
     assert.equal(health.queued, 2, "the due job and the later one");
     assert.ok(health.oldestQueuedAgeMs !== null && health.oldestQueuedAgeMs >= 3_000 && health.oldestQueuedAgeMs < 30_000, String(health.oldestQueuedAgeMs));
     assert.equal(health.unknownEffects, 1);
-    assert.equal(health.unknownNotices, 2, "notices in the unknown state, as sends are");
+    assert.equal(health.unknownNotices, 2, "notices that became unknown in the last day, as failed jobs are counted; the one from three days ago is not");
     assert.equal(health.failedJobs, 1, "only failures of the last day");
     assert.equal(health.inFlight, 0);
     assert.deepEqual(
       health.alerts,
-      ["1 send(s) with an unknown outcome need a person", "2 notice(s) to an owner with an unknown outcome need a person", "1 job(s) failed for good in the last 24 hours"],
+      ["1 send(s) with an unknown outcome need a person", "2 notice(s) to an owner with an unknown outcome in the last 24 hours need a person", "1 job(s) failed for good in the last 24 hours"],
       "the queue wait is within its target, the other three are not",
     );
     await pool.query("update jobs set run_after = now() - interval '2 minutes' where ref_id = 'due'");

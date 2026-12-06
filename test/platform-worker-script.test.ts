@@ -66,9 +66,9 @@ test("the health line carries the queue, the oldest due job, unknown sends and n
   assert.equal(
     formatHealthLine({
       queued: 9, oldestQueuedAgeMs: 90_000, unknownEffects: 1, unknownNotices: 1, failedJobs: 0, inFlight: 4,
-      alerts: ["the oldest due job has waited 90 s", "1 send(s) with an unknown outcome need a person", "1 notice(s) to an owner with an unknown outcome need a person"],
+      alerts: ["the oldest due job has waited 90 s", "1 send(s) with an unknown outcome need a person", "1 notice(s) to an owner with an unknown outcome in the last 24 hours need a person"],
     }),
-    "health queued=9 oldest_queued_age=90s unknown_effects=1 unknown_notices=1 failed_jobs_24h=0 in_flight=4 ALERT: the oldest due job has waited 90 s; 1 send(s) with an unknown outcome need a person; 1 notice(s) to an owner with an unknown outcome need a person",
+    "health queued=9 oldest_queued_age=90s unknown_effects=1 unknown_notices=1 failed_jobs_24h=0 in_flight=4 ALERT: the oldest due job has waited 90 s; 1 send(s) with an unknown outcome need a person; 1 notice(s) to an owner with an unknown outcome in the last 24 hours need a person",
   );
 });
 

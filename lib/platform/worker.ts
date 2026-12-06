@@ -232,8 +232,10 @@ export type WorkerHealth = {
   /** Effects whose send outcome is unknown and needs an operator. */
   unknownEffects: number;
   /**
-   * Notices to an owner (a digest, a reminder, a verification code) whose outcome is unknown: sent for all anyone can tell, or not. They
-   * are never sent again by themselves, so someone has to look at the channel. They stay while the ledger keeps them (90 days).
+   * Notices to an owner (a digest, a reminder, a verification code) that became unknown in the last 24 hours: sent for all anyone can tell,
+   * or not. They are never sent again by themselves, so someone has to look at the channel. Only the last day counts, as for failed jobs:
+   * a notice has no operator route that settles it (only a late answer from the bot can), and one that is unknown stays in the ledger for
+   * 90 days, so counting it for as long would keep the alert on every line of the health output for three months about something nobody can act on.
    */
   unknownNotices: number;
   /** Jobs that failed for good in the last 24 hours. */
@@ -254,7 +256,7 @@ export function healthAlerts(health: Omit<WorkerHealth, "alerts">): string[] {
     alerts.push(`the oldest due job has waited ${Math.round(health.oldestQueuedAgeMs / 1000)} s`);
   }
   if (health.unknownEffects > 0) alerts.push(`${health.unknownEffects} send(s) with an unknown outcome need a person`);
-  if (health.unknownNotices > 0) alerts.push(`${health.unknownNotices} notice(s) to an owner with an unknown outcome need a person`);
+  if (health.unknownNotices > 0) alerts.push(`${health.unknownNotices} notice(s) to an owner with an unknown outcome in the last 24 hours need a person`);
   if (health.failedJobs > 0) alerts.push(`${health.failedJobs} job(s) failed for good in the last 24 hours`);
   return alerts;
 }
@@ -961,7 +963,7 @@ class Worker implements PlatformWorker {
          (select count(*) from jobs where status = 'queued')::int as queued,
          (select (extract(epoch from (now() - min(run_after))) * 1000)::float8 from jobs where status = 'queued' and run_after <= now()) as oldest_ms,
          (select count(*) from outbox_effects where status = 'unknown')::int as unknown_effects,
-         (select count(*) from owner_notices where status = 'unknown')::int as unknown_notices,
+         (select count(*) from owner_notices where status = 'unknown' and updated_at > now() - interval '24 hours')::int as unknown_notices,
          (select count(*) from jobs where status = 'failed' and updated_at > now() - interval '24 hours')::int as failed_jobs`,
     );
     const row = rows[0]!;
