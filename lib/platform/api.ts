@@ -6,6 +6,9 @@
 // throws into a JSON error. An id that arrives from the client is only ever looked up inside that agent, so a missing id
 // and another owner's id are both 404 with the same words.
 //
+// Each request runs under a new trace, with the caller's agent in the log context once it is known (docs/platform/ARCHITECTURE.md,
+// "Logs and traces"): the turns, audit events and jobs it writes carry the trace. A trace id sent by the browser is not taken.
+//
 // Errors are `{ error, code }`. Status by repository error:
 //   404  SkillNotFoundError, ResearchRunNotFoundError, AttachmentNotFoundError, BindingNotFoundError,
 //        ConnectionNotFoundError, OutboxEffectNotFoundError, AgentNotFoundError, EnrollmentProofError (a message that
@@ -25,6 +28,7 @@ import type pg from "pg";
 import * as v from "valibot";
 import { requireUser } from "../api-auth";
 import type { AuthUser } from "../auth";
+import { newTraceId, withLogContext } from "../log";
 import { isOwner } from "../ownership";
 import { listProcedures } from "../procedures";
 import { readCapped } from "../read-body";
@@ -313,20 +317,24 @@ async function syncBrowserSkills(db: pg.Pool, agent: PersonalAgent, user: AuthUs
  * Runs an owner route: 401 or 403 from requireUser, 503 when the platform is not configured, then the handler with the
  * caller's own personal agent. Whatever the handler throws becomes a JSON error (see errorResponse).
  */
-export async function withOwner(req: Request, handler: (ctx: OwnerContext) => Promise<Response>, options: OwnerOptions = {}): Promise<Response> {
-  try {
-    const user = await requireUser(req);
-    if (user instanceof Response) return user;
-    const isOperator = isPlatformOperator(user.phone);
-    const gmailOwner = isGmailOwner(user.phone);
-    if (!isPlatformConfigured()) return await unavailable(isOperator, gmailOwner);
-    const db = getPlatformPool();
-    const agent = await ensurePersonalAgent(db, user.id);
-    const browserProcedures = options.syncBrowserSkills ? await syncBrowserSkills(db, agent, user) : new Map<string, { createdAt: number }>();
-    return await handler({ req, db, user, actor: `owner:${user.id}`, agent, isOperator, isGmailOwner: gmailOwner, browserProcedures });
-  } catch (error) {
-    return errorResponse(error);
-  }
+export function withOwner(req: Request, handler: (ctx: OwnerContext) => Promise<Response>, options: OwnerOptions = {}): Promise<Response> {
+  return withLogContext({ traceId: newTraceId() }, async () => {
+    try {
+      const user = await requireUser(req);
+      if (user instanceof Response) return user;
+      const isOperator = isPlatformOperator(user.phone);
+      const gmailOwner = isGmailOwner(user.phone);
+      if (!isPlatformConfigured()) return await unavailable(isOperator, gmailOwner);
+      const db = getPlatformPool();
+      const agent = await ensurePersonalAgent(db, user.id);
+      return await withLogContext({ agentId: agent.id }, async () => {
+        const browserProcedures = options.syncBrowserSkills ? await syncBrowserSkills(db, agent, user) : new Map<string, { createdAt: number }>();
+        return await handler({ req, db, user, actor: `owner:${user.id}`, agent, isOperator, isGmailOwner: gmailOwner, browserProcedures });
+      });
+    } catch (error) {
+      return errorResponse(error);
+    }
+  });
 }
 
 export type OperatorContext = { req: Request; db: pg.Pool; user: AuthUser; /** `operator:<user id>`. */ actor: string };
@@ -336,16 +344,18 @@ export type OperatorContext = { req: Request; db: pg.Pool; user: AuthUser; /** `
  * requireUser, 403 for anyone else (checked before anything else is read, so a refusal says nothing about the platform),
  * then 503 when it is not configured. No personal agent is provisioned.
  */
-export async function withOperator(req: Request, handler: (ctx: OperatorContext) => Promise<Response>): Promise<Response> {
-  try {
-    const user = await requireUser(req);
-    if (user instanceof Response) return user;
-    if (!isPlatformOperator(user.phone)) return failure(403, "forbidden", "Only a platform operator can do this.");
-    if (!isPlatformConfigured()) return await unavailable(true);
-    return await handler({ req, db: getPlatformPool(), user, actor: `operator:${user.id}` });
-  } catch (error) {
-    return errorResponse(error);
-  }
+export function withOperator(req: Request, handler: (ctx: OperatorContext) => Promise<Response>): Promise<Response> {
+  return withLogContext({ traceId: newTraceId() }, async () => {
+    try {
+      const user = await requireUser(req);
+      if (user instanceof Response) return user;
+      if (!isPlatformOperator(user.phone)) return failure(403, "forbidden", "Only a platform operator can do this.");
+      if (!isPlatformConfigured()) return await unavailable(true);
+      return await handler({ req, db: getPlatformPool(), user, actor: `operator:${user.id}` });
+    } catch (error) {
+      return errorResponse(error);
+    }
+  });
 }
 
 /** The agent's email skill, or SkillNotFoundError: a browser skill, a missing id, and another owner's id are all the same. */

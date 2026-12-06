@@ -1,5 +1,5 @@
 // scripts/platform-worker.ts: the process that runs the worker. Its start-up checks, its wiring to the real handlers, its
-// health line, and its graceful stop on a signal (in a child process, as an operator runs it).
+// health event, and its graceful stop on a signal (in a child process, as an operator runs it).
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
@@ -12,7 +12,7 @@ import { migrations } from "../lib/platform/migrations";
 import { stopPlatformFlue } from "../lib/platform/flue";
 import type { Connection } from "../lib/platform/connections";
 import { ComposioGmailSource, GmailConnectionError } from "../lib/platform/sources/gmail";
-import { formatHealthLine, gmailFor, startWorkerProcess } from "../scripts/platform-worker";
+import { formatHealthLine, gmailFor, logHealth, startWorkerProcess } from "../scripts/platform-worker";
 import { recordingLogger, waitFor } from "./fixtures/platform-inbox/worker-harness";
 import { testDatabaseUrl, withTestSchema } from "./helpers/platform-db";
 import { newAgent } from "./helpers/platform-fixtures";
@@ -72,6 +72,16 @@ test("the health line carries the queue, the oldest due job, unknown sends and n
   );
 });
 
+test("the health event carries the reading's numbers and its alerts, and is a warning only while there is an alert", () => {
+  const quiet = recordingLogger();
+  logHealth(quiet.logger, { queued: 3, oldestQueuedAgeMs: 12_400, unknownEffects: 0, unknownNotices: 0, failedJobs: 0, inFlight: 1, alerts: [] });
+  logHealth(quiet.logger, { queued: 9, oldestQueuedAgeMs: 90_000, unknownEffects: 1, unknownNotices: 0, failedJobs: 2, inFlight: 4, alerts: ["the oldest due job has waited 90 s"] });
+  assert.deepEqual(quiet.events, [
+    { level: "info", event: "worker.health", fields: { queued: 3, oldestQueuedAgeMs: 12_400, unknownEffects: 0, unknownNotices: 0, failedJobs: 0, inFlight: 1, alerts: [] } },
+    { level: "warn", event: "worker.health", fields: { queued: 9, oldestQueuedAgeMs: 90_000, unknownEffects: 1, unknownNotices: 0, failedJobs: 2, inFlight: 4, alerts: ["the oldest due job has waited 90 s"] } },
+  ]);
+});
+
 test("research reads Gmail through Composio Connect, one reader per call, and only for an active connection with an approved mailbox", () => {
   const connection: Connection = {
     id: randomUUID(),
@@ -104,27 +114,27 @@ test("research reads Gmail through Composio Connect, one reader per call, and on
 test("the process refuses to start on a configuration it cannot use, before it leases any job", async () => {
   const quiet = recordingLogger();
   await withEnv({ ...CLEAN_ENV, AQD_PLATFORM_DATABASE_URL: undefined }, async () => {
-    await assert.rejects(() => startWorkerProcess(quiet.logger, () => undefined), /AQD_PLATFORM_DATABASE_URL is not set/);
+    await assert.rejects(() => startWorkerProcess(quiet.logger), /AQD_PLATFORM_DATABASE_URL is not set/);
   });
   await withEnv({ ...CLEAN_ENV, AQD_PLATFORM_DATABASE_URL: "postgresql://postgres:unused@127.0.0.1:1/none", COMPOSIO_API_KEY: "ck_one_1234567890", COMPOSION_API_KEY: "ck_two_1234567890" }, async () => {
     await assert.rejects(
-      () => startWorkerProcess(quiet.logger, () => undefined),
+      () => startWorkerProcess(quiet.logger),
       (error: Error) => /COMPOSIO_API_KEY and COMPOSION_API_KEY are both set/.test(error.message) && !error.message.includes("ck_one") && !error.message.includes("ck_two"),
     );
   });
   await withEnv({ ...CLEAN_ENV, AQD_PLATFORM_DATABASE_URL: "postgresql://postgres:unused@127.0.0.1:1/none", AQD_MAIL_TRANSPORT: "carrier-pigeon" }, async () => {
-    await assert.rejects(() => startWorkerProcess(quiet.logger, () => undefined), /AQD_MAIL_TRANSPORT must be one of/);
+    await assert.rejects(() => startWorkerProcess(quiet.logger), /AQD_MAIL_TRANSPORT must be one of/);
   });
   await withEnv({ ...CLEAN_ENV, AQD_PLATFORM_DATABASE_URL: "postgresql://postgres:unused@127.0.0.1:1/none", AQD_MAIL_TRANSPORT: "cloudflare-worker" }, async () => {
-    await assert.rejects(() => startWorkerProcess(quiet.logger, () => undefined), /AQD_EMAIL_SEND_URL is not set/);
+    await assert.rejects(() => startWorkerProcess(quiet.logger), /AQD_EMAIL_SEND_URL is not set/);
   });
   // Without the shared address the worker could not decide the mail the app admits, so it does not start at all.
   const unreachable = "postgresql://postgres:unused@127.0.0.1:1/none";
   await withEnv({ ...CLEAN_ENV, AQD_PLATFORM_DATABASE_URL: unreachable, AQD_AGENT_EMAIL_ADDRESS: undefined }, async () => {
-    await assert.rejects(() => startWorkerProcess(quiet.logger, () => undefined), /AQD_AGENT_EMAIL_ADDRESS is not set/);
+    await assert.rejects(() => startWorkerProcess(quiet.logger), /AQD_AGENT_EMAIL_ADDRESS is not set/);
   });
   await withEnv({ ...CLEAN_ENV, AQD_PLATFORM_DATABASE_URL: unreachable, AQD_AGENT_EMAIL_ADDRESS: "not an address" }, async () => {
-    await assert.rejects(() => startWorkerProcess(quiet.logger, () => undefined), /AQD_AGENT_EMAIL_ADDRESS must be an email address/);
+    await assert.rejects(() => startWorkerProcess(quiet.logger), /AQD_AGENT_EMAIL_ADDRESS must be an email address/);
   });
   assert.deepEqual(quiet.events, [], "nothing was started or logged");
 });
@@ -133,13 +143,14 @@ test("the process migrates an empty database, runs the real handlers, and stops 
   const admin = new pg.Pool({ connectionString: testDatabaseUrl()!, max: 1 });
   const schema = `t_${randomUUID().replaceAll("-", "")}`;
   await admin.query(`create schema ${schema}`);
-  const lines: string[] = [];
   const log = recordingLogger();
   try {
     await withEnv({ ...CLEAN_ENV, AQD_PLATFORM_DATABASE_URL: urlFor(schema) }, async () => {
-      const running = await startWorkerProcess(log.logger, (line) => lines.push(line));
-      assert.equal(lines[0], `Applied platform migrations: ${migrations.map((migration) => migration.name).join(", ")}`);
-      assert.match(lines[1]!, /^Platform worker started as platform-worker:\d+:[0-9a-f]{12} \(mail transport: fake\)\.$/);
+      const running = await startWorkerProcess(log.logger);
+      assert.deepEqual(log.named("worker.migrated").map((event) => event.fields.migrations), [migrations.map((migration) => migration.name)]);
+      const [ready] = log.named("worker.ready");
+      assert.match(String(ready?.fields.owner), /^platform-worker:\d+:[0-9a-f]{12}$/);
+      assert.equal(ready?.fields.transport, "fake");
 
       // A job the real handlers know how to finish (a decision for a message that does not exist has nothing to decide).
       const pool = new pg.Pool({ connectionString: urlFor(schema), max: 2 });
@@ -180,7 +191,7 @@ test("as a process it starts, runs a job, and on SIGTERM stops gracefully and ex
     const schema = (await pool.query<{ schema: string }>("select current_schema() as schema")).rows[0]!.schema;
     const worker = run({ ...CLEAN_ENV, AQD_PLATFORM_DATABASE_URL: urlFor(schema), PLATFORM_FLUE_DB: ":memory:", NODE_NO_WARNINGS: "1" });
     try {
-      await waitFor(() => /Platform worker started as platform-worker:/.test(worker.output()) || (worker.child.exitCode !== null ? Promise.reject(new Error(`The worker exited early:\n${worker.output()}`)) : false), 30_000, "the worker to start");
+      await waitFor(() => /"service":"worker","event":"worker\.ready"/.test(worker.output()) || (worker.child.exitCode !== null ? Promise.reject(new Error(`The worker exited early:\n${worker.output()}`)) : false), 30_000, "the worker to start");
       // It runs a job while it is up.
       const agent = await newAgent(pool);
       const job = await enqueueJob(pool, { kind: "mail.decide", agentId: agent.id, refId: "child", payload: { eventId: randomUUID() } });
@@ -189,8 +200,14 @@ test("as a process it starts, runs a job, and on SIGTERM stops gracefully and ex
       worker.child.kill("SIGTERM");
       const { code, signal } = await worker.exited;
       assert.deepEqual([code, signal], [0, null], worker.output());
-      assert.match(worker.output(), /SIGTERM received: finishing running jobs, then stopping\./);
+      assert.match(worker.output(), /"event":"worker\.signal".*"signal":"SIGTERM","action":"finish_running_jobs_then_stop"/);
       assert.match(worker.output(), /"event":"worker\.stopped"/);
+      // Every line the process wrote is one structured event of the worker service.
+      for (const line of worker.output().trim().split("\n")) assert.equal(JSON.parse(line).service, "worker", line);
+      // The job it ran was logged under its trace id, the one the job row carries.
+      const traceId = (await pool.query<{ trace_id: string }>("select trace_id from jobs where id = $1", [job.id])).rows[0]!.trace_id;
+      const settled = worker.output().split("\n").filter((line) => line.includes('"event":"job.settled"')).map((line) => JSON.parse(line));
+      assert.ok(settled.some((event) => event.jobId === job.id && event.traceId === traceId && event.outcome === "done"), worker.output());
     } finally {
       worker.child.kill("SIGKILL");
       await worker.exited;
@@ -202,7 +219,7 @@ test("as a process it exits 1 with the reason when its configuration is unusable
   const worker = run({ ...CLEAN_ENV, AQD_PLATFORM_DATABASE_URL: undefined, NODE_NO_WARNINGS: "1" });
   const { code } = await worker.exited;
   assert.equal(code, 1);
-  assert.match(worker.output(), /AQD_PLATFORM_DATABASE_URL is not set/);
+  assert.match(worker.output(), /"event":"worker\.start_failed".*AQD_PLATFORM_DATABASE_URL is not set/);
 });
 
 test("as a process it exits 1, naming the variable, on a bad personal-layer setting, instead of logging a failure every hour while owner text is kept past its window", { skip, timeout: 120_000 }, async () => {

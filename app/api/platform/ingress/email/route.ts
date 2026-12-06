@@ -3,6 +3,7 @@
 // is parsed. Answers: 200 once the event is committed, 401 for a bad signature, 400 for a body that is not an ingress
 // body, 413 for an oversize body, and 503 for anything that should make the Worker temp-fail so the sender retries
 // (platform not configured, missing credentials, database errors). No mail content is logged or returned.
+import { currentTraceId, newTraceId, TRACE_HEADER, traceIdFromHeaders, withLogContext } from "@/lib/log";
 import { trustedListRelayDomains } from "@/lib/platform/config";
 import { getPlatformPool, isPlatformConfigured } from "@/lib/platform/db";
 import { admitInbound, IngressNotConfiguredError, MAX_INGRESS_BODY_BYTES } from "@/lib/platform/mail/ingress";
@@ -11,10 +12,22 @@ import { readCapped } from "@/lib/read-body";
 export const runtime = "nodejs";
 
 const HEADERS = { "cache-control": "no-store" };
-const reply = (body: Record<string, unknown>, status: number) => Response.json(body, { status, headers: HEADERS });
+// Every answer names the request's trace, so the sender (or `npm run platform:mail-sim`) can find the message in the logs.
+const reply = (body: Record<string, unknown>, status: number) => {
+  const traceId = currentTraceId();
+  return Response.json(body, { status, headers: traceId === null ? HEADERS : { ...HEADERS, [TRACE_HEADER]: traceId } });
+};
 const unavailable = () => reply({ error: "unavailable" }, 503);
 
-export async function POST(req: Request) {
+/**
+ * The request runs under one trace (the Worker's `x-aqd-trace-id` when it sends a valid one, otherwise a new one): the event, its
+ * `mail.decide` job, and everything that job leads to carry it (docs/platform/ARCHITECTURE.md, "Logs and traces").
+ */
+export function POST(req: Request) {
+  return withLogContext({ traceId: traceIdFromHeaders(req.headers) ?? newTraceId() }, () => admit(req));
+}
+
+async function admit(req: Request) {
   if (!isPlatformConfigured()) return reply({ error: "not_configured" }, 503);
   const rawBody = await readCapped(req, MAX_INGRESS_BODY_BYTES);
   if (rawBody === undefined) return reply({ error: "too_large" }, 413);

@@ -1,5 +1,6 @@
 import { timingSafeEqual } from "node:crypto";
 import * as v from "valibot";
+import { newTraceId, traceIdFromHeaders, withLogContext } from "@/lib/log";
 import { readCapped } from "@/lib/read-body";
 import { isSafeId } from "@/lib/store";
 import { WhatsAppBackendError } from "@/lib/whatsapp/contracts";
@@ -76,7 +77,15 @@ async function dispatch(request: v.InferOutput<typeof body>): Promise<unknown> {
   }
 }
 
-export async function POST(req: Request) {
+/**
+ * Each call runs under the trace of the WhatsApp message the bot is handling (its `x-aqd-trace-id`), or a new one, so the turn it
+ * records and the jobs it queues carry it (docs/platform/ARCHITECTURE.md, "Logs and traces").
+ */
+export function POST(req: Request) {
+  return withLogContext({ traceId: traceIdFromHeaders(req.headers) ?? newTraceId() }, () => handle(req));
+}
+
+async function handle(req: Request) {
   if (!validWorker(req)) return Response.json({ error: "Not found." }, { status: 404, headers });
   const raw = await readCapped(req, 64 * 1024);
   if (raw === undefined) return Response.json({ error: "Request too large." }, { status: 413, headers });
