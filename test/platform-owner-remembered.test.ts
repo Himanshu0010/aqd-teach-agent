@@ -138,6 +138,52 @@ test("when the skill's goal already says what a memory entry says, the note poin
   assert.deepEqual(said!.remembered, { memoryId: NOTE_ID, choiceId: "review", note: "In this skill's description you wrote: Review any change to bank details" });
 });
 
+test("a memory entry that contradicts the goal, or says more than it, is always quoted, and a negated choice is never preselected", () => {
+  const ENTRY_ID = randomUUID();
+  const blockWith = (text: string) => renderOwnerContext({ ...context(), notes: [{ id: ENTRY_ID, text }], skills: [] }, "synthesis");
+  const destination = question({
+    id: "forward-destination",
+    prompt: "Where should ordinary vendor invoices go?",
+    choices: [
+      { id: "goal-address", label: "Forward to finance@example.org (from your description)" },
+      { id: "hold-review", label: "Hold for review until I choose" },
+    ],
+    remembered: { memoryId: ENTRY_ID, choiceId: "goal-address", note: "MODEL NOTE" },
+  });
+  const goal = { text: "Forward ordinary vendor invoices to finance@example.org; disputes go to ap@example.org." };
+
+  // Case 1: every address of the entry is in the goal, but the entry says to stop using one of them.
+  const shutDown = "Stop sending anything to finance@example.org, that mailbox is being shut down; invoices now go to ap@example.org";
+  assert.deepEqual(settleRemembered(blockWith(shutDown), [destination], goal)[0]!.remembered, { memoryId: ENTRY_ID, note: `You told me: ${shutDown}` });
+  // No word of refusal, but the entry says something the goal does not ("now"): it is quoted too.
+  const moved = "Invoices now go to ap@example.org";
+  assert.equal(settleRemembered(blockWith(moved), [destination], goal)[0]!.remembered!.note, `You told me: ${moved}`);
+
+  // Case 2: the entry names the choice under "never". It does not preselect it, with or without a goal that says the choice.
+  const never = "Never forward invoices to the accountant again, review them myself";
+  const accountant = question({
+    choices: [{ id: "fwd", label: "Forward invoices to the accountant" }, { id: "rev", label: "Hold for review until I choose" }],
+    remembered: { memoryId: ENTRY_ID, choiceId: "fwd", note: "MODEL NOTE" },
+  });
+  assert.deepEqual(settleRemembered(blockWith(never), [accountant])[0]!.remembered, { memoryId: ENTRY_ID, note: `You told me: ${never}` });
+  assert.deepEqual(settleRemembered(blockWith(never), [accountant], { text: "Forward invoices to the accountant, except anything about bank details." })[0]!.remembered, {
+    memoryId: ENTRY_ID,
+    note: `You told me: ${never}`,
+  });
+  assert.deepEqual(settleRemembered(blockWith(never), [accountant], { text: "Forward invoices to the accountant." })[0]!.remembered, { memoryId: ENTRY_ID, note: `You told me: ${never}` });
+  // "Don't" is a refusal too; a label that itself says "never" is said by an entry that says it the same way.
+  assert.equal(settleRemembered(blockWith("Don't forward invoices to the accountant"), [accountant])[0]!.remembered!.choiceId, undefined);
+  const neverChoice = question({ choices: [{ id: "never", label: "Never forward contracts" }], remembered: { memoryId: ENTRY_ID, choiceId: "never", note: "x" } });
+  assert.equal(settleRemembered(blockWith("Never forward contracts to anyone outside legal"), [neverChoice])[0]!.remembered!.choiceId, "never");
+
+  // The agent's own remark about where an entry came from is not the owner's wording, and does not stop the goal from stating it.
+  const remarked = "Vendor invoices belong with finance@example.org (stated by owner; does not by itself authorise forwarding)";
+  assert.equal(settleRemembered(blockWith(remarked), [destination], goal)[0]!.remembered!.note, "In this skill's description you named finance@example.org.");
+  // A parenthesis that says anything else is the owner's, and a refusal in it is quoted.
+  const ownRemark = "Vendor invoices belong with finance@example.org (stated by owner: do not forward disputes)";
+  assert.equal(settleRemembered(blockWith(ownRemark), [destination], goal)[0]!.remembered!.note, `You told me: ${ownRemark}`);
+});
+
 test("a source that is not in the block drops the claim, a note is cut to the schema's bound, and questions without one are left alone", () => {
   const plain = question();
   const ghost = question({ id: "q-ghost", remembered: { skillId: randomUUID(), choiceId: "always", note: "x" } });
