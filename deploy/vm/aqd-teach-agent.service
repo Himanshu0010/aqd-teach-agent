@@ -12,6 +12,9 @@ Group=aqd-teach
 WorkingDirectory=/opt/aqd-teach-agent
 Environment=PATH=/opt/aqd-node/bin:/usr/bin:/bin
 Environment=NODE_ENV=production
+# Node 22 prints an ExperimentalWarning for node:sqlite (the Flue runtime, the WhatsApp pairing) at every start; only
+# that class is silenced, so a deprecation or any other warning still reaches the journal.
+Environment=NODE_OPTIONS=--disable-warning=ExperimentalWarning
 Environment=NEXT_TELEMETRY_DISABLED=1
 Environment=HOME=/var/lib/aqd-teach-agent
 # A fallback only: the env file sets it too, and a value there wins over Environment=.

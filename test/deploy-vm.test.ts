@@ -114,6 +114,31 @@ test("the app, worker and bot run as aqd-teach from the deployed tree with the s
   assert.match(one(units.get("aqd-teach-whatsapp.service")!, "Service", "ExecStart")!, /--import tsx \/opt\/aqd-teach-agent\/scripts\/whatsapp\.ts$/);
 });
 
+test("the app, worker and bot silence Node's ExperimentalWarning and no other warning (L2b)", () => {
+  const FLAG = "--disable-warning=ExperimentalWarning";
+  for (const name of APP_UNITS) {
+    const settings = (units.get(name)!.get("Service")!.get("Environment") ?? []).filter((value) => value.startsWith("NODE_OPTIONS="));
+    assert.equal(settings.length, 1, `${name}: one NODE_OPTIONS (a second Environment=NODE_OPTIONS= would replace the first, not add to it)`);
+    const options = settings[0]!.slice("NODE_OPTIONS=".length).split(/\s+/);
+    assert.ok(options.includes(FLAG), `${name}: NODE_OPTIONS has ${FLAG}`);
+    for (const option of options) {
+      assert.doesNotMatch(option, /^--(no-warnings|no-deprecation|redirect-warnings)\b/, `${name}: ${option} hides more than the one class`);
+      if (option.startsWith("--disable-warning")) assert.equal(option, FLAG, `${name}: only ExperimentalWarning is disabled`);
+    }
+  }
+  assert.equal(units.get("aqd-teach-tunnel.service")!.get("Service")!.get("Environment"), undefined, "cloudflared is not Node");
+  // The env file cannot quietly replace it: install.sh warns about a NODE_OPTIONS there.
+  assert.ok(/^RESERVED_KEYS="[^"]*\bNODE_OPTIONS\b[^"]*"$/m.test(read("deploy/vm/install.sh")), "NODE_OPTIONS is reserved for the units");
+  // What the flag does in NODE_OPTIONS on this Node (22 or newer, as on the VM): node:sqlite's warning, and any other
+  // ExperimentalWarning, goes; a deprecation or a plain warning still prints.
+  const script = 'require("node:sqlite"); process.emitWarning("hidden", "ExperimentalWarning"); process.emitWarning("still shown", "DeprecationWarning"); process.emitWarning("plain")';
+  const run = spawnSync(process.execPath, ["-e", script], { env: { ...process.env, NODE_OPTIONS: FLAG }, encoding: "utf8" });
+  assert.equal(run.status, 0, run.stderr);
+  assert.doesNotMatch(run.stderr, /ExperimentalWarning|SQLite|hidden/);
+  assert.match(run.stderr, /DeprecationWarning: still shown/);
+  assert.match(run.stderr, /Warning: plain/);
+});
+
 test("the worker restarts always and gets longer than its graceful drain to stop", () => {
   const worker = units.get("aqd-platform-worker.service")!;
   assert.equal(one(worker, "Service", "Restart"), "always");
