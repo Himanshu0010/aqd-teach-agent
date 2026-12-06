@@ -142,6 +142,155 @@ Imported example sets and skills have no owner-facing delete yet; they age out a
 
 `npm run platform:report -- --days 7` (add `--json`) prints, from counts, times and cost only: decision latency (p50, p95, max) from the moment mail arrived, review rate per mode, send attempts, model failure rate and cost per stage, research cost per run, and the alerts that follow (p95 over 60 s, a due job waiting over 60 s, unknown sends, held decisions, failed jobs). The worker's minute-by-minute `worker.health` event lists them in `alerts` (and is a warning) when the queue wait, unknown sends, unknown notices to an owner from the last 24 hours (`unknownNotices`) or failed jobs are over target. Model usage is recorded per stage attempt from the first run after the worker restarts.
 
+## Operating it
+
+`npm run platform:ops -- <command>` (`scripts/platform-ops.ts`) is the fast way to see and steer the running system, on a laptop against the Docker PostgreSQL or on the VM against the pilot database. It reads `AQD_PLATFORM_DATABASE_URL` from the environment or `.env`. Everything it prints is metadata: ids, kinds, statuses, counts, durations, rule ids and reason codes, masked addresses and phones (`f…@example.com`, `+97…4567`), owner ids cut to 8 characters. It never selects a column that holds content (mail, subjects, the owner's words, the agent's replies, memory, summaries, notice text, reminder notes, classifier output, stage inputs and results, audit details), shows a free-text value that should be a code as `(text)`, and runs the log redaction over the whole result before printing (`lib/platform/ops.ts`, `redactOpsOutput`). Times are UTC. Every read command takes `--json`; exit codes are 0 (done), 1 (refused or nothing found) and 2 (usage).
+
+**`status`**: the whole platform at a glance. Health is the worker's own reading (the same numbers as `worker.health`; "in flight" counts live leases across every worker), then the jobs by kind and status (queued and leased now; done, failed and cancelled over the last 24 hours), what is running with its lease owner, what failed or is dead (leased, with its lease run out on its last attempt) in the last 24 hours with its error code, sends and notices by status, schedules (due, and overdue when more than 5 minutes late, which means the worker is not sweeping), agents, skills by state and mode, the last inbound mail, and migrations applied and pending.
+
+```text
+$ npm run platform:ops -- status
+Platform status, 2026-12-06 10:10:07 UTC
+Health      queued 1 · oldest due 3.0s · in flight 1 · unknown sends 0 · unknown notices (24h) 0 · failed jobs (24h) 1
+Alerts      1 job(s) failed for good in the last 24 hours
+
+Jobs: queued and leased now; done, failed and cancelled in the last 24 h
+KIND           QUEUED  LEASED  DONE  FAILED  CANCELLED
+mail.decide         1       0     1       1          0
+notice.send         0       1     1       0          0
+outbox.send         0       0     1       0          0
+
+Running (1)
+JOB                                   KIND         ATTEMPT  LEASE OWNER                  AGE   LEASE LEFT
+06c88a1e-8429-4485-9431-3e89149168f4  notice.send  1/5      platform-worker:4242:aec323  2.1s  58s
+
+Failed or dead in the last 24 h (1)
+JOB                                   KIND         STATE   ATTEMPTS  ERROR                AT (UTC)
+6a44df30-d5d8-4aa0-b6b1-c330165964ef  mail.decide  failed  5/5       DatabaseError 40001  12-06 10:09:41
+
+Sends       sent 1
+Notices     sent 1
+Schedules   active 1 · paused 1 · due 0 · overdue 0
+Agents      1
+Skills      email_triage 1; email by state: approved 1; by mode: live 1
+Inbound     last 12-06 10:05:07 UTC (5m00s ago); last 24 h: admitted 1
+Migrations  7 applied (last 007_trace_ids); pending none
+```
+
+**`trace <id>`**: what one id led to, as one timeline. The id may be a trace id (from a log line's `traceId`, or the `x-aqd-trace-id` header of an ingress answer), the id of an inbound event, job, stage attempt, decision, forward (outbox effect), send attempt, turn, memory entry, schedule, notice or audit event, a message's Message-ID (with or without `<>`), or a job reference (`<scheduleId>:<occurrence>`). It gathers every row that carries the trace id (the 11 tables of migration 007) and what the foreign keys reach from them, so rows from before trace ids still join: an event's decision, forward, send attempts and jobs; a job's stage attempts; a turn's memory review, memories, reminder, its occurrence and the notice that said it; and the audit events about any of them. A repeating schedule is not followed to every notice it ever sent. At most 400 rows; the heading says when there were more. An agent id lists that agent's recent traces instead, one line each (`!` marks a failure or an unknown outcome).
+
+```text
+$ npm run platform:ops -- trace a7fd8560-73c5-4c4f-8329-c18a8ba6b5d2
+Trace for a7fd8560-73c5-4c4f-8329-c18a8ba6b5d2: 8 row(s), trace 00ebf61808f8a59cd7336b5c6653ab2e
+AT (UTC)            SOURCE           ID                                    TRACE     WHAT          STATUS    DETAIL
+12-06 10:05:07.146  inbound_events   a7fd8560-73c5-4c4f-8329-c18a8ba6b5d2  00ebf618  inbound       admitted  mode live · skill a087291c · from sender:v…@vendor.example.com
+12-06 10:05:08.146  jobs             284e21d4-e4f5-4136-814f-ad0560223378  00ebf618  mail.decide   done      attempt 1/5 · 2 s
+12-06 10:05:08.646  stage_attempts   33487cf3-0708-433f-8b9e-560b5ac95f0c  00ebf618  classify      settled   job 284e21d4 · 0.4 s · 1234 tokens
+12-06 10:05:09.146  decisions        5fd4fb07-bfb3-428a-90aa-5973e4c10827  00ebf618  decision      forward   mode live · rule invoice-to-finance · reason matched:invoice-to-finance · to f…@example.com
+12-06 10:05:09.646  outbox_effects   cd44ebfc-e635-40f3-9df9-c5538993243c  00ebf618  forward       sent      to f…@example.com · decision 5fd4fb07
+12-06 10:05:09.746  jobs             6df44da2-a4eb-4fac-b9f9-e86081022d2b  00ebf618  outbox.send   done      attempt 1/5 · 1.4 s
+12-06 10:05:10.146  effect_attempts  7cb8c1a6-b614-4b46-9232-ec2b427e8084  00ebf618  send attempt  accepted  attempt 1 · 1 s · provider id recorded · effect cd44ebfc
+12-06 10:05:11.646  audit_events     eb951bac-5c22-45a5-a73f-d65b904a4fe7  00ebf618  outbox.sent   -         by worker · target cd44ebfc
+
+$ npm run platform:ops -- trace ec7b873e-a12e-4268-a7cc-c53e7a11031a
+Trace for ec7b873e-a12e-4268-a7cc-c53e7a11031a: 7 row(s), trace 078ec982a870212f9a158d413baeaefa
+AT (UTC)            SOURCE           ID                                    TRACE     WHAT               STATUS   DETAIL
+12-06 10:06:47.154  owner_turns      ec7b873e-a12e-4268-a7cc-c53e7a11031a  078ec982  whatsapp message   -        24 chars · replied
+12-06 10:06:48.154  jobs             d7889b08-c15b-4409-ac7e-f2064c350eae  078ec982  memory.review      done     attempt 1/3 · 1 s
+12-06 10:06:49.154  agent_memories   5aa19e1b-6737-405f-8c1c-d5c78e21a85e  078ec982  memory notes       pending  source review · turn ec7b873e
+12-06 10:06:49.654  agent_schedules  71df43fc-06cf-423c-ac17-7b42b976d1e2  078ec982  schedule reminder  done     by owner · once · exact · runs 1
+12-06 10:06:50.154  jobs             e3112ac5-6a86-44a0-9e3e-498ed887082c  078ec982  schedule.run       done     attempt 1/5 · 1 s
+12-06 10:06:51.154  owner_notices    62ea811c-8b8a-432f-be8c-6427c2750a01  078ec982  notice reminder    sent     whatsapp · to +97…4567 · attempts 1
+12-06 10:06:51.654  jobs             5a9353a3-216a-47d7-a83a-a9a4387971db  078ec982  notice.send        done     attempt 1/5 · 0.5 s
+```
+
+**`agents`**: every agent, most recently active first.
+
+```text
+$ npm run platform:ops -- agents
+AGENT                                 OWNER      SKILLS  EMAIL SKILLS BY MODE  LAST ACTIVITY (UTC)  CREATED
+966ebc7c-33a0-4d17-ab52-35fdcf91c78d  1b2e4f60…       1  live 1                12-06 10:10:07       12-01 08:00:00
+```
+
+**`agent <id>`**: one agent, by its id or its owner's id (the sign-in user id): skills with state, mode, approved version, generation, daily cap, allowed recipients and enrolled feeds (no titles); the agent's schedules and the owner's waiting reminders (no notes); memory entries by state (no text); notices; turns; connections (no mailbox); open jobs; recent traces.
+
+```text
+$ npm run platform:ops -- agent 966ebc7c-33a0-4d17-ab52-35fdcf91c78d
+Agent 966ebc7c-33a0-4d17-ab52-35fdcf91c78d · owner 1b2e4f60… · revision 0 · created 12-01 08:00:00 · last activity 12-06 10:10:07
+
+Skills (1)
+SKILL                                 KIND          STATE     MODE  VERSION  GEN  CAP  RECIPIENTS  FEEDS
+a087291c-53f0-4701-a082-6fea16c18598  email_triage  approved  live        1    1   10           1      1
+
+Schedules (2)
+SCHEDULE                              KIND           STATUS  BY      REPEAT    NEXT RUN (UTC)  LAST RUN  RUNS
+f8761889-e3f3-4b8e-882e-bd80411cf244  daily_digest   active  system  weekdays  12-07 05:00:00  -            0
+69aabacc-0e22-4aee-88fe-bc00b8a82dbe  weekly_review  paused  system  weekly    12-09 05:30:00  -            0
+
+Memory      pending 1 · profile fields 0
+Notices     pending 0 · sent 1
+Turns       1 in all, 1 in the last 24 h
+Connections none
+Open jobs   leased 1 · queued 1
+
+Recent traces (! marks a failure or an unknown outcome)
+LAST (UTC)      TRACE                             ROWS  !  STEPS
+12-06 10:09:41  eac103ba1d7443dea110e887d7b8285c     1  !  mail.decide failed
+12-06 10:06:51  078ec982a870212f9a158d413baeaefa     7     whatsapp message → memory.review done → memory notes pending → schedule reminder done → schedule.run done → notice reminder sent → … (+1)
+12-06 10:05:11  00ebf61808f8a59cd7336b5c6653ab2e     8     inbound admitted → mail.decide done → classify settled → decision forward → forward sent → outbox.send done → … (+2)
+```
+
+**`jobs [--status s] [--kind k] [--agent id] [--limit n]`**: jobs, most recently changed first (default 50, at most 500). `--status` is `queued`, `leased`, `done`, `failed`, `cancelled` or `dead`.
+
+```text
+$ npm run platform:ops -- jobs --status failed
+JOB                                   KIND         STATUS  ATTEMPTS  AGENT     UPDATED (UTC)   ERROR                TRACE
+6a44df30-d5d8-4aa0-b6b1-c330165964ef  mail.decide  failed  5/5       966ebc7c  12-06 10:09:41  DatabaseError 40001  eac103ba
+```
+
+**`retry <jobId>`**: puts a job that failed for good, or a dead one, back in the queue, due now, with one more attempt (attempts keep counting up, since a lease is identified by its attempt number). It refuses a job that is queued, running, done or cancelled, one leased with attempts left (the worker leases it again by itself), and two kinds whatever their state: `outbox.send` (a forward is never re-run from here; settle an unknown send from its effect in Activity) and `memory.review` (memory is written only from what the owner says, and a review that could not finish is dropped by design). The retried job runs through its handler's own checks, as on any retry: a decision that exists is not made again, a paused or changed activation is respected. Audited as `ops.job_retry` (actor `operator`) under the job's trace, so it shows in `trace`.
+
+```text
+$ npm run platform:ops -- retry 6a44df30-d5d8-4aa0-b6b1-c330165964ef
+Re-queued mail.decide job 6a44df30-d5d8-4aa0-b6b1-c330165964ef (it was failed): due now, attempt 6 of at most 6. Audited as ops.job_retry under trace eac103ba1d7443dea110e887d7b8285c.
+$ npm run platform:ops -- retry 6df44da2-a4eb-4fac-b9f9-e86081022d2b
+Refused: A outbox.send job is not retried: a forward is never re-run from the ops tool; settle an unknown send from its effect (the owner's Activity tab, or resolveUnknownEffect).
+```
+
+**`schedule-now <scheduleId>`**: makes an active system schedule (daily digest, weekly review, held-mail reminder, shadow check) due now; the worker's next sweep queues the occurrence and the schedule moves on to its usual next time. What it says, and whether it goes now, after the owner's quiet hours or not at all (nothing to say, the daily limit), is the handler's, unchanged. It refuses a paused, finished or cancelled schedule and a reminder the owner asked for (said at the time they chose). Audited as `ops.schedule_now`.
+
+```text
+$ npm run platform:ops -- schedule-now f8761889-e3f3-4b8e-882e-bd80411cf244
+Schedule f8761889-e3f3-4b8e-882e-bd80411cf244 (daily_digest) is due now (it was due 12-07 05:00:00 UTC); the worker's next sweep queues it. Audited as ops.schedule_now.
+```
+
+Those two are the only writes. No command writes memory, sends or forwards mail, approves a version, changes a mode, or reads content.
+
+**`logs [--trace id] [--service app|worker|whatsapp] [--level debug|info|warn|error] [--since 30m] [--file path]`** reads the processes' JSON log lines from a file or stdin, keeps those that pass the filters, and prints them in the pretty form (`AQD_LOG_FORMAT=pretty`), after running the log redaction over each again. A line with a journald or docker prefix is read from its first `{`. `--trace` takes a whole trace id or a prefix of at least 8 characters (what the pretty form shows). `--since` is an age (`90s`, `30m`, `2h`, `7d`) or an ISO time. A line that is not a log record (Next's own start-up lines) passes through unchanged. **`tail`** takes the same filters and follows stdin.
+
+```text
+$ journalctl -u aqd-worker --since today -o cat | npm run platform:ops -- logs --trace 00ebf618 --level info
+10:05:08.150 INFO    worker job.started [00ebf618] jobId=284e21d4-e4f5-4136-814f-ad0560223378 kind=mail.decide agentId=966ebc7c-33a0-4d17-ab52-35fdcf91c78d attempt=1 waitMs=4
+10:05:10.020 INFO    worker job.settled [00ebf618] jobId=284e21d4-e4f5-4136-814f-ad0560223378 kind=mail.decide agentId=966ebc7c-33a0-4d17-ab52-35fdcf91c78d attempt=1 outcome=done durationMs=1870
+$ journalctl -f -u aqd-worker -u aqd-app -o cat | npm run platform:ops -- tail --level warn
+```
+
+### Ops over HTTP (the deployed instance)
+
+For an operator, or Claude acting as one, who has no shell on the VM, the app serves three read-only routes with the same views: `GET /api/ops/status`, `GET /api/ops/trace/<id>` and `GET /api/ops/agents/<id>` (Node runtime, never cached).
+
+- They are off unless `AQD_OPS_TOKEN` is set on the app to at least 32 characters (`openssl rand -hex 32`); while off, every one answers 404 like a path that does not exist.
+- Each request needs `Authorization: Bearer <token>`. The token is compared in constant time (both sides hashed first); a missing or wrong one is 401. Nothing found is 404 `{"error":"nothing_found"}`.
+- Each call is logged as `ops.request` (route pattern, status, `durationMs`), never with the token or the id that was looked up.
+- The tunnel or WAF rule that exposes only the ingress path (step 4 of "Deploying this version") must also allow `/api/ops/` for these to be reachable; leave it out to keep them on the VM only.
+
+```sh
+curl -s -H "Authorization: Bearer $AQD_OPS_TOKEN" https://<app>/api/ops/status | jq .health
+curl -s -H "Authorization: Bearer $AQD_OPS_TOKEN" https://<app>/api/ops/trace/00ebf61808f8a59cd7336b5c6653ab2e | jq '.entries[] | [.at, .source, .label, .status, .detail]'
+```
+
+The tool reads them for you with `--url` (the token from `AQD_OPS_TOKEN` in your environment, never printed): `npm run platform:ops -- status --url https://<app>`, and the same for `trace <id>` and `agent <id>`. The other commands need the database.
+
 ## Deploying this version
 
 1. Run `npm run platform:migrate` (migration `003_question_log` adds `research_runs.question_log` and `stage_attempts.usage`; the worker also applies it when it starts). Do it before restarting the app: saving answers writes the new column.

@@ -260,13 +260,16 @@ function buildRecord(level: LogLevel, service: string, event: string, context: R
 }
 
 function format(record: LogRecord): string {
-  return process.env.AQD_LOG_FORMAT?.trim().toLowerCase() === "pretty" ? pretty(record) : JSON.stringify(record);
+  return process.env.AQD_LOG_FORMAT?.trim().toLowerCase() === "pretty" ? formatPrettyLine(record) : JSON.stringify(record);
 }
 
 const PRETTY_SKIP: ReadonlySet<string> = new Set([...RESERVED, "traceId"]);
 
-/** `12:04:05.120 INFO    worker job.settled [3f2a9c1e] kind=mail.decide outcome=done durationMs=41` */
-function pretty(record: LogRecord): string {
+/**
+ * A record as one readable line, the form AQD_LOG_FORMAT=pretty writes and `npm run platform:ops -- logs` prints:
+ * `12:04:05.120 INFO    worker job.settled [3f2a9c1e] kind=mail.decide outcome=done durationMs=41`.
+ */
+export function formatPrettyLine(record: LogRecord): string {
   const trace = typeof record.traceId === "string" ? ` [${record.traceId.slice(0, 8)}]` : "";
   const fields = Object.entries(record)
     .filter(([key]) => !PRETTY_SKIP.has(key))

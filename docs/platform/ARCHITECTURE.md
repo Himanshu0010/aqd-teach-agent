@@ -53,6 +53,7 @@ Migrations run outside request handlers: `npm run platform:migrate`.
 | `AQD_GMAIL_OWNER_PHONES` | app | Comma-separated phone numbers (same format as the operator list) of the people who may connect Gmail. Unset means nobody: Gmail is off. The one Composio key serves one Gmail account for the whole deployment and nothing proves that the person who finishes the link owns it, so the operator names who may. The first approved person to connect a mailbox keeps it (see `connections`). |
 | `AQD_LOG_LEVEL` | app, worker, WhatsApp bot | The lowest level written: `debug`, `info` (default), `warn` or `error`. An unknown value is `info`. See "Logs and traces". |
 | `AQD_LOG_FORMAT` | app, worker, WhatsApp bot | `pretty` writes one readable line per event (development); otherwise one JSON object per line (production, Cloud Logging). |
+| `AQD_OPS_TOKEN` | app, `platform:ops --url` | Bearer token of the read-only ops routes (`/api/ops/status`, `/api/ops/trace/[id]`, `/api/ops/agents/[id]`). Unset or shorter than 32 characters, the routes answer 404. See "Operating the platform". |
 | `AQD_TEST_PLATFORM_DB_URL` | tests | Enables the PostgreSQL lane. Local default container: `postgresql://postgres:aqd@127.0.0.1:55432/aqd_platform`. |
 
 Add every new variable to `.env.example` with a one-line comment.
@@ -64,6 +65,7 @@ instrumentation.ts     the Next app's start-up hook: names the app's log service
 lib/log.ts             structured logs, the log context and trace ids, for every process ("Logs and traces")
 lib/redact.ts          what a log line never carries: dropped keys, masked addresses and phones, safe errors
 lib/http-log.ts        withRequestLog: one `http.request` line per request to the app's own routes, under a trace its answer names
+lib/log-view.ts        reading log lines back: parse (journald prefixes too), filter by trace, service, level and age, print the pretty form
 lib/platform/
   config.ts            env parsing (Composio alias rule, transport choice, models)
   db.ts                pg Pool, withTransaction, migration runner
@@ -103,6 +105,10 @@ lib/platform/
   retention.ts         purgeExpiredEvidence: expired evidence, old mail text, outbox payload text, classifier text, unowned mail records
   flue-store.ts        the Flue journal's age marker, removal and permissions (rotation)
   report.ts            platformReport: the operator's read-only measurements
+  health.ts            the health reading (queue, unknown sends and notices, failures, alerts) the worker logs and ops shows
+  ops.ts               the operator's read-only views: opsStatus, opsTrace, opsAgent(s), opsJobs, and redactOpsOutput ("Operating the platform")
+  ops-actions.ts       the operator's two writes: retryJob, scheduleNow (audited, actor `operator`)
+  ops-http.ts          the ops routes' gate: off without AQD_OPS_TOKEN, constant-time bearer check, `ops.request` log
   owner/               the personal layer ([PERSONAL_LAYER.md](PERSONAL_LAYER.md)): time.ts and zone.ts (the owner's zone, quiet hours, schedules, "in 2h"), refusals.ts (secrets and what is never kept), own-words.ts, turns.ts and record.ts (the owner conversation log and what each call site records), profile.ts (profile fields and notification settings), context.ts (what the agent knows about the owner, as text), digest.ts, commands.ts (WhatsApp commands answered before any model), memory.ts (the memory store and its write gate), review.ts (the memory review job), recall.ts (skill recall), stage-context.ts (what the interpret and synthesis stages are told about the owner), forget.ts (forget everything), memory-commands.ts (MEMORY, FORGET <n>, FORGET ALL), summary.ts (the rolling summary and its idle sweep), schedules.ts and schedule-content.ts (the agent's own schedules, the due sweep and what each says), retime.ts (moves repeating schedules to the owner's new zone when the profile's zone changes), notices.ts and email-verification.ts (the ledger of what the agent sends its owner, email and WhatsApp delivery, and the code that proves an address), reminders.ts (reminders the owner asks for), updates-view.ts (view models of the Updates tab)
 agents/platform/
   interpret-goal.ts    'platform-interpret-goal'
@@ -119,7 +125,8 @@ workers/email-ingress/
 app/api/agent/...      owner-scoped APIs (below)
 app/api/platform/ingress/email/route.ts   public, signed
 app/components/agent/  personal agent home UI
-scripts/platform-worker.ts, scripts/platform-migrate.ts, scripts/platform-e2e.ts, scripts/platform-eval.ts, scripts/platform-mail-sim.ts
+app/api/ops/{status,trace/[id],agents/[id]}/route.ts   read-only ops views for a deployed instance, bearer token
+scripts/platform-worker.ts, scripts/platform-migrate.ts, scripts/platform-e2e.ts, scripts/platform-eval.ts, scripts/platform-mail-sim.ts, scripts/platform-ops.ts
 test/platform-*.test.ts
 test/fixtures/platform-inbox/   synthetic inbox of two agents (history CSV and .eml, new-mail .eml), the scripted model, worker test harness
 ```
@@ -342,6 +349,15 @@ So `where trace_id = $1` over those tables (each has a partial index on it), and
 | `owner/*` | `owner.turn_recorded`, `owner.turn_failed`, `owner.review_queue_failed`, `owner.command` (`command`, `outcome`), `owner.command_match_failed`, `owner.context_unavailable`, `owner.recall_refresh_failed`, `owner.forgot` (counts per table), `memory.applied` (`target`, `source`, `outcomes` as `added:1,pending:2`), `memory.refused` (`reason`), `memory.review_done`, `memory.review_skipped` (`reason`), `memory.review_failed`, `summary.stored` (`turns`), `summary.kept`, `summary.skipped`, `schedule.due`, `schedule.ran`, `schedule.held` and `schedule.skipped` (`reason`: quiet_hours, daily_cap, paused, cancelled, missed, gone, nothing_to_say), `schedule.updated`, `reminder.created`, `reminder.refused`, `reminder.cancelled`, `notice.queued`, `notice.suppressed`, `notice.capped`, `notice.duplicate`, `notice.gone`, `notice.held`, `notice.claimed`, `notice.send_started`, `notice.sent`, `notice.unknown`, `notice.failed`, `notice.requeued`, `notice.acked`, `notice.ack_refused`, `email_verification.sent`, `email_verification.refused`, `email_verification.failed`, `email_verification.locked`, `email_verification.verified` (the address masked, never the code). |
 | `lib/whatsapp/*` | Bot: `whatsapp.connecting`, `whatsapp.qr_ready`, `whatsapp.connected`, `whatsapp.disconnected` (Baileys' `statusCode` and `reason`, `next`), `whatsapp.reconnect_scheduled` (`attempt`, `delayMs`), `whatsapp.logged_out`, `whatsapp.rejected`, `whatsapp.message_received` (masked `phone`, `messageId`, `length` bucket), `whatsapp.message_ignored` (`reason`; at debug, by `mediaType`, for what is not a private text), `whatsapp.turn` (`outcome` reply, clarification, start, control, empty, secure_redirect or error; `durationMs`), `whatsapp.reply_sent` or `whatsapp.reply_failed` (`purpose`), `whatsapp.notices_claimed` (only when the poll found some), `whatsapp.notice_poll_failed` and `whatsapp.notice_poll_recovered` (on change), `whatsapp.notice_sent`, `whatsapp.notice_failed`, `whatsapp.notice_acked`. App: `whatsapp.responded` (`answeredBy` command or model, `decision`, `turnId`, `durationMs`), `whatsapp.owner_unavailable`, `whatsapp.email_skills_unavailable`, `whatsapp.rpc_failed`. |
 | Teach runtime | `run.started` (`runId`, `procedureId`, `source`, `model`), `run.finished` and `run.failed` (`status`, `durationMs`, `actions`), `run.start_failed`, `teach.started`, `teach.saved`, `procedure.unreadable` (`reason`, schema paths). |
+
+## Operating the platform
+
+`npm run platform:ops` (`scripts/platform-ops.ts`; every command with its output is in [PILOT_RUNBOOK.md](PILOT_RUNBOOK.md), "Operating it") is the operator's view of the running system, and the ops routes serve three of its views to a deployed instance.
+
+- **Views** (`lib/platform/ops.ts`, read-only, each a function of a `Queryable`): `opsStatus` (the health reading of `lib/platform/health.ts`, the one the worker logs, with live leases as "in flight"; jobs by kind and status; running, failed and dead jobs; effects, notices, schedules due and overdue, agents, skills by state and mode, the last inbound mail, migrations applied and pending), `opsTrace(id)` (one timeline from the 11 traced tables and the foreign keys between them, for rows without a trace id; or an agent's recent traces), `opsAgent(idOrOwner)`, `opsAgents()`, `opsJobs(filter)`.
+- **Metadata only, by construction.** Each query names its columns and none holds content (mail, subjects, the owner's words and the agent's replies, memory, summaries, notice text, reminder notes, classifier output, stage inputs and results, audit details, payload text). A free-text column meant to hold a code (`jobs.last_error`, `decisions.reason`, `owner_notices.last_error`) is shown only when it looks like one, otherwise as `(text)` (a notice's reason as `noticeReasonCode` gives it). Addresses and phones are masked, owner ids cut to 8 characters, titles and names left out. `redactOpsOutput` then runs the log redaction over the whole result (keys by their words, strings masked and cut) before anything prints or is served. `test/platform-ops-http.test.ts` seeds a canary into every content column and reads it through every command and route.
+- **Two writes** (`lib/platform/ops-actions.ts`), each one transaction with its audit event (actor `operator`): `retryJob` re-queues a `failed` job or a dead one (leased, its lease out on its last attempt) with at least one more attempt, the attempt count still rising so lease fencing holds; never a queued, running, done or cancelled job, and never `outbox.send` or `memory.review`. `scheduleNow` makes an active system schedule due now; never a paused or finished one, and never an owner's reminder. The job or occurrence then goes through its handler's own checks.
+- **Ops routes** (`lib/platform/ops-http.ts`): `GET /api/ops/status`, `/api/ops/trace/[id]`, `/api/ops/agents/[id]`. 404 unless `AQD_OPS_TOKEN` has at least 32 characters; `Authorization: Bearer <token>` compared in constant time on the two sha256 digests, 401 otherwise; 503 without the platform database; each call logged as `ops.request` (route pattern, status, `durationMs`) under a new trace, never with the token or the looked-up id.
 
 ## Owner APIs
 
