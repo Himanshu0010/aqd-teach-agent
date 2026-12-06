@@ -1008,16 +1008,18 @@ test("ops.sh set-env: Ctrl-C at the hidden prompt ends it and sends nothing; Ent
   try {
     writeFileSync(path.join(dir, "driver.py"), PTY_DRIVER);
     writeExecutable(path.join(dir, "gcloud"), `printf '%s\\n' "$*" >> "${dir}/argv"\ncat > "${dir}/sent"`);
+    // Through the fake gcloud, whatever transport the operator's own environment picks (AQD_VM_SSH_HOST).
+    const env = Object.fromEntries(Object.entries(process.env).filter(([name]) => !name.startsWith("AQD_VM_"))) as NodeJS.ProcessEnv;
     const shells = ["sh", ...(has("bash") ? ["bash"] : []), ...(has("dash") ? ["dash"] : [])];
     for (const shell of shells) {
       rmSync(path.join(dir, "sent"), { force: true });
-      const interrupted = execFileSync("python3", [path.join(dir, "driver.py"), shell, path.join(deployDir, "ops.sh"), dir, "partialsecret", "ctrl-c"], { encoding: "utf8" });
+      const interrupted = execFileSync("python3", [path.join(dir, "driver.py"), shell, path.join(deployDir, "ops.sh"), dir, "partialsecret", "ctrl-c"], { encoding: "utf8", env });
       assert.doesNotMatch(interrupted, /still-running/, `${shell}: set-env kept reading after Ctrl-C`);
       assert.match(interrupted, /^code=130$/m, `${shell}: ${interrupted}`);
       assert.ok(!existsSync(path.join(dir, "sent")), `${shell}: something was sent after Ctrl-C`);
       for (const value of ["partialsecret", "NEXTVALUE"]) assert.ok(!interrupted.includes(value), `${shell}: ${value} was echoed`);
 
-      const entered = execFileSync("python3", [path.join(dir, "driver.py"), shell, path.join(deployDir, "ops.sh"), dir, "goodvalue1", "enter"], { encoding: "utf8" });
+      const entered = execFileSync("python3", [path.join(dir, "driver.py"), shell, path.join(deployDir, "ops.sh"), dir, "goodvalue1", "enter"], { encoding: "utf8", env });
       assert.match(entered, /^code=0$/m, `${shell}: ${entered}`);
       assert.ok(!entered.includes("goodvalue1"), `${shell}: the value was echoed`);
       assert.match(readFileSync(path.join(dir, "sent"), "utf8"), /\nmain set-env 'TEST_NAME' <<'AQD#END#OF#VALUE'\ngoodvalue1\nAQD#END#OF#VALUE\n$/);

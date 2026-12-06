@@ -2,7 +2,7 @@
 // read the files as text and run the scripts only against fakes; nothing here reaches the VM.
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
-import { chmodSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { test } from "node:test";
@@ -14,7 +14,7 @@ const read = (relative: string) => readFileSync(path.join(root, relative), "utf8
 
 const UNIT_FILES = ["aqd-teach-agent.service", "aqd-platform-worker.service", "aqd-teach-whatsapp.service", "aqd-teach-tunnel.service"];
 const APP_UNITS = UNIT_FILES.filter((name) => name !== "aqd-teach-tunnel.service");
-const SCRIPTS = ["deploy.sh", "install.sh", "ops.sh", "remote-ops.sh"];
+const SCRIPTS = ["deploy.sh", "install.sh", "ops.sh", "remote-ops.sh", "vm-ssh.sh"];
 
 type Unit = Map<string, Map<string, string[]>>;
 
@@ -192,12 +192,11 @@ test("deploy.sh ships only the git archive of one commit and the installer, neve
   const shipping = lines.filter((line) => /\b(scp|rsync)\b|git archive|\btar\s+-?c|\bcp\s/.test(line));
   assert.ok(shipping.some((line) => line.startsWith("git archive --format=tar.gz")), "git archive (tracked files only)");
   for (const line of shipping) assert.doesNotMatch(line, /\.env/, `ships an env file: ${line}`);
-  const scp = lines.filter((line) => line.includes("gcloud compute scp"));
-  assert.equal(scp.length, 1);
-  assert.match(scp[0]!, /^gcloud compute scp "\$tmp\/\$RELEASE" "\$tmp\/aqd-teach-install\.sh" "\$VM:\/tmp\/"/);
+  // One copy to the VM (gcloud compute scp or, with AQD_VM_SSH_HOST, scp: vm-ssh.sh), of the archive and the installer.
+  assert.deepEqual(lines.filter((line) => line.includes("vm_copy_to_tmp")), ['vm_copy_to_tmp "$tmp/$RELEASE" "$tmp/aqd-teach-install.sh"']);
   // The archive is the commit itself, without a pathspec that could pull in anything else.
   assert.ok(lines.includes('git archive --format=tar.gz -o "$tmp/$RELEASE" "$COMMIT"'));
-  assert.match(read("deploy/vm/deploy.sh"), /--command="sudo sh \/tmp\/aqd-teach-install\.sh \$COMMIT"/);
+  assert.ok(lines.includes('if ! vm_run "sudo sh /tmp/aqd-teach-install.sh $COMMIT"; then'));
   // install.sh refuses a release with an env file in it too.
   assert.match(read("deploy/vm/install.sh"), /the release contains an env file; refusing to install it/);
 });
@@ -215,28 +214,83 @@ test("the scripts parse as POSIX sh", () => {
   }
 });
 
-/** Runs ops.sh with a fake gcloud that records its arguments and the script it is sent, and returns both. */
-function runOps(args: string[], stdin = ""): { argv: string; sent: string; status: number | null; stderr: string } {
-  const dir = mkdtempSync(path.join(tmpdir(), "aqd-ops-"));
-  try {
-    const fake = path.join(dir, "gcloud");
-    writeFileSync(fake, `#!/bin/sh\nprintf '%s\\n' "$*" >> "${dir}/argv"\ncat > "${dir}/sent"\n`);
-    chmodSync(fake, 0o755);
-    const result = spawnSync("sh", [path.join(deployDir, "ops.sh"), ...args], {
-      input: stdin,
-      env: { ...process.env, PATH: `${dir}:${process.env.PATH ?? ""}` },
-      encoding: "utf8",
-    });
-    const fileOr = (name: string) => {
-      try {
-        return readFileSync(path.join(dir, name), "utf8");
-      } catch {
-        return "";
-      }
+/**
+ * A scratch directory with fakes first on PATH, and none of the operator's AQD_VM_* variables: gcloud records its
+ * arguments as one line (then runs `gcloudBody`), ssh and scp one argument per line with each call ended by "<end>",
+ * gcloud and ssh append what they are sent on stdin (unless it is a terminal) to `sent`, the copies (scp, gcloud compute scp) put the files they
+ * are given in vm-tmp, and curl answers. HOME holds the key gcloud generates.
+ */
+class Fakes {
+  readonly dir = mkdtempSync(path.join(tmpdir(), "aqd-ops-"));
+  readonly home = path.join(this.dir, "home");
+  readonly key = path.join(this.home, ".ssh/google_compute_engine");
+
+  constructor(gcloudBody = "") {
+    const d = this.dir;
+    mkdirSync(path.join(this.home, ".ssh"), { recursive: true });
+    writeFileSync(this.key, "a stand-in for the key gcloud generated\n", { mode: 0o600 });
+    mkdirSync(path.join(d, "vm-tmp"));
+    // The files a copy is given, not the key after -i.
+    const copy = `skip=""; for a; do if [ -n "$skip" ]; then skip=""; continue; fi; case $a in -i | -o) skip=1; continue ;; esac; [ ! -f "$a" ] || cp "$a" "${d}/vm-tmp/"; done`;
+    const record = (name: string) => `for a; do printf '%s\\n' "$a"; done >> "${d}/${name}"; echo '<end>' >> "${d}/${name}"`;
+    this.fake("gcloud", `printf '%s\\n' "$*" >> "${d}/argv"\n[ "$2" != scp ] || { ${copy}; }\n[ -t 0 ] || cat >> "${d}/sent"\n${gcloudBody}`);
+    this.fake("ssh", `${record("ssh-argv")}\n[ -t 0 ] || cat >> "${d}/sent"`);
+    this.fake("scp", `${record("scp-argv")}\n${copy}`);
+    this.fake("curl", `echo '{"ok":true}'`);
+  }
+
+  private fake(name: string, body: string) {
+    mkdirSync(path.join(this.dir, "bin"), { recursive: true });
+    writeFileSync(path.join(this.dir, "bin", name), `#!/bin/sh\n${body}\n`, { mode: 0o755 });
+  }
+
+  run(script: string, args: string[], { stdin = "", env = {}, cwd }: { stdin?: string; env?: Record<string, string>; cwd?: string } = {}) {
+    const childEnv: Record<string, string | undefined> = {
+      ...Object.fromEntries(Object.entries(process.env).filter(([name]) => !name.startsWith("AQD_VM_") && name !== "AQD_DEPLOY_PUBLIC_URL")),
+      HOME: this.home,
+      PATH: `${path.join(this.dir, "bin")}:${process.env.PATH ?? ""}`,
+      ...env,
     };
-    return { argv: fileOr("argv"), sent: fileOr("sent"), status: result.status, stderr: result.stderr };
+    const result = spawnSync("sh", [script, ...args], {
+      input: stdin,
+      env: childEnv as NodeJS.ProcessEnv,
+      encoding: "utf8",
+      cwd,
+    });
+    return { status: result.status, stdout: result.stdout, stderr: result.stderr };
+  }
+
+  file(name: string): string {
+    return existsSync(path.join(this.dir, name)) ? readFileSync(path.join(this.dir, name), "utf8") : "";
+  }
+
+  /** Each call of a fake that records one argument per line. */
+  calls(name: "ssh-argv" | "scp-argv"): string[][] {
+    return this.file(name)
+      .split("<end>\n")
+      .slice(0, -1)
+      .map((call) => (call === "" ? [] : call.replace(/\n$/, "").split("\n")));
+  }
+
+  /** The options every direct ssh and scp call starts with. */
+  directOptions(key = this.key): string[] {
+    const known = path.join(this.home, ".ssh/google_compute_known_hosts");
+    return ["-i", key, "-o", "IdentitiesOnly=yes", "-o", "BatchMode=yes", "-o", "ConnectTimeout=15", "-o", "StrictHostKeyChecking=accept-new", "-o", `UserKnownHostsFile=${known}`];
+  }
+
+  cleanup() {
+    rmSync(this.dir, { recursive: true, force: true });
+  }
+}
+
+/** Runs ops.sh against the fakes, and returns what each was given. */
+function runOps(args: string[], stdin = "", env: Record<string, string> = {}, gcloudBody = "") {
+  const fakes = new Fakes(gcloudBody);
+  try {
+    const result = fakes.run(path.join(deployDir, "ops.sh"), args, { stdin, env });
+    return { ...result, argv: fakes.file("argv"), sent: fakes.file("sent"), ssh: fakes.calls("ssh-argv"), scp: fakes.calls("scp-argv"), options: fakes.directOptions(), home: fakes.home };
   } finally {
-    rmSync(dir, { recursive: true, force: true });
+    fakes.cleanup();
   }
 }
 
@@ -279,6 +333,213 @@ test("ops.sh set-env sends the value on stdin only, never in an argument", () =>
     assert.ok(!refused.stderr.includes(bad), `${bad}: the value is not echoed`);
   }
   assert.equal(runOps(["set-env", "lower; rm -rf /"], "x\n").status, 2);
+});
+
+// --- the direct-SSH transport and the reauthentication hint (O2) ----------------------------------------------------
+
+/** A documentation address (TEST-NET-1): the fakes never connect anywhere. */
+const SSH_HOST = "deploy@192.0.2.10";
+const DIRECT = { AQD_VM_SSH_HOST: SSH_HOST };
+const REAUTH_FAILURE = `echo 'ERROR: (gcloud.compute.ssh) There was a problem refreshing your current auth tokens: Reauthentication failed. cannot prompt during non-interactive execution.' >&2
+exit 1`;
+
+test("ops.sh with AQD_VM_SSH_HOST goes by plain ssh with gcloud's key and never calls gcloud; the VM gets the same (O2)", () => {
+  // The script on stdin for `sudo sh -s`, exactly as gcloud carries it.
+  const viaGcloud = runOps(["ops", "trace", "it's $(touch x) `id`"]);
+  const direct = runOps(["ops", "trace", "it's $(touch x) `id`"], "", DIRECT);
+  assert.equal(direct.status, 0, direct.stderr);
+  assert.equal(direct.argv, "", "gcloud is not called");
+  assert.deepEqual(direct.ssh, [[...direct.options, "--", SSH_HOST, "sudo sh -s"]]);
+  assert.ok(direct.options.includes(`UserKnownHostsFile=${direct.home}/.ssh/google_compute_known_hosts`));
+  assert.equal(direct.sent, viaGcloud.sent);
+  assert.equal(mainCall(direct.sent), "[ops]\n[trace]\n[it's $(touch x) `id`]\n");
+
+  // set-env: the value travels in the script on stdin, and is in no argument of ssh.
+  const secret = "s3cret-Value_with+all/allowed=chars:@%,?&!*~.";
+  const setEnv = runOps(["set-env", "AQD_EMAIL_SEND_SECRET"], `${secret}\n`, DIRECT);
+  assert.equal(setEnv.status, 0, setEnv.stderr);
+  assert.deepEqual(setEnv.ssh, [[...setEnv.options, "--", SSH_HOST, "sudo sh -s"]]);
+  assert.ok(!setEnv.ssh.flat().some((arg) => arg.includes(secret)), "the value is not in ssh's arguments");
+  assert.equal(mainCall(setEnv.sent), `[set-env]\n[AQD_EMAIL_SEND_SECRET]\nvalue=[${secret}]\n`);
+
+  // psql on a terminal: -t, and the same fixed command line gcloud is given.
+  const psql = runOps(["psql"], "", DIRECT);
+  const command = "cd / && sudo -u aqd-teach psql -X -h /var/run/postgresql -d aqd_platform";
+  assert.deepEqual(psql.ssh, [[...psql.options, "-t", "--", SSH_HOST, command]]);
+  assert.equal(runOps(["psql"]).argv, `compute ssh aqd-teach-agent --zone=asia-south1-a --project=suomotu --quiet --command=${command} -- -t\n`);
+
+  // A shell, or a command after the host.
+  const shell = runOps(["ssh"], "", DIRECT);
+  assert.deepEqual(shell.ssh, [[...shell.options, "--", SSH_HOST]]);
+  const uptime = runOps(["ssh", "uptime"], "", DIRECT);
+  assert.deepEqual(uptime.ssh, [[...uptime.options, "--", SSH_HOST, "uptime"]]);
+  for (const run of [direct, setEnv, psql, shell, uptime]) assert.equal(run.argv, "", "gcloud is never called");
+});
+
+test("ops.sh: AQD_VM_SSH_KEY names another key; a missing key or a host that is not user@host stops before any connection (O2)", () => {
+  const fakes = new Fakes();
+  try {
+    const other = path.join(fakes.dir, "other-key");
+    writeFileSync(other, "another key\n", { mode: 0o600 });
+    const run = fakes.run(path.join(deployDir, "ops.sh"), ["status"], { env: { ...DIRECT, AQD_VM_SSH_KEY: other } });
+    assert.equal(run.status, 0, run.stderr);
+    assert.deepEqual(fakes.calls("ssh-argv"), [[...fakes.directOptions(other), "--", SSH_HOST, "sudo sh -s"]]);
+  } finally {
+    fakes.cleanup();
+  }
+  const missing = runOps(["status"], "", { ...DIRECT, AQD_VM_SSH_KEY: "/nonexistent/aqd-test-key" });
+  assert.equal(missing.status, 2);
+  assert.match(missing.stderr, /no readable SSH key at \/nonexistent\/aqd-test-key \(set AQD_VM_SSH_KEY/);
+  const refused = ["-oProxyCommand=touch x", "deploy@host name", "deploy@host;id"].map((host) => {
+    const run = runOps(["status"], "", { AQD_VM_SSH_HOST: host });
+    assert.equal(run.status, 2, host);
+    assert.match(run.stderr, /AQD_VM_SSH_HOST is user@host/, host);
+    return run;
+  });
+  for (const run of [missing, ...refused]) {
+    assert.deepEqual(run.ssh, [], "no ssh");
+    assert.equal(run.argv, "", "no gcloud either");
+    assert.equal(run.sent, "");
+  }
+});
+
+test("ops.sh: a gcloud reauthentication failure ends with one hint naming AQD_VM_SSH_HOST; anything else passes through as it was (O2)", () => {
+  const failed = runOps(["status"], "", {}, REAUTH_FAILURE);
+  assert.equal(failed.status, 1, "gcloud's exit status");
+  assert.match(failed.stderr, /^ERROR: \(gcloud\.compute\.ssh\) [^\n]*Reauthentication failed\. cannot prompt during non-interactive execution\.\n/, "gcloud's own error shows first");
+  assert.equal(failed.stderr.match(/AQD_VM_SSH_HOST=/g)?.length, 1, `one hint: ${failed.stderr}`);
+  assert.match(failed.stderr, /set AQD_VM_SSH_HOST=<user>@<the VM's external IP>/);
+  assert.match(failed.stderr, /"Reaching the VM" in docs\/platform\/DEPLOY\.md/);
+  assert.equal(failed.stdout, "");
+  // The same on a set-env (the value still only on stdin), and for an interactive psql.
+  const setEnv = runOps(["set-env", "SOME_NAME"], "value1\n", {}, REAUTH_FAILURE);
+  assert.equal(setEnv.status, 1);
+  assert.equal(setEnv.stderr.match(/AQD_VM_SSH_HOST=/g)?.length, 1);
+  assert.equal(runOps(["psql"], "", {}, REAUTH_FAILURE).stderr.match(/AQD_VM_SSH_HOST=/g)?.length, 1);
+
+  // Other failures keep gcloud's (or the VM's) exit status and output, with no hint.
+  const timedOut = runOps(["status"], "", {}, "echo 'ssh: connect to host 192.0.2.10 port 22: Operation timed out' >&2\nexit 255");
+  assert.equal(timedOut.status, 255);
+  assert.equal(timedOut.stderr, "ssh: connect to host 192.0.2.10 port 22: Operation timed out\n");
+  const remoteFailed = runOps(["restart", "worker"], "", {}, "echo 'aqd-platform-worker.service is not installed' >&2\nexit 2");
+  assert.equal(remoteFailed.status, 2);
+  assert.equal(remoteFailed.stderr, "aqd-platform-worker.service is not installed\n");
+  // And a success is untouched: stdout to stdout, stderr to stderr.
+  const ok = runOps(["status"], "", {}, "echo 'release 1a2b3c4'\necho 'NOTE: on stderr' >&2\nexit 0");
+  assert.equal(ok.status, 0);
+  assert.equal(ok.stdout, "release 1a2b3c4\n");
+  assert.equal(ok.stderr, "NOTE: on stderr\n");
+});
+
+const TEST_GIT_ENV = { GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null", GIT_AUTHOR_NAME: "deploy-test", GIT_AUTHOR_EMAIL: "deploy-test", GIT_COMMITTER_NAME: "deploy-test", GIT_COMMITTER_EMAIL: "deploy-test" };
+
+const hasPty = spawnSync("python3", ["-c", "import pty"]).status === 0;
+
+test("ops.sh psql on a terminal leaves gcloud the terminal on stdin and stderr, so it can ask for the reauthentication itself (O2)", { skip: !hasPty && "python3 with pty not available" }, () => {
+  // gcloud reports what it was given; the output of a run under a pseudo-terminal, then its exit code.
+  const fakes = new Fakes(`[ -t 0 ] && echo stdin=tty || echo stdin=other\n[ -t 2 ] && echo stderr=tty || echo stderr=other`);
+  try {
+    const driver = String.raw`
+import os, pty, sys
+pid, fd = pty.fork()
+if pid == 0:
+    os.execvp("sh", ["sh"] + sys.argv[1:])
+out = b""
+while True:
+    try:
+        chunk = os.read(fd, 4096)
+    except OSError:
+        break
+    if not chunk:
+        break
+    out += chunk
+_, status = os.waitpid(pid, 0)
+sys.stdout.write(out.decode("utf8", "replace").replace("\r\n", "\n") + "code=%d\n" % os.waitstatus_to_exitcode(status))
+`;
+    writeFileSync(path.join(fakes.dir, "terminal.py"), driver);
+    const result = spawnSync("python3", ["-I", path.join(fakes.dir, "terminal.py"), path.join(deployDir, "ops.sh"), "psql"], {
+      env: { ...(Object.fromEntries(Object.entries(process.env).filter(([name]) => !name.startsWith("AQD_VM_"))) as NodeJS.ProcessEnv), HOME: fakes.home, PATH: `${path.join(fakes.dir, "bin")}:${process.env.PATH ?? ""}` },
+      encoding: "utf8",
+    });
+    assert.match(result.stdout, /^stdin=tty\nstderr=tty\ncode=0\n$/, result.stdout + result.stderr);
+    assert.match(fakes.file("argv"), /--command=cd \/ && sudo -u aqd-teach psql [^\n]* -- -t\n$/);
+  } finally {
+    fakes.cleanup();
+  }
+});
+
+/** A checkout with an origin whose main holds deploy/vm, as deploy.sh expects; returns it and main's commit. */
+function deployCheckout(dir: string): { checkout: string; commit: string } {
+  const git = (cwd: string, ...args: string[]) => execFileSync("git", args, { cwd, encoding: "utf8", env: { ...process.env, ...TEST_GIT_ENV } }).trim();
+  const origin = path.join(dir, "origin.git");
+  const checkout = path.join(dir, "checkout");
+  mkdirSync(path.join(checkout, "deploy/vm"), { recursive: true });
+  git(dir, "init", "-q", "--bare", origin);
+  git(checkout, "init", "-q");
+  for (const file of ["deploy.sh", "vm-ssh.sh", "install.sh"]) copyFileSync(path.join(deployDir, file), path.join(checkout, "deploy/vm", file));
+  writeFileSync(path.join(checkout, "package.json"), "{}\n");
+  git(checkout, "add", "-A");
+  git(checkout, "commit", "-q", "-m", "a release");
+  git(checkout, "remote", "add", "origin", origin);
+  git(checkout, "push", "-q", "origin", "HEAD:refs/heads/main");
+  return { checkout, commit: git(checkout, "rev-parse", "HEAD") };
+}
+
+/** Runs a checkout's deploy.sh against the fakes. */
+function runDeploy(fakes: Fakes, env: Record<string, string> = {}) {
+  const { checkout, commit } = deployCheckout(fakes.dir);
+  const run = fakes.run(path.join(checkout, "deploy/vm/deploy.sh"), [], { cwd: checkout, env: { ...TEST_GIT_ENV, AQD_DEPLOY_PUBLIC_URL: "https://public.example.test", ...env } });
+  return { ...run, checkout, commit };
+}
+
+test("deploy.sh copies the release and runs the install through gcloud, or with AQD_VM_SSH_HOST through scp and ssh, the same way (O2)", () => {
+  for (const env of [{}, DIRECT]) {
+    const fakes = new Fakes();
+    try {
+      const run = runDeploy(fakes, env);
+      assert.equal(run.status, 0, run.stdout + run.stderr);
+      assert.match(run.stdout, /^deployed [0-9a-f]+ \(a release\)$/m);
+      // What reaches the VM's /tmp: the commit's archive and its own install.sh.
+      const shipped = readdirSync(path.join(fakes.dir, "vm-tmp")).sort();
+      assert.deepEqual(shipped, ["aqd-teach-agent-" + run.commit + ".tgz", "aqd-teach-install.sh"]);
+      assert.equal(readFileSync(path.join(fakes.dir, "vm-tmp/aqd-teach-install.sh"), "utf8"), read("deploy/vm/install.sh"));
+      const install = `sudo sh /tmp/aqd-teach-install.sh ${run.commit}`;
+      if ("AQD_VM_SSH_HOST" in env) {
+        assert.equal(fakes.file("argv"), "", "gcloud is not called");
+        const [copy] = fakes.calls("scp-argv");
+        assert.equal(fakes.calls("scp-argv").length, 1);
+        assert.deepEqual(copy!.slice(0, -3), [...fakes.directOptions(), "--"]);
+        assert.match(copy!.at(-3)!, new RegExp(`/aqd-teach-agent-${run.commit}\\.tgz$`));
+        assert.match(copy!.at(-2)!, /\/aqd-teach-install\.sh$/);
+        assert.equal(copy!.at(-1), `${SSH_HOST}:/tmp/`);
+        assert.deepEqual(fakes.calls("ssh-argv"), [[...fakes.directOptions(), "--", SSH_HOST, install]]);
+        assert.match(run.stdout, new RegExp(`to aqd-teach-agent \\(direct SSH to ${SSH_HOST}\\)`));
+      } else {
+        assert.deepEqual(fakes.calls("ssh-argv"), []);
+        assert.deepEqual(fakes.calls("scp-argv"), []);
+        const [copy, ssh, ...rest] = fakes.file("argv").trim().split("\n");
+        assert.deepEqual(rest, []);
+        assert.match(copy!, new RegExp(`^compute scp \\S+/aqd-teach-agent-${run.commit}\\.tgz \\S+/aqd-teach-install\\.sh aqd-teach-agent:/tmp/ --zone=asia-south1-a --project=suomotu --quiet$`));
+        assert.equal(ssh, `compute ssh aqd-teach-agent --zone=asia-south1-a --project=suomotu --quiet --command=${install}`);
+      }
+    } finally {
+      fakes.cleanup();
+    }
+  }
+});
+
+test("deploy.sh: a gcloud reauthentication failure stops it at the copy with one hint naming AQD_VM_SSH_HOST (O2)", () => {
+  const fakes = new Fakes(REAUTH_FAILURE);
+  try {
+    const run = runDeploy(fakes);
+    assert.equal(run.status, 1);
+    assert.equal(run.stderr.match(/AQD_VM_SSH_HOST=/g)?.length, 1, run.stderr);
+    assert.equal(fakes.file("argv").trim().split("\n").length, 1, "nothing after the failed copy");
+    assert.match(fakes.file("argv"), /^compute scp /);
+    assert.doesNotMatch(run.stdout, /^deployed /m);
+  } finally {
+    fakes.cleanup();
+  }
 });
 
 // --- env.example ------------------------------------------------------------------------------------------------------

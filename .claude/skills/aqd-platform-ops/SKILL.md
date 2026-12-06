@@ -55,6 +55,10 @@ deploy/vm/ops.sh status             # units, deployed commit, /api/health, missi
 
 Other operations: `ops.sh restart [app|worker|whatsapp|tunnel|all]`, `ops.sh set-env NAME` then `ops.sh restart all`, `ops.sh report --days 7`, `ops.sh cleanup` (then `--yes`), `ops.sh ssh`.
 
+Reaching the VM: both scripts use `gcloud compute ssh` / `scp` by default. gcloud's session wants an interactive reauthentication every few hours; a call then fails with "Reauthentication failed. cannot prompt during non-interactive execution" and the scripts print a hint naming `AQD_VM_SSH_HOST`. Do not retry gcloud and do not run `gcloud auth login` (it needs the user at a terminal): set `AQD_VM_SSH_HOST=<user>@<the VM's external IP>` (both from the operator's local memory for this project, never written into the repository) for the same `deploy.sh` or `ops.sh` command, which then goes by plain `ssh` / `scp` with gcloud's key `~/.ssh/google_compute_engine` (`AQD_VM_SSH_KEY` for another) and does exactly the same on the VM. A timeout then usually means the VM's external IP changed; ask the user for the new one. `docs/platform/DEPLOY.md`, "Reaching the VM".
+
+The hand deploy's drop-ins that pointed units at its old env files are set aside in `/var/lib/aqd-teach-deploy/legacy-dropins` by the install (a rollback to the hand-deployed release puts them back). A `WARNING: … names an env file of the hand deploy` in the install output means one was left in place and still overrides `/etc/aqd-teach-agent.env`: tell the user, and see "The hand deploy's drop-ins" in DEPLOY.md.
+
 ## Read logs and traces
 
 On the VM (journald only; there is no Cloud Logging):

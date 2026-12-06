@@ -4,14 +4,15 @@
 # It ships `git archive` of that commit: tracked files only, so nothing ignored (the .env files above all) can travel.
 # install.sh then builds the release beside the running one, migrates the database, swaps it in, and rolls back by
 # itself when /api/health does not answer; the app is down only for the swap and its restart (docs/platform/DEPLOY.md).
-# SSH reaches the VM only from the operator's IP. Override the target with AQD_VM, AQD_VM_ZONE and AQD_VM_PROJECT, and
-# the public address checked at the end with AQD_DEPLOY_PUBLIC_URL.
+# SSH reaches the VM only from the operator's IP, through gcloud or, with AQD_VM_SSH_HOST set, plain ssh (vm-ssh.sh).
+# Override the target with AQD_VM, AQD_VM_ZONE and AQD_VM_PROJECT, and the public address checked at the end with
+# AQD_DEPLOY_PUBLIC_URL.
 set -eu
 REF=${1:-origin/main}
-VM=${AQD_VM:-aqd-teach-agent}
-ZONE=${AQD_VM_ZONE:-asia-south1-a}
-PROJECT=${AQD_VM_PROJECT:-suomotu}
 PUBLIC_URL=${AQD_DEPLOY_PUBLIC_URL:-https://app.suomoto.law}
+HERE=$(cd "$(dirname "$0")" && pwd)
+# shellcheck source=vm-ssh.sh source-path=SCRIPTDIR
+. "$HERE/vm-ssh.sh"
 
 cd "$(git rev-parse --show-toplevel)"
 git fetch -q origin
@@ -33,9 +34,9 @@ if tar -tzf "$tmp/$RELEASE" | grep -E '(^|/)\.env($|\.)' | grep -v '\.env\.examp
 fi
 git show "$COMMIT:deploy/vm/install.sh" >"$tmp/aqd-teach-install.sh"
 
-echo "deploying $SHORT ($SUBJECT) to $VM"
-gcloud compute scp "$tmp/$RELEASE" "$tmp/aqd-teach-install.sh" "$VM:/tmp/" --zone="$ZONE" --project="$PROJECT" --quiet
-if ! gcloud compute ssh "$VM" --zone="$ZONE" --project="$PROJECT" --quiet --command="sudo sh /tmp/aqd-teach-install.sh $COMMIT"; then
+echo "deploying $SHORT ($SUBJECT) to $VM${SSH_HOST:+ (direct SSH to $SSH_HOST)}"
+vm_copy_to_tmp "$tmp/$RELEASE" "$tmp/aqd-teach-install.sh"
+if ! vm_run "sudo sh /tmp/aqd-teach-install.sh $COMMIT"; then
   echo "" >&2
   echo "the install of $SHORT failed or the connection dropped. It keeps running on the VM if it was cut off:" >&2
   echo "  deploy/vm/ops.sh install-log    deploy/vm/ops.sh status" >&2

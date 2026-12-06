@@ -2,14 +2,14 @@
 
 How the whole platform (the Next app, the platform worker, the WhatsApp bot and the public tunnel) is deployed to its Compute Engine VM, how to operate it from the operator's machine, and what to do when something goes wrong. The scripts are in [`deploy/vm/`](../../deploy/vm/). How the pilot is wired on Cloudflare (the agent address, the Email Worker, the routing rule) is in [PILOT_RUNBOOK.md](PILOT_RUNBOOK.md); the design is in [ARCHITECTURE.md](ARCHITECTURE.md).
 
-Everything here runs from a checkout on the operator's machine with `gcloud` signed in. Nothing is pushed to the VM by CI: a deploy is `deploy/vm/deploy.sh`, and everything else is `deploy/vm/ops.sh`.
+Everything here runs from a checkout on the operator's machine with `gcloud` signed in, or with the SSH key gcloud generated when gcloud wants an interactive sign-in again (see "Reaching the VM"). Nothing is pushed to the VM by CI: a deploy is `deploy/vm/deploy.sh`, and everything else is `deploy/vm/ops.sh`.
 
 ## What runs where
 
 ```text
-  sender's mail server                                      operator's machine (gcloud signed in)
+  sender's mail server                                      operator's machine (gcloud signed in, or gcloud's SSH key)
          │ SMTP to the shared agent address                   deploy/vm/deploy.sh   deploy/vm/ops.sh
-         ▼                                                        │ gcloud compute ssh / scp
+         ▼                                                        │ gcloud compute ssh / scp, or ssh / scp
   Cloudflare Email Routing ──► Email Worker aqd-agent-email       │ (the firewall admits the operator's IP only)
                                  │ signed POST                    │
                                  ▼                                │
@@ -56,14 +56,33 @@ Everything here runs from a checkout on the operator's machine with `gcloud` sig
 | `install.sh <commit>` / `--rollback` | VM, as root | builds the release beside the running one, migrates, swaps it in, rolls back by itself when it is not healthy |
 | `ops.sh <command>` | operator's machine | status, logs, traces, `platform:ops`, the report, psql, restarts, env names and values, rollback, cleanup |
 | `remote-ops.sh` | VM, as root | the VM side of `ops.sh`; sent over SSH's stdin on every call, never installed |
+| `vm-ssh.sh` | operator's machine | how `deploy.sh` and `ops.sh` reach the VM (both source it): `gcloud compute ssh` / `scp`, or `ssh` / `scp` when `AQD_VM_SSH_HOST` is set |
 | `*.service` | VM | the four units; `install.sh` installs the ones of the release it deploys |
 | `env.example` | | every environment name the code reads, grouped, with a line each; no values |
+
+## Reaching the VM
+
+`deploy.sh` and `ops.sh` reach the VM over SSH in one of two ways (`deploy/vm/vm-ssh.sh`), with the same result on the VM either way: the same command line for its login shell (`sudo sh -s` with `remote-ops.sh` on stdin, `sudo sh /tmp/aqd-teach-install.sh <commit>`, psql with `-t` for a terminal), the same stdin, stdout and stderr, and a `set-env` value only ever on stdin, never on a command line.
+
+- **gcloud, the default.** `gcloud compute ssh` and `gcloud compute scp` to `aqd-teach-agent` in zone `asia-south1-a` of project `suomotu` (override with `AQD_VM`, `AQD_VM_ZONE` and `AQD_VM_PROJECT`), as the signed-in gcloud user.
+- **Direct SSH.** gcloud's user session asks for an interactive reauthentication every few hours, and a script then fails with "Reauthentication failed. cannot prompt during non-interactive execution". Plain SSH with the key gcloud generated still works, because that key is in the VM's metadata already. With `AQD_VM_SSH_HOST` set, both scripts use `ssh` and `scp` and never call gcloud:
+
+  ```sh
+  export AQD_VM_SSH_HOST=<user>@<external IP>        # see below for both; they stay out of the repository
+  export AQD_VM_SSH_KEY=~/.ssh/google_compute_engine  # the default: set it only for another key
+  deploy/vm/ops.sh status
+  ```
+
+  Every call is `ssh` (or `scp`) with `-i "$AQD_VM_SSH_KEY" -o IdentitiesOnly=yes -o BatchMode=yes -o ConnectTimeout=15 -o StrictHostKeyChecking=accept-new -o UserKnownHostsFile=~/.ssh/google_compute_known_hosts`: nothing ever prompts (a refused key fails at once instead of asking for a password), a host key seen for the first time is added to gcloud's known-hosts file under the VM's address (gcloud keeps its own entry under the instance id), and a changed one is refused. The user is the one `gcloud compute ssh` signs in as (its prompt shows `<user>@aqd-teach-agent`; usually the local user name). The external IP is on the VM's page in the Cloud console, or, while gcloud is signed in, `gcloud compute instances describe aqd-teach-agent --zone asia-south1-a --project suomotu --format='get(networkInterfaces[0].accessConfigs[0].natIP)'`; unless it is reserved, it changes when the VM is stopped and started. A missing key or a value that is not `user@host` stops the script before it connects. `ops.sh ssh` opens a shell either way; arguments after it go to `gcloud compute ssh` (such as `--command=uptime`) or, with direct SSH, to the VM as a command to run (`ops.sh ssh uptime`).
+- **The hint.** Without `AQD_VM_SSH_HOST`, a gcloud call that fails with the reauthentication error ends with one hint that names `AQD_VM_SSH_HOST`. Any other failure shows gcloud's own output and keeps its exit status. `ops.sh psql` and `ops.sh ssh` on a terminal leave gcloud the terminal as it is, so it can ask for the reauthentication there itself. `gcloud auth login`, run by hand on a terminal, also ends it until the next reauthentication.
+
+Either way the firewall admits SSH from the operator's IP only.
 
 ## First deploy
 
 The VM already runs a hand-deployed version: the app in `/opt/aqd-teach-agent` with its own `.env`, the bot with `/etc/aqd-teach-whatsapp.env`, and a quick tunnel. The first deploy moves it to the layout above without losing the WhatsApp pairing or the accounts.
 
-1. **Reach the VM.** `deploy/vm/ops.sh ssh` must open a shell. SSH is admitted from the operator's IP only; when that IP changes, update the source range of the VM's SSH firewall rule.
+1. **Reach the VM.** `deploy/vm/ops.sh ssh` must open a shell (through gcloud or direct SSH: "Reaching the VM"). SSH is admitted from the operator's IP only; when that IP changes, update the source range of the VM's SSH firewall rule.
 2. **Create the tunnel token file.** In Cloudflare (Zero Trust, Networks, Tunnels, the `aqd-teach-agent` tunnel, "Install connector"), copy the token: the long string after `--token`. Then:
 
    ```sh
@@ -179,6 +198,8 @@ The tunnel publishes the whole app at `app.suomoto.law` (the dashboard and owner
 | Symptom | Look at | Usually |
 | --- | --- | --- |
 | `deploy.sh` or `ops.sh` cannot connect | `gcloud compute ssh aqd-teach-agent --zone asia-south1-a --project suomotu` | The operator's IP changed: update the SSH firewall rule's source range. Pass `--project suomotu` (the default gcloud project is another one). |
+| "Reauthentication failed. cannot prompt during non-interactive execution", then the hint naming `AQD_VM_SSH_HOST` | | gcloud's session wants an interactive sign-in. Set `AQD_VM_SSH_HOST` and run the same command again ("Reaching the VM"), or run `gcloud auth login` by hand. |
+| With `AQD_VM_SSH_HOST`: "Connection timed out" or "Permission denied (publickey)" | `ssh -v` with the same options | A timeout: the VM's external IP changed (stopped and started) or the operator's IP did (the firewall rule). Refused: the wrong user, or a key that is not in the VM's metadata (one `gcloud compute ssh`, signed in, puts it there). "REMOTE HOST IDENTIFICATION HAS CHANGED": the address now belongs to another machine, or the VM was recreated; check before removing its line from `~/.ssh/google_compute_known_hosts`. |
 | "another install or rollback is running" | `ops.sh install-log` | A deploy whose SSH connection dropped is still running; wait for it. |
 | The deploy failed before the swap | `ops.sh install-log` | `npm ci` (network, lockfile) or `next build` (types, memory: the swapfile, `BUILD_HEAP_MB` in `install.sh`). The running release was never touched; fix and deploy again. |
 | "only N MB free on /opt" | `ops.sh status`, `ops.sh cleanup` | Old `/opt/aqd-teach-agent.pre-*` trees; `cleanup --yes`. journald can be trimmed with `sudo journalctl --vacuum-size=500M`. |

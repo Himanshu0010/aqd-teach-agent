@@ -18,13 +18,13 @@
 #
 # The VM side is remote-ops.sh, sent over SSH's stdin to `sudo sh -s` with the arguments quoted for that shell, so no
 # argument is interpreted twice and no value (set-env) appears on a command line on either machine. SSH reaches the VM
-# only from the operator's IP. Override the target with AQD_VM, AQD_VM_ZONE and AQD_VM_PROJECT.
+# only from the operator's IP, through gcloud or, with AQD_VM_SSH_HOST set, plain ssh (vm-ssh.sh). Override the target
+# with AQD_VM, AQD_VM_ZONE and AQD_VM_PROJECT.
 set -eu
-VM=${AQD_VM:-aqd-teach-agent}
-ZONE=${AQD_VM_ZONE:-asia-south1-a}
-PROJECT=${AQD_VM_PROJECT:-suomotu}
 HERE=$(cd "$(dirname "$0")" && pwd)
 REMOTE=$HERE/remote-ops.sh
+# shellcheck source=vm-ssh.sh source-path=SCRIPTDIR
+. "$HERE/vm-ssh.sh"
 # Ends the here-document that carries a set-env value. '#' is never in a value, so no value can end it early.
 VALUE_END='AQD#END#OF#VALUE'
 
@@ -32,8 +32,6 @@ usage() {
   sed -n 's/^#   deploy\/vm\/ops.sh /  ops.sh /p' "$0" >&2
   exit 2
 }
-
-vm() { gcloud compute ssh "$VM" --zone="$ZONE" --project="$PROJECT" --quiet "$@"; }
 
 # One argument, quoted for the remote sh.
 quote() { printf "'%s'" "$(printf '%s' "$1" | sed "s/'/'\\\\''/g")"; }
@@ -45,7 +43,7 @@ remote() {
     printf '\nmain'
     for arg in "$@"; do printf ' %s' "$(quote "$arg")"; done
     printf '\n'
-  } | vm --command='sudo sh -s'
+  } | vm_run 'sudo sh -s'
 }
 
 unit_arg() {
@@ -99,7 +97,7 @@ case $command in
   psql)
     if [ $# -eq 0 ]; then
       # A terminal: the command is fixed, so the only quoting is this line's.
-      vm --command='cd / && sudo -u aqd-teach psql -X -h /var/run/postgresql -d aqd_platform' -- -t
+      vm_run 'cd / && sudo -u aqd-teach psql -X -h /var/run/postgresql -d aqd_platform' -t
     else
       remote psql "$@"
     fi
@@ -141,7 +139,7 @@ case $command in
     {
       cat "$REMOTE"
       printf '\nmain set-env %s <<'"'"'%s'"'"'\n%s\n%s\n' "$(quote "$1")" "$VALUE_END" "$value" "$VALUE_END"
-    } | vm --command='sudo sh -s'
+    } | vm_run 'sudo sh -s'
     ;;
 
   unset-env)
@@ -163,7 +161,7 @@ case $command in
     ;;
 
   ssh)
-    vm "$@"
+    vm_shell "$@"
     ;;
 
   *) usage ;;
