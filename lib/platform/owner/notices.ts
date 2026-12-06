@@ -324,6 +324,12 @@ export type NoticeSendOptions = {
   now?: () => Date;
   /** The most time one transport call may take before the outcome is `unknown`. Default 45 s. */
   sendDeadlineMs?: number;
+  /**
+   * The worker's handler context (lib/platform/worker.ts HandlerContext). A notice the outbound stop holds looks again every minute, for up
+   * to a day: the first hold is logged at info and tells the worker the lease was `idle`; while the job is `rechecking` the same hold is
+   * logged at debug, so a long stop is a state change in the log, not three lines a minute per notice.
+   */
+  hold?: { rechecking?: boolean; idle?(): void };
 };
 
 /** The longest one transport call may take; the outbox's own default. */
@@ -349,8 +355,11 @@ export async function handleNoticeSend(db: pg.Pool, job: Job, options: NoticeSen
   const authorized = await authorize(db, job, noticeId, now, from);
   if (authorized === "held") {
     // Not failing and not ready: the job comes back without spending an attempt (see deferJob).
-    log.info("notice.held", { noticeId, channel: "email", reason: "outbound_stop", recheckMs: HOLD_RECHECK_MS });
+    const held = { noticeId, channel: "email", reason: "outbound_stop", recheckMs: HOLD_RECHECK_MS };
+    if (options.hold?.rechecking === true) log.debug("notice.held", { ...held, rechecking: true });
+    else log.info("notice.held", held);
     await deferJob(db, job, new Date(now.getTime() + HOLD_RECHECK_MS));
+    options.hold?.idle?.();
     return "done";
   }
   if (authorized !== null && "heldUntil" in authorized) {

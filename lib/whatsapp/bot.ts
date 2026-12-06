@@ -7,9 +7,14 @@
 // `whatsapp.reply_failed`. Each notice is delivered under the notice's own trace: `whatsapp.notice_sent`, `whatsapp.notice_failed`,
 // `whatsapp.notice_acked`. The notice poll logs `whatsapp.notices_claimed` only when it found some, and its failures once per change.
 // Never the text of a message, a reply or a notice.
+//
+// The background loops (run polling, the notice poll, the history sweep) never run in the context of the message that happened to wake
+// them: their entry points and timers start from an empty log context (`withoutLogContext`), or one owner's trace would be carried into
+// another owner's calls. A run is polled under the trace of the message that started it (kept in `state.active.traceId`), and each
+// notice poll under a new trace of its own, which its claim call carries to the app.
 import { createHash } from "node:crypto";
 import path from "node:path";
-import { errorFields, lengthBucket, log, maskPhoneNumber, newTraceId, withLogContext } from "../log";
+import { currentTraceId, errorFields, lengthBucket, log, maskPhoneNumber, newTraceId, withLogContext, withoutLogContext } from "../log";
 import { ownerTurnRetentionDays } from "../platform/config";
 import { RUNS_DIR } from "../store";
 import { FINISHED } from "../types";
@@ -257,10 +262,15 @@ export function createWhatsAppBot(backend: WhatsAppBackend, {
     await stateStore.save(state, remember(state, sentAt, { role: "assistant", text: notice }));
   }
 
+  /** One poll of a phone's active run, under the trace of the message that started it (none for a run saved before runs kept one). */
   async function tick(phone: string) {
     const state = await stateStore.read(phone);
     const active = state.active;
     if (!active || closed) return;
+    return withLogContext({ traceId: active.traceId }, () => advance(phone, state, active));
+  }
+
+  async function advance(phone: string, state: ChatState, active: ActiveRun) {
     if (!(await backend.authorize(phone))) {
       const key = targetKey(active.target);
       cancelTimer(key);
@@ -291,6 +301,7 @@ export function createWhatsAppBot(backend: WhatsAppBackend, {
         receivedAt: active.receivedAt,
         skillId: active.skillId,
         title: active.title,
+        ...(active.traceId === undefined ? {} : { traceId: active.traceId }),
         runId: run.id,
       };
       await stateStore.save(state);
@@ -315,8 +326,9 @@ export function createWhatsAppBot(backend: WhatsAppBackend, {
     }
   }
 
+  /** Polls every active run, outside the context of whatever called it (a message's turn, a timer): each tick takes its run's own trace. */
   function wake() {
-    void poll().catch(() => {});
+    withoutLogContext(() => void poll().catch(() => {}));
   }
 
   /**
@@ -402,8 +414,9 @@ export function createWhatsAppBot(backend: WhatsAppBackend, {
     }
   }
 
+  /** A notice poll under a new trace of its own, whoever woke it: the claim and its `whatsapp.notices_claimed` line share it with the app's. */
   function wakeNotices() {
-    void pollNotices().catch(() => {});
+    withoutLogContext(() => withLogContext({ traceId: newTraceId() }, () => void pollNotices().catch(() => {})));
   }
 
   /**
@@ -431,17 +444,21 @@ export function createWhatsAppBot(backend: WhatsAppBackend, {
   }
 
   function wakeSweep() {
-    void sweepHistory().catch((error: unknown) => log.error("whatsapp.history_sweep_failed", errorFields(error)));
+    withoutLogContext(() => void sweepHistory().catch((error: unknown) => log.error("whatsapp.history_sweep_failed", errorFields(error))));
   }
 
   function resume() {
     if (closed) return;
-    pollTimer ??= setInterval(wake, pollIntervalMs);
-    pollTimer.unref?.();
-    noticeTimer ??= setInterval(wakeNotices, noticePollMs);
-    noticeTimer.unref?.();
-    sweepTimer ??= setInterval(wakeSweep, SWEEP_INTERVAL);
-    sweepTimer.unref?.();
+    // The timers are made outside the caller's context too: a timer runs in the context it was created in, and the first resume() can
+    // come from inside a message's turn (prepareRun).
+    withoutLogContext(() => {
+      pollTimer ??= setInterval(wake, pollIntervalMs);
+      pollTimer.unref?.();
+      noticeTimer ??= setInterval(wakeNotices, noticePollMs);
+      noticeTimer.unref?.();
+      sweepTimer ??= setInterval(wakeSweep, SWEEP_INTERVAL);
+      sweepTimer.unref?.();
+    });
     wake();
     wakeNotices();
     wakeSweep();
@@ -520,6 +537,7 @@ export function createWhatsAppBot(backend: WhatsAppBackend, {
     };
 
     delete state.pending;
+    const traceId = currentTraceId();
     state.active = {
       phase: "starting",
       target: message.target,
@@ -527,6 +545,7 @@ export function createWhatsAppBot(backend: WhatsAppBackend, {
       receivedAt,
       skillId: skill.id,
       title: skill.title,
+      ...(traceId === null ? {} : { traceId }),
       inputs,
       intent,
     };

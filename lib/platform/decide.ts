@@ -8,7 +8,7 @@
 // version, mode, action, the rule or the reason code, the recipient's id in the version (never its address) and how long it took;
 // `outbox.effect_created` follows for a live forward. A run that finds the decision already made logs `mail.decide_skipped`.
 import * as v from "valibot";
-import { currentTraceId, log } from "../log";
+import { currentTraceId, log, withLogContext } from "../log";
 import {
   ManualProposal,
   NormalizedMail,
@@ -341,17 +341,24 @@ async function queueForward(tx: Queryable, event: PinnedEvent, decision: Recorde
  * so a message the platform acknowledged never ends with no trace for its owner: it shows in Activity as held for them,
  * and nothing is forwarded for it. A message that already has a decision, and one that arrived while its skill was paused
  * (it never had a job), is left alone. Safe to run again and from several workers. Returns how many decisions it wrote. The
- * decision carries the message's own trace id, since the sweep that writes it serves no request of its own.
+ * decision carries the message's own trace id, since the sweep that writes it serves no request of its own, and so does the
+ * `mail.decide_failed_recorded` line logged for each.
  */
 export async function recordFailedDecisions(db: Queryable): Promise<number> {
-  const { rowCount } = await db.query(
+  const { rows } = await db.query<{ id: string; event_id: string; agent_id: string; trace_id: string | null }>(
     `insert into decisions (event_id, agent_id, skill_id, version_id, generation, mode, action, reason, trace_id)
      select e.id, e.agent_id, e.skill_id, e.version_id, e.generation, e.mode, 'review', 'decide_failed', e.trace_id
      from inbound_events e
      where e.status = 'admitted' and e.mode <> 'paused'
        and exists (select 1 from jobs j where j.kind = 'mail.decide' and j.ref_id = e.id::text and j.status = 'failed')
        and not exists (select 1 from decisions d where d.event_id = e.id)
-     on conflict (event_id) do nothing`,
+     on conflict (event_id) do nothing
+     returning id, event_id, agent_id, trace_id`,
   );
-  return rowCount ?? 0;
+  for (const row of rows) {
+    withLogContext({ traceId: row.trace_id ?? undefined, agentId: row.agent_id }, () =>
+      log.warn("mail.decide_failed_recorded", { eventId: row.event_id, decisionId: row.id, action: "review", reason: "decide_failed" }),
+    );
+  }
+  return rows.length;
 }

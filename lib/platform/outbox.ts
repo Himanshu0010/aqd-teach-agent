@@ -21,7 +21,7 @@
 // recipient, the subject, the text or a provider's error text.
 import type pg from "pg";
 import * as v from "valibot";
-import { currentTraceId, log } from "../log";
+import { currentTraceId, log, withLogContext } from "../log";
 import { audit } from "./audit";
 import { EmailAddress, isUuid, parseJobPayload, Sha256Hex, type EffectAttemptStatus, type EffectStatus } from "./contracts";
 import { isOutboundDisabled } from "./controls";
@@ -445,8 +445,8 @@ export async function reconcileStalledEffects(db: Queryable, olderThanMs: number
   if (!Number.isInteger(limit) || limit < 1 || limit > MAX_RECONCILE_BATCH) throw new RangeError(`limit must be an integer from 1 to ${MAX_RECONCILE_BATCH}.`);
 
   return inTransaction(db, async (tx) => {
-    const { rows } = await tx.query<{ id: string; agent_id: string }>(
-      `select e.id, e.agent_id from outbox_effects e
+    const { rows } = await tx.query<{ id: string; agent_id: string; trace_id: string | null }>(
+      `select e.id, e.agent_id, e.trace_id from outbox_effects e
        where e.status = 'authorized'
          and coalesce((select max(a.started_at) from effect_attempts a where a.effect_id = e.id and a.status = 'started'), e.updated_at)
              <= now() - $1 * interval '1 millisecond'
@@ -455,7 +455,11 @@ export async function reconcileStalledEffects(db: Queryable, olderThanMs: number
        for update of e skip locked`,
       [olderThanMs, limit],
     );
-    for (const effect of rows) await markInterrupted(tx, effect, "stalled_after_start");
+    // Each under its own message's trace (the sweep serves no request of its own), so `outbox.unknown` and its audit row join the story
+    // `logs --trace` and `platform:ops trace` tell for that message.
+    for (const effect of rows) {
+      await withLogContext({ traceId: effect.trace_id ?? undefined, agentId: effect.agent_id }, () => markInterrupted(tx, effect, "stalled_after_start"));
+    }
     return rows.length;
   });
 }

@@ -143,9 +143,12 @@ export class PermanentJobError extends Error {
 
 /**
  * What the handler of a job needs besides the job: a signal that aborts when the worker no longer owns the lease, and, for
- * a mail decision, the shared agent address as it was when the job was leased.
+ * a mail decision, the shared agent address as it was when the job was leased. A handler that only handed its job back to wait,
+ * having done nothing (a notice held by the outbound stop looks again every minute), calls `idle()`: while it keeps doing so, the
+ * job's later leases log job.started and job.settled at debug, so a hold that lasts a day is not three info lines a minute.
+ * `rechecking` says this job's previous lease in this process was such a one.
  */
-export type HandlerContext = { signal: AbortSignal; sharedAddress?: string };
+export type HandlerContext = { signal: AbortSignal; sharedAddress?: string; rechecking?: boolean; idle?(): void };
 
 /** `done` completes the job, `retry` asks for another attempt after a backoff. A thrown error is settled like `retry`, or permanently for a validation error. */
 export type JobHandler = (job: Job, context: HandlerContext) => Promise<"done" | "retry">;
@@ -157,6 +160,8 @@ export type LogFields = Record<string, string | number | boolean | null | readon
  * (`log` from lib/log.ts), which adds the job's log context to every line; tests inject their own.
  */
 export type WorkerLogger = {
+  /** Lines worth having only while debugging (a held job looking again). A logger without it drops them. */
+  debug?(event: string, fields?: LogFields): void;
   info(event: string, fields?: LogFields): void;
   warn(event: string, fields?: LogFields): void;
   error(event: string, fields?: LogFields): void;
@@ -295,7 +300,14 @@ type Running = {
   beating: boolean;
   timer: NodeJS.Timeout | undefined;
   promise: Promise<Outcome>;
+  /** The job's previous lease in this process only handed it back to wait (see HandlerContext). */
+  rechecking: boolean;
+  /** This lease only handed the job back to wait: the handler called `idle()`. */
+  idle: boolean;
 };
+
+/** Job ids whose last lease here was idle are kept up to this many; past it the set starts again (the next lease of each logs at info once). */
+const MAX_IDLE_JOBS = 10_000;
 
 type Outcome = "done" | "retried" | "failed" | "lost" | "released";
 
@@ -328,6 +340,8 @@ class Worker implements PlatformWorker {
   }
   /** Every handler this process is running. A set of runs, not a map by job id: a lapsed lease can be leased to this worker again while the first handler still runs. */
   private readonly running = new Set<Running>();
+  /** Jobs whose last lease here was idle (see HandlerContext): their next lease logs its start and end at debug. */
+  private readonly idleJobs = new Set<string>();
   private readonly evidenceGates = new Map<string, Gate>();
 
   private loop: Promise<void> | undefined;
@@ -506,7 +520,10 @@ class Worker implements PlatformWorker {
   }
 
   private launch(job: Job, sharedAddress: string | undefined): Running {
-    const running = { job, runId: runIdOf(job), sharedAddress, abort: new AbortController(), lost: false, abandoned: false, beating: false, timer: undefined } as Running;
+    const running = {
+      job, runId: runIdOf(job), sharedAddress, abort: new AbortController(), lost: false, abandoned: false, beating: false, timer: undefined,
+      rechecking: this.idleJobs.has(job.id), idle: false,
+    } as Running;
     // Everything the job does (its handler, its heartbeat, the jobs and rows it writes) runs in its log context and trace.
     const context = { traceId: traceIdOf(job), jobId: job.id, kind: job.kind, agentId: job.agentId, attempt: job.attempts };
     running.promise = withLogContext(context, () => this.execute(running)).finally(() => {
@@ -523,12 +540,15 @@ class Worker implements PlatformWorker {
   private async execute(running: Running): Promise<Outcome> {
     const { job } = running;
     const started = Date.now();
-    this.logger.info("job.started", {
+    // A job looking again at what held it last time (see HandlerContext) is not news until it does something.
+    const startedFields = {
       ...jobFields(job),
       maxAttempts: job.maxAttempts,
       // How long the job was due before this lease took it: the queue's share of the latency.
       waitMs: Math.max(0, started - job.runAfter.getTime()),
-    });
+    };
+    if (running.rechecking) this.logger.debug?.("job.started", { ...startedFields, rechecking: true });
+    else this.logger.info("job.started", startedFields);
     this.startHeartbeat(running);
     let outcome: Outcome;
     try {
@@ -537,7 +557,15 @@ class Worker implements PlatformWorker {
     } catch (error) {
       outcome = await this.settleError(running, error);
     }
-    this.logger.info("job.settled", { ...jobFields(job), maxAttempts: job.maxAttempts, outcome, durationMs: Date.now() - started });
+    const settledFields = { ...jobFields(job), maxAttempts: job.maxAttempts, outcome, durationMs: Date.now() - started };
+    const idle = running.idle && outcome === "released";
+    if (idle) {
+      if (this.idleJobs.size >= MAX_IDLE_JOBS) this.idleJobs.clear();
+      this.idleJobs.add(job.id);
+    } else this.idleJobs.delete(job.id);
+    // The first idle lease is a state change (the job is now held) and logs at info; the ones after it, until it does work, at debug.
+    if (idle && running.rechecking) this.logger.debug?.("job.settled", { ...settledFields, rechecking: true });
+    else this.logger.info("job.settled", settledFields);
     return outcome;
   }
 
@@ -551,7 +579,14 @@ class Worker implements PlatformWorker {
     }
     const handler = this.handlers[job.kind];
     if (!handler) throw new PermanentJobError(`There is no handler for ${job.kind} jobs.`);
-    const context: HandlerContext = { signal: running.abort.signal, ...(running.sharedAddress === undefined ? {} : { sharedAddress: running.sharedAddress }) };
+    const context: HandlerContext = {
+      signal: running.abort.signal,
+      ...(running.sharedAddress === undefined ? {} : { sharedAddress: running.sharedAddress }),
+      rechecking: running.rechecking,
+      idle: () => {
+        running.idle = true;
+      },
+    };
     if (job.kind === "research.evidence" && running.runId !== null) {
       return this.gateFor(running.runId).run(() => (running.abort.signal.aborted ? Promise.resolve("done" as const) : handler(job, context)));
     }
@@ -691,7 +726,7 @@ class Worker implements PlatformWorker {
       "replay.fresh": (job, context) => this.replayFresh(job, context.signal),
       // The personal layer's schedules and notices (docs/platform/PERSONAL_LAYER.md, PR D).
       "schedule.run": (job) => handleScheduleRun(pool, job, { now: this.now }),
-      "notice.send": (job) => handleNoticeSend(pool, job, { transport, now: this.now, sendDeadlineMs: this.sendDeadlineMs }),
+      "notice.send": (job, context) => handleNoticeSend(pool, job, { transport, now: this.now, sendDeadlineMs: this.sendDeadlineMs, hold: context }),
       // The personal layer (docs/platform/PERSONAL_LAYER.md): what is worth remembering from something the owner said.
       "memory.review": (job, context) => handleMemoryReview(pool, job, { stages, log: (event, fields) => this.logger.info(event, fields) }, { signal: context.signal }),
       // The personal layer (docs/platform/PERSONAL_LAYER.md): the rolling summary of the owner's conversation, once they go quiet.

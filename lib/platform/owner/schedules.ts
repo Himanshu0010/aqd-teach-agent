@@ -24,7 +24,7 @@
 // nothing_to_say) and `schedule.updated`. Ids, kinds, times and codes: never a reminder's note.
 import { randomUUID } from "node:crypto";
 import type pg from "pg";
-import { currentTraceId, log } from "../../log";
+import { currentTraceId, log, newTraceId, withLogContext } from "../../log";
 import { getAgent } from "../agents";
 import { isUuid, parseJobPayload, type Weekday } from "../contracts";
 import { inTransaction, withTransaction, type Queryable } from "../db";
@@ -285,14 +285,12 @@ export async function sweepDueSchedules(db: pg.Pool, options: { now?: Date; limi
         continue;
       }
       const occurrence = due.toISOString();
-      log.info("schedule.due", { scheduleId: schedule.id, agentId: schedule.agentId, scheduleKind: schedule.kind, occurrence, repeats: recurrence !== null });
-      await enqueueJob(tx, {
-        kind: "schedule.run",
-        agentId: schedule.agentId,
-        refId: `${schedule.id}:${occurrence}`,
-        payload: { scheduleId: schedule.id, occurrence },
-        // A one-off is said under the trace of the turn that asked for it; a series occurrence gets a new trace.
-        ...(recurrence === null && row.trace_id !== null ? { traceId: row.trace_id } : {}),
+      // A one-off is said under the trace of the turn that asked for it; a series occurrence gets a new trace. The `schedule.due` and
+      // `job.enqueued` lines are written under that trace too (the sweep serves no request of its own), so `logs --trace` finds them.
+      const traceId = recurrence === null && row.trace_id !== null ? row.trace_id : (currentTraceId() ?? newTraceId());
+      await withLogContext({ traceId, agentId: schedule.agentId }, async () => {
+        log.info("schedule.due", { scheduleId: schedule.id, agentId: schedule.agentId, scheduleKind: schedule.kind, occurrence, repeats: recurrence !== null });
+        await enqueueJob(tx, { kind: "schedule.run", agentId: schedule.agentId, refId: `${schedule.id}:${occurrence}`, payload: { scheduleId: schedule.id, occurrence }, traceId });
       });
       if (recurrence === null) {
         await tx.query("update agent_schedules set status = 'done', runs = runs + 1, last_run_at = $3, updated_at = $3 where id = $1 and agent_id = $2", [schedule.id, schedule.agentId, now]);
