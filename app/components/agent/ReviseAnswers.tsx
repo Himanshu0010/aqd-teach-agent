@@ -81,11 +81,11 @@ function ReviseForm({ skillId, research, reload, onCancel }: { skillId: string; 
         </div>
         );
       })}
-      <RecipientsEditor idPrefix="revise" rows={rows} errors={validation.errors} missing={missing} suggestions={research.knownDestinations} onChange={setRows} />
+      <RecipientsEditor idPrefix="revise" rows={rows} errors={validation.errors} missing={missing} missingWhen="draft" suggestions={research.knownDestinations} onChange={setRows} />
       {validation.message && <p className="notice bad" role="alert">{validation.message}</p>}
       {action.error && <p className="notice bad" role="alert">{action.error}</p>}
       <div className={styles.actions}>
-        <button className="btn" onClick={() => void submit()} disabled={!changed || !validation.ok || missing.length > 0 || action.busy}>
+        <button className="btn" onClick={() => void submit()} disabled={!changed || !validation.ok || action.busy}>
           {action.busy ? "Sending…" : "Send changes"}
         </button>
         <button className="btn secondary" onClick={onCancel} disabled={action.busy}>Cancel</button>

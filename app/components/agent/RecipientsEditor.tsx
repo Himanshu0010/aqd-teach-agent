@@ -1,6 +1,6 @@
 "use client";
 
-import { blankRecipientRow, offeredDestinations, rowFromKnown, suggestRecipientId, MAX_RECIPIENTS, type RecipientErrors, type RecipientRow } from "./format";
+import { blankRecipientRow, missingDestinationsText, offeredDestinations, rowFromKnown, suggestRecipientId, MAX_RECIPIENTS, type RecipientErrors, type RecipientRow } from "./format";
 import type { KnownDestination } from "@/lib/platform/views";
 import styles from "./skill-page.module.css";
 
@@ -12,6 +12,7 @@ export default function RecipientsEditor({
   rows,
   errors,
   missing,
+  missingWhen = "approval",
   suggestions = [],
   onChange,
   idPrefix,
@@ -20,6 +21,8 @@ export default function RecipientsEditor({
   errors: RecipientErrors[];
   /** Ids that rules forward to but that are not in the list. */
   missing: string[];
+  /** Where the list is edited: with answers that rewrite the rules (`draft`, the hint only informs) or before approval (it blocks). */
+  missingWhen?: "draft" | "approval";
   /** Destinations approved in the owner's other skills: one-click "add" chips. Never added by themselves. */
   suggestions?: readonly KnownDestination[];
   onChange: (rows: RecipientRow[]) => void;
@@ -29,6 +32,7 @@ export default function RecipientsEditor({
   const taken = (except: string) => new Set(rows.filter((row) => row.key !== except).map((row) => row.id.trim()));
   const nextKey = () => `new-${Date.now().toString(36)}-${rows.length}`;
   const offered = offeredDestinations(suggestions, rows);
+  const missingHint = missingDestinationsText(missing, missingWhen);
 
   return (
     <fieldset className={styles.recipients}>
@@ -121,9 +125,9 @@ export default function RecipientsEditor({
           );
         })}
       </ul>
-      {missing.length > 0 && (
-        <p className="notice warn" role="alert">
-          A rule forwards to {missing.map((id) => `“${id}”`).join(", ")}, which is not in this list. Add a destination with that id, or the manual cannot be approved.
+      {missingHint && (
+        <p className={missingWhen === "draft" ? styles.hint : "notice warn"} role={missingWhen === "draft" ? "status" : "alert"}>
+          {missingHint}
         </p>
       )}
       <div className={styles.actions}>

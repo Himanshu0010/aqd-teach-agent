@@ -1,0 +1,51 @@
+// The dashboard helpers behind what the first live run showed the owner wrongly (app/components/agent/format.ts): answers
+// blocked by a destination the owner removed, guard skips reported as reviews, stage labels, captured test messages that
+// could not be told apart, CSV rows called files, and the email channel without its address (Activity's filter: agent-ui-activity.test.ts).
+// No React, no DOM, no fetch.
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import {
+  canSubmitAnswers,
+  missingDestinations,
+  missingDestinationsText,
+  toRecipientInput,
+  validateRecipients,
+  type RecipientRow,
+} from "../app/components/agent/format";
+import { ResearchStatus } from "../lib/platform/contracts";
+
+// ---------------------------------------------------------------------------------------------------------------
+// D2: the owner replaces the destination the history suggested
+
+test("answers can be sent after the owner removes the destination the history suggested and adds their own under a new id", () => {
+  // The draft forwards to the address seen in history; the owner removed that row and added the inbox they named.
+  const rules = [{ action: "forward" as const, recipientId: "finance-example" }, { action: "review" as const, recipientId: undefined }];
+  const rows: RecipientRow[] = [{ key: "new-1", id: "finance-inbox", label: "Finance inbox", address: "himanshu+finance@aqd.law", locked: false }];
+  const recipients = toRecipientInput(rows);
+  const validation = validateRecipients(rows);
+  assert.equal(validation.ok, true);
+  assert.deepEqual(missingDestinations(rules, recipients), ["finance-example"], "the draft still names the removed id");
+  // Live run: Submit stayed disabled with "6 answers ready." until the new row took the old id.
+  assert.equal(canSubmitAnswers({ status: "needs_answers", answered: 6, recipients: recipients.length, recipientsValid: validation.ok }), true);
+});
+
+test("sending answers still needs something to send, valid destinations, and a run that is waiting for answers", () => {
+  const ok = { status: "needs_answers" as const, answered: 1, recipients: 0, recipientsValid: true };
+  assert.equal(canSubmitAnswers(ok), true);
+  assert.equal(canSubmitAnswers({ ...ok, answered: 0, recipients: 1 }), true, "a destination alone is something to send");
+  assert.equal(canSubmitAnswers({ ...ok, answered: 0 }), false, "nothing to send");
+  assert.equal(canSubmitAnswers({ ...ok, recipientsValid: false }), false, "a destination row with a problem");
+  for (const status of ResearchStatus.options.filter((candidate) => candidate !== "needs_answers")) assert.equal(canSubmitAnswers({ ...ok, status }), false, status);
+  assert.equal(canSubmitAnswers({ ...ok, status: undefined }), false);
+});
+
+test("the hint about a destination a rule names informs while answering and blocks only before approval", () => {
+  assert.equal(missingDestinationsText([], "draft"), null);
+  assert.equal(missingDestinationsText([], "approval"), null);
+  const draft = missingDestinationsText(["finance-example"], "draft")!;
+  assert.match(draft, /A rule in the draft manual forwards to “finance-example”, which is not in this list\. You can still send this/);
+  assert.match(draft, /before you approve, every rule that forwards must have its destination here/);
+  assert.doesNotMatch(draft, /cannot be approved/);
+  assert.equal(missingDestinationsText(["finance-example"], "approval"), "A rule forwards to “finance-example”, which is not in this list. Add a destination with that id, or the manual cannot be approved.");
+  assert.match(missingDestinationsText(["a", "b"], "approval")!, /^Rules forward to “a” and “b”, which are not in this list\./);
+});

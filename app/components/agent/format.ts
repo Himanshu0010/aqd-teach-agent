@@ -681,6 +681,30 @@ export function missingDestinations(rules: readonly Pick<Rule, "action" | "recip
   return missing;
 }
 
+/**
+ * Whether the batch of answers can be sent. Destinations the draft rules forward to are not required here: the answers and
+ * the destinations sent with them rewrite the rules, so an owner may remove a destination the history suggested and add
+ * their own under a new id. Whether every forward has its destination is checked where it matters, before approval (the
+ * Manual step), which also shows `missingDestinationsText(..., "approval")`.
+ */
+export function canSubmitAnswers(input: { status: ResearchStatus | undefined; answered: number; recipients: number; recipientsValid: boolean }): boolean {
+  return input.status === "needs_answers" && (input.answered > 0 || input.recipients > 0) && input.recipientsValid;
+}
+
+/**
+ * The hint under the destinations when a rule forwards to an id that is not listed. While answering (`draft`) it is only
+ * information, since the rules are about to be rewritten; before approval it is what blocks approving.
+ */
+export function missingDestinationsText(missing: readonly string[], when: "draft" | "approval"): string | null {
+  if (missing.length === 0) return null;
+  const ids = joinWords(missing.map((id) => `“${id}”`), "and");
+  const rule = missing.length === 1 ? "A rule in the draft manual forwards" : "Rules in the draft manual forward";
+  if (when === "draft") {
+    return `${rule} to ${ids}, which is not in this list. You can still send this: the agent rewrites the rules from your answers and these destinations, and before you approve, every rule that forwards must have its destination here.`;
+  }
+  return `${missing.length === 1 ? "A rule forwards" : "Rules forward"} to ${ids}, which ${missing.length === 1 ? "is" : "are"} not in this list. Add a destination with that id, or the manual cannot be approved.`;
+}
+
 // ---------------------------------------------------------------------------------------------------------------
 // Running: live confirmation
 
