@@ -58,7 +58,7 @@ Everything for a session is saved under `runs/` (git-ignored): `steps.json`, `na
 
 ## Self-hosting
 
-For a self-hosted deployment, run `npm run build` and `npm start` from the application directory. Set `AQD_RUNS_DIR` to a persistent directory writable by the app user. It holds accounts, browser profile links, teachings, and run files. Keep one app process per data directory because live browser connections are held in memory. Keep the web server on loopback when publishing it through a Cloudflare Tunnel. A Quick Tunnel generates a temporary HTTPS address that can change when the tunnel process restarts.
+For a self-hosted deployment, run `npm run build` and `npm start` from the application directory. Set `AQD_RUNS_DIR` to a persistent directory writable by the app user. It holds accounts, browser profile links, teachings, and run files. Keep one app process per data directory because live browser connections are held in memory. Keep the web server on loopback when publishing it through a Cloudflare Tunnel. A Quick Tunnel generates a temporary HTTPS address that can change when the tunnel process restarts. The pilot's own VM deployment (scripts, units, first deploy, rollback, logs, secrets) is in [docs/platform/DEPLOY.md](docs/platform/DEPLOY.md).
 
 ## WhatsApp
 

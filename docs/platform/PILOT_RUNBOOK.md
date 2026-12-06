@@ -1,6 +1,6 @@
 # Personal agent pilot runbook
 
-How the pilot is wired, how to run it, what was verified live on 5 December 2026, and how to undo the provider changes. The design is in [ARCHITECTURE.md](ARCHITECTURE.md). The plan and its acceptance gates are in [AGENT_PLATFORM_EXECUTION_PLAN.md](../../AGENT_PLATFORM_EXECUTION_PLAN.md).
+How the pilot is wired, how to run it, what was verified live on 5 December 2026, and how to undo the provider changes. The design is in [ARCHITECTURE.md](ARCHITECTURE.md). The plan and its acceptance gates are in [AGENT_PLATFORM_EXECUTION_PLAN.md](../../AGENT_PLATFORM_EXECUTION_PLAN.md). Deploying the whole platform to its VM, operating it there, its logs and its secrets are in [DEPLOY.md](DEPLOY.md).
 
 ## Shape
 
@@ -36,7 +36,7 @@ CLOUDFLARE_API_TOKEN=… CLOUDFLARE_ACCOUNT_ID=… npx wrangler deploy --domain 
   --var AGENT_ADDRESS:agent@agents.suomoto.law
 ```
 
-For anything longer than a demo, use a named tunnel or the app's hosted HTTPS address so `INGRESS_URL` stays fixed. The two Worker secrets (`INGRESS_SECRET`, `SEND_SECRET`) are set with `wrangler secret put` and equal the app's `AQD_EMAIL_INGRESS_SECRET` and `AQD_EMAIL_SEND_SECRET`. While the tunnel is down, Cloudflare temp-fails inbound mail, so senders retry and nothing is lost.
+For anything longer than a demo, use a named tunnel or the app's hosted HTTPS address so `INGRESS_URL` stays fixed. The VM deploy does that: its named tunnel serves `https://app.suomoto.law`, so `INGRESS_URL` is `https://app.suomoto.law/api/platform/ingress/email` for good ([DEPLOY.md](DEPLOY.md), "The Email Worker"). The two Worker secrets (`INGRESS_SECRET`, `SEND_SECRET`) are set with `wrangler secret put` and equal the app's `AQD_EMAIL_INGRESS_SECRET` and `AQD_EMAIL_SEND_SECRET`. While the tunnel is down, Cloudflare temp-fails inbound mail, so senders retry and nothing is lost.
 
 ## Onboard a person and a feed
 
@@ -125,6 +125,8 @@ Imported example sets and skills have no owner-facing delete yet; they age out a
 `npm run platform:report -- --days 7` (add `--json`) prints, from counts, times and cost only: decision latency (p50, p95, max) from the moment mail arrived, review rate per mode, send attempts, model failure rate and cost per stage, research cost per run, and the alerts that follow (p95 over 60 s, a due job waiting over 60 s, unknown sends, held decisions, failed jobs). The worker's minute-by-minute health line prints `ALERT:` when the queue wait, unknown sends or failed jobs are over target. Model usage is recorded per stage attempt from the first run after the worker restarts.
 
 ## Deploying this version
+
+On the VM, `deploy/vm/deploy.sh` does steps 1 and 2 (migrations before the swap, then the restarts) and checks the result; see [DEPLOY.md](DEPLOY.md).
 
 1. Run `npm run platform:migrate` (migration `003_question_log` adds `research_runs.question_log` and `stage_attempts.usage`; the worker also applies it when it starts). Do it before restarting the app: saving answers writes the new column.
    The personal layer adds migration `004_personal_layer` (the owner conversation log, profile, settings and the tables the later memory, summary and notice work uses). Run it before restarting the app too: the owner routes and WhatsApp write an owner turn after each action, and without the table they log a failure and carry on, so the history stays empty until it is applied. Its job kinds wait in the queue until their handlers ship, and the new environment variables are optional (see the Environment table in ARCHITECTURE.md).

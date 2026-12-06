@@ -1,0 +1,187 @@
+# Deploying the platform to its VM
+
+How the whole platform (the Next app, the platform worker, the WhatsApp bot and the public tunnel) is deployed to its Compute Engine VM, how to operate it from the operator's machine, and what to do when something goes wrong. The scripts are in [`deploy/vm/`](../../deploy/vm/). How the pilot is wired on Cloudflare (the agent address, the Email Worker, the routing rule) is in [PILOT_RUNBOOK.md](PILOT_RUNBOOK.md); the design is in [ARCHITECTURE.md](ARCHITECTURE.md).
+
+Everything here runs from a checkout on the operator's machine with `gcloud` signed in. Nothing is pushed to the VM by CI: a deploy is `deploy/vm/deploy.sh`, and everything else is `deploy/vm/ops.sh`.
+
+## What runs where
+
+```text
+  sender's mail server                                      operator's machine (gcloud signed in)
+         │ SMTP to the shared agent address                   deploy/vm/deploy.sh   deploy/vm/ops.sh
+         ▼                                                        │ gcloud compute ssh / scp
+  Cloudflare Email Routing ──► Email Worker aqd-agent-email       │ (the firewall admits the operator's IP only)
+                                 │ signed POST                    │
+                                 ▼                                │
+  https://app.suomoto.law/api/platform/ingress/email              │
+  Cloudflare edge: /api/internal/* answered 404                   │
+                                 │ named tunnel                   │
+  ┌──────────────────────────────┼─────────── VM aqd-teach-agent ─┼─────────────────────────────────────┐
+  │ project suomotu, zone asia-south1-a, Debian 12, e2-medium (2 vCPU, 4 GB), no service account        │
+  │                              ▼                                ▼                                     │
+  │  aqd-teach-tunnel ──► aqd-teach-agent: next start on 127.0.0.1:4310                                  │
+  │  (cloudflared,        dashboard, owner APIs, mail ingress, WhatsApp RPC; queues jobs                 │
+  │   dynamic user)                ▲ loopback RPC /api/internal/whatsapp                                 │
+  │                    aqd-teach-whatsapp: the paired WhatsApp account (Baileys)                         │
+  │                    aqd-platform-worker: leased jobs, its own Flue runtime, the models;               │
+  │                       outbound mail as a signed POST to the Email Worker's /send                     │
+  │  PostgreSQL 15 (unix socket, peer authentication as aqd-teach):                                      │
+  │       aqd_platform (all platform state)   aqd_teach_whatsapp (WhatsApp conversations)                │
+  │  /var/lib/aqd-teach-agent/runs: accounts (.auth), WhatsApp pairing (.whatsapp/auth.sqlite),          │
+  │       teachings, run files, Flue journals                                                           │
+  └─────────────────────────────────────────────────────────────────────────────────────────────────────┘
+```
+
+| What | Where on the VM |
+| --- | --- |
+| The running release | `/opt/aqd-teach-agent` (owned by `aqd-teach`; `.deployed-source` holds its commit) |
+| The previous release (the rollback target) | `/opt/aqd-teach-agent.prev` |
+| A release being built | `/opt/aqd-teach-agent.next` (fresh on every deploy) |
+| Hand-deployed releases from before this tooling | `/opt/aqd-teach-agent.pre-*` (left alone; `ops.sh cleanup` keeps the newest two) |
+| Node 22 | `/opt/aqd-node` (a symlink to the unpacked Node release) |
+| The environment of the app, worker and bot | `/etc/aqd-teach-agent.env` (0640 `root:aqd-teach`) |
+| The tunnel token | `/etc/aqd-teach-tunnel.env` (0600 `root`, `TUNNEL_TOKEN=...`) |
+| Data that every deploy and rollback keeps | `/var/lib/aqd-teach-agent` (`AQD_RUNS_DIR=/var/lib/aqd-teach-agent/runs`) |
+| Units | `/etc/systemd/system/aqd-teach-agent.service`, `aqd-platform-worker.service`, `aqd-teach-whatsapp.service`, `aqd-teach-tunnel.service` |
+| Deploy state (each release's recorded units, the deploy history) | `/var/lib/aqd-teach-deploy` (root only) |
+| The last install's log | `/var/log/aqd-teach-install.log` (the one before it: `.1`) |
+| The installer a rollback uses | `/usr/local/sbin/aqd-teach-install` (a copy of the last successful deploy's `install.sh`) |
+| Logs | journald only (the VM has no service account, so no Cloud Logging); read over SSH with `ops.sh logs` |
+
+### The files in `deploy/vm/`
+
+| File | Runs on | What it does |
+| --- | --- | --- |
+| `deploy.sh [ref]` | operator's machine | `git archive` of one commit (default `origin/main`), copies it and `install.sh` to the VM's `/tmp`, runs the install, checks the public `/api/health` |
+| `install.sh <commit>` / `--rollback` | VM, as root | builds the release beside the running one, migrates, swaps it in, rolls back by itself when it is not healthy |
+| `ops.sh <command>` | operator's machine | status, logs, traces, `platform:ops`, the report, psql, restarts, env names and values, rollback, cleanup |
+| `remote-ops.sh` | VM, as root | the VM side of `ops.sh`; sent over SSH's stdin on every call, never installed |
+| `*.service` | VM | the four units; `install.sh` installs the ones of the release it deploys |
+| `env.example` | | every environment name the code reads, grouped, with a line each; no values |
+
+## First deploy
+
+The VM already runs a hand-deployed version: the app in `/opt/aqd-teach-agent` with its own `.env`, the bot with `/etc/aqd-teach-whatsapp.env`, and a quick tunnel. The first deploy moves it to the layout above without losing the WhatsApp pairing or the accounts.
+
+1. **Reach the VM.** `deploy/vm/ops.sh ssh` must open a shell. SSH is admitted from the operator's IP only; when that IP changes, update the source range of the VM's SSH firewall rule.
+2. **Create the tunnel token file.** In Cloudflare (Zero Trust, Networks, Tunnels, the `aqd-teach-agent` tunnel, "Install connector"), copy the token: the long string after `--token`. Then:
+
+   ```sh
+   deploy/vm/ops.sh set-env TUNNEL_TOKEN        # paste the token; it is not shown, and goes in no command line
+   ```
+
+   That writes `/etc/aqd-teach-tunnel.env` as root with mode 0600. The tunnel's public hostname (`app.suomoto.law` to `http://127.0.0.1:4310`, and the rule that answers `/api/internal/*` with 404) is configured remotely in Cloudflare, not on the VM. `install.sh` refuses to start without this file, before it changes anything, so the platform never ends up without a public entry.
+3. **Deploy.** From a checkout whose `origin/main` holds this tooling:
+
+   ```sh
+   deploy/vm/deploy.sh
+   ```
+
+   On this first run `install.sh`:
+   - writes `/etc/aqd-teach-agent.env` from the old tree's `.env`, `/etc/aqd-teach-whatsapp.env`, any other file the old units name with `EnvironmentFile=`, and the old units' `Environment=` lines. It prints the names it carried over and never a value; a name already in the file (set with `ops.sh set-env` before this deploy) keeps its value, and where two sources disagree the first one read (the app's `.env`) wins and it says so. It skips `PATH`, `HOME`, `NODE_ENV` and the like, which the units set themselves. This carry-over happens once (`/var/lib/aqd-teach-deploy/env-migrated` marks it done);
+   - replaces a quick-tunnel `AQD_PUBLIC_URL` (`*.trycloudflare.com`) with `https://app.suomoto.law/`, and adds `AQD_RUNS_DIR` and `AQD_PLATFORM_DATABASE_URL=postgresql://aqd-teach@/aqd_platform?host=/var/run/postgresql` when they are missing;
+   - adds a 2 GB swapfile once if the VM has no swap (`next build` on 4 GB beside the running platform can run out of memory);
+   - unpacks the release into `/opt/aqd-teach-agent.next`, runs `npm ci` and `npm run build` there as `aqd-teach` (the running version keeps serving), creates the role `aqd-teach` and the database `aqd_platform` if they are missing, and runs `npm run platform:migrate`;
+   - records the old units, so a rollback can put the hand-deployed version back exactly; stops the bot (and the worker, from the second deploy on), then the app; moves `/opt/aqd-teach-agent` to `/opt/aqd-teach-agent.prev` and the new tree into its place; installs the four new units (the tunnel unit replaces the quick tunnel); starts them; and waits up to 90 s for `http://127.0.0.1:4310/api/health`.
+
+   It ends with a warning that names every required variable without a value. The worker is enabled but not started while `AQD_AGENT_EMAIL_ADDRESS` or `AQD_PLATFORM_DATABASE_URL` is missing.
+4. **Set what the hand deploy never had.** The platform's mail settings are the same values the Email Worker holds as secrets; take them from the operator's local `.env` (or password manager) without printing them:
+
+   ```sh
+   for name in AQD_AGENT_EMAIL_ADDRESS AQD_EMAIL_INGRESS_SECRET AQD_EMAIL_INGRESS_KEY_ID \
+               AQD_EMAIL_SEND_URL AQD_EMAIL_SEND_SECRET AQD_EMAIL_SEND_KEY_ID; do
+     grep "^$name=" .env | cut -d= -f2- | deploy/vm/ops.sh set-env "$name"
+   done
+   printf 'cloudflare-worker\n' | deploy/vm/ops.sh set-env AQD_MAIL_TRANSPORT
+   openssl rand -hex 32 | deploy/vm/ops.sh set-env AQD_OPS_TOKEN      # once the operations branch is deployed
+   deploy/vm/ops.sh env-keys                                           # names only; "missing:" should be empty
+   deploy/vm/ops.sh restart all
+   ```
+
+   Optional ones (Gmail owners, operators who may flip the outbound stop, model overrides) are in [`deploy/vm/env.example`](../../deploy/vm/env.example).
+5. **Point the Email Worker at the fixed address.** The Worker's `INGRESS_URL` becomes `https://app.suomoto.law/api/platform/ingress/email`. Redeploying the Worker with `wrangler` is a manual step, done once (the address no longer changes): see "Run it" in [PILOT_RUNBOOK.md](PILOT_RUNBOOK.md) for the command and its variables. This tooling never runs `wrangler`.
+6. **Check it.** `deploy/vm/ops.sh status` shows the four units `active`, the commit, `/api/health` and anything missing. Then send a real message both ways (mail to the agent address, a WhatsApp message to the agent's number) and follow it in the logs (below), or run the live checks of the `aqd-platform-ops` skill.
+7. **Later.** `deploy/vm/ops.sh cleanup` lists the `/opt/aqd-teach-agent.pre-*` trees it would remove (all but the newest two) and `cleanup --yes` removes them. The hand-deployed tree stays as `/opt/aqd-teach-agent.prev` until the second deploy replaces it; `/etc/aqd-teach-whatsapp.env` is no longer read by the new units but a rollback to the hand-deployed version uses it, so remove it by hand only once that rollback is no longer wanted.
+
+## Routine deploy
+
+```sh
+deploy/vm/deploy.sh                 # origin/main
+deploy/vm/deploy.sh origin/some-branch
+deploy/vm/deploy.sh 1a2b3c4         # any commit
+```
+
+`deploy.sh` fetches, archives the commit (tracked files only), copies `aqd-teach-agent-<commit>.tgz` and the commit's own `install.sh` to the VM's `/tmp`, and runs `sudo sh /tmp/aqd-teach-install.sh <commit>`. The install runs in its own session on the VM, logging to `/var/log/aqd-teach-install.log`, and `deploy.sh` shows that log as it grows: if the SSH connection drops, the install carries on, and `ops.sh install-log` and `ops.sh status` show how it ended. At the end `deploy.sh` checks `https://app.suomoto.law/api/health` through Cloudflare's edge.
+
+In order, with the platform serving throughout the first part:
+
+1. Checks (Node 22.19 or newer, `cloudflared`, the tunnel token, at least 2 GB free on `/opt`, no env file in the release), the env file's defaults and missing names.
+2. `npm ci` and `npm run build` in `/opt/aqd-teach-agent.next` as `aqd-teach`, with `HOME` and npm's cache in `/var/lib/aqd-teach-agent` and a 2 GB Node heap. The build gets no env file: nothing secret belongs in a build, and the route handlers read their configuration at run time.
+3. `npm run platform:migrate` with the env file loaded. Migrations are forward-only and additive, so the running release keeps working on the migrated schema; a rollback does not undo them.
+4. The swap: the worker (which finishes running jobs for up to 60 s) and the bot stop while the app still serves; then the app stops, three renames put the new tree in place, the release's units are installed, and the app, worker and bot start. The tunnel restarts last. The app is unreachable only for the renames and its start, typically 10 to 20 seconds; mail that arrives then is temp-failed by the Email Worker and retried by the sender, and WhatsApp messages wait on WhatsApp's side until the bot reconnects.
+5. The health check: up to 90 s for `/api/health` (it answers, as booleans, which provider keys are configured). Then the state of each unit and how often it restarted.
+
+Deploying the commit that is already running replaces its tree and keeps the real previous release as the rollback target. Running `install.sh` again after a failure is safe: a failure before the swap left the running release untouched, and a failure inside the swap is completed or undone on the next run.
+
+## Rollback
+
+- **Automatic.** When the new release's app does not answer `/api/health` within 90 s, `install.sh` prints the app's last log lines, swaps the previous release back (tree and units), restarts it, and exits 1. The failed release is kept in `/opt/aqd-teach-agent.prev` for a look.
+- **By hand.** `deploy/vm/ops.sh rollback` swaps `/opt/aqd-teach-agent` and `/opt/aqd-teach-agent.prev`, with the units each release was deployed with, and restarts. Run it again to swap back. It needs one finished deploy (it uses `/usr/local/sbin/aqd-teach-install`).
+- **To the hand-deployed version.** Its own units come back exactly: the app reads its old `.env`, the bot `/etc/aqd-teach-whatsapp.env`, the tunnel is the quick tunnel again (so `app.suomoto.law` stops answering and the public address is a new `trycloudflare.com` one), and the worker unit is removed. Use it only to get going again, then deploy a fixed release.
+- **Never rolled back:** the database schema (migrations are forward-only), `/etc/aqd-teach-agent.env`, and the data in `/var/lib/aqd-teach-agent`.
+
+## Logs and traces
+
+The units log to journald under their own identifiers (`aqd-teach-agent`, `aqd-platform-worker`, `aqd-teach-whatsapp`, `aqd-teach-tunnel`). Nothing leaves the VM; read them over SSH:
+
+```sh
+deploy/vm/ops.sh logs                          # all four units, last 30 minutes
+deploy/vm/ops.sh logs worker --since 2h        # one unit: app, worker, whatsapp or tunnel
+deploy/vm/ops.sh logs worker -f                # follow (Ctrl-C to stop)
+deploy/vm/ops.sh logs --trace <id> --since 1d  # only lines with that id, from every unit
+deploy/vm/ops.sh logs --short                  # with time and unit on each line
+deploy/vm/ops.sh ops trace <id>                # npm run platform:ops -- trace <id> on the VM
+deploy/vm/ops.sh install-log                   # the last deploy's or rollback's output
+```
+
+- The worker writes one JSON line per event (`{"ts":…,"level":…,"event":…}` with ids such as `attemptId`, never mail content) and a `health queued=… oldest_queued_age=… unknown_effects=… failed_jobs_24h=… in_flight=…` line every minute, with `ALERT:` when something is over target.
+- When the deployed release has `npm run platform:ops` (the operations branch: `AQD_LOG_FORMAT=json` structured logs, `AQD_OPS_TOKEN`, `GET /api/ops/*`), `ops.sh logs` pipes the plain lines through `platform:ops logs` to make them readable (`--raw` skips that), `ops.sh status` adds `platform:ops status`, and `ops.sh ops <args>` runs it (`status`, `trace <id>`, `agents`, `agent <id>`, `jobs`, `logs …`). A release without it gets a note and the closest answer from systemd and the logs (`ops trace <id>` becomes a seven-day search of every unit's log for the id).
+- The database, read-only unless asked: `deploy/vm/ops.sh psql -c "select kind, status, count(*) from jobs group by 1, 2 order by 1, 2"`; `ops.sh psql` alone opens a terminal; `--write` before `-c` allows a change.
+- The measurements (decision latency, review rate, sends, model failures and cost, alerts): `deploy/vm/ops.sh report --days 7` runs `npm run platform:report` on the VM.
+
+Locally the same lines are the output of `npm run dev` and `npm run platform:worker`.
+
+## Secrets
+
+- **Where they live.** Only in `/etc/aqd-teach-agent.env` (0640 `root:aqd-teach`, read by the three app units) and `/etc/aqd-teach-tunnel.env` (0600 `root`, read by systemd for the tunnel before it drops to a dynamic user). Never in git: `deploy.sh` ships `git archive` of a commit, which holds tracked files only, and both `deploy.sh` and `install.sh` refuse a release that contains an env file. The build runs without the env file.
+- **Setting and reading.** `ops.sh set-env NAME` reads the value from stdin (hidden when typed), checks it locally, and sends it inside the script on SSH's stdin as a here-document: it is on no command line on either machine and in no file but the env file. Values are plain (letters, digits and `. _ ~ + / = : @ % , ? & ! * -`); generate secrets with `openssl rand -hex 32`. `ops.sh unset-env NAME` removes one; `ops.sh env-keys` lists names (and which are empty or missing), never values. A change takes effect when the units restart (`ops.sh restart all`).
+- **Nothing prints values.** `install.sh` and `ops.sh` print names only; the install log holds npm and build output and names. The app's own logs never carry secrets (see "Conventions" in ARCHITECTURE.md).
+- **The mail secrets are shared with the Email Worker.** `AQD_EMAIL_INGRESS_SECRET` equals the Worker's `INGRESS_SECRET` and `AQD_EMAIL_SEND_SECRET` its `SEND_SECRET`. To rotate one, set the new value on both sides with a new key id (`*_KEY_ID`), the Worker side with `wrangler secret put` (manual, see PILOT_RUNBOOK.md).
+- **Old copies.** The hand deploy's `.env` stays inside the hand-deployed tree until the second deploy removes that tree from `.prev`; `/opt/aqd-teach-agent.pre-*/.env` go with `ops.sh cleanup --yes`; `/etc/aqd-teach-whatsapp.env` stays for a rollback to the hand-deployed version (remove it by hand when that is no longer wanted).
+
+## The Email Worker
+
+The Worker (`workers/email-ingress`) receives the agent address's mail and POSTs it, signed, to `INGRESS_URL`. On this VM that is `https://app.suomoto.law/api/platform/ingress/email`, which stays fixed across deploys and restarts (the named tunnel's hostname, unlike a quick tunnel's). The Worker is deployed by hand with `wrangler` from the operator's machine (PILOT_RUNBOOK.md, "Run it"); `deploy.sh` never touches it. When the app is down (a deploy's swap, a crash), the Worker gets an error and asks the sender's server to retry, so no mail is lost.
+
+The tunnel publishes the whole app at `app.suomoto.law` (the dashboard and owner APIs behind sign-in), with `/api/internal/*` answered 404 at the edge. Limiting it to the ingress path, as PILOT_RUNBOOK.md suggests for anything beyond a demo, is a Cloudflare-side change to the tunnel's ingress rules.
+
+## Troubleshooting
+
+| Symptom | Look at | Usually |
+| --- | --- | --- |
+| `deploy.sh` or `ops.sh` cannot connect | `gcloud compute ssh aqd-teach-agent --zone asia-south1-a --project suomotu` | The operator's IP changed: update the SSH firewall rule's source range. Pass `--project suomotu` (the default gcloud project is another one). |
+| "another install or rollback is running" | `ops.sh install-log` | A deploy whose SSH connection dropped is still running; wait for it. |
+| The deploy failed before the swap | `ops.sh install-log` | `npm ci` (network, lockfile) or `next build` (types, memory: the swapfile, `BUILD_HEAP_MB` in `install.sh`). The running release was never touched; fix and deploy again. |
+| "only N MB free on /opt" | `ops.sh status`, `ops.sh cleanup` | Old `/opt/aqd-teach-agent.pre-*` trees; `cleanup --yes`. journald can be trimmed with `sudo journalctl --vacuum-size=500M`. |
+| Rolled back automatically | the app's lines in the install log, `ops.sh logs app --since 15m` | A crash at start (a missing module, a bad env value such as an `AQD_DEFAULT_TIMEZONE` that is not a zone). The failed tree is in `.prev`. |
+| `aqd-platform-worker` restarting, or "enabled but not started" | `ops.sh logs worker` | `AQD_AGENT_EMAIL_ADDRESS` or `AQD_PLATFORM_DATABASE_URL` missing, `AQD_MAIL_TRANSPORT` misspelt, a send secret under 32 bytes. Errors name the variable, never its value. |
+| WhatsApp silent | `ops.sh logs whatsapp` | "authentication ended": pair again deliberately (the QR image is `$AQD_RUNS_DIR/.whatsapp/qr.png`). "temporarily unavailable": the app is down, or `AQD_WHATSAPP_RPC_TOKEN` is missing or shorter than 32 characters (the RPC answers 404 to a wrong token). |
+| Public address answers 502 or 1033 | `ops.sh logs tunnel`, `ops.sh status` | 502: the app is down. 1033 or no connections: the tunnel is down or its token is wrong (`ops.sh set-env TUNNEL_TOKEN`, then `ops.sh restart tunnel`). A 404 on `/api/internal/*` is the edge rule, as intended. |
+| Mail sent to the agent address never shows up | `ops.sh logs app --since 1h` | "Platform email ingress refused a request: …" means the signature or key id differs from the Worker's; "misconfigured" names a missing variable. Nothing at all: the Worker's `INGRESS_URL`. |
+| No mail goes out | `ops.sh status`, `ops.sh logs worker` | `AQD_MAIL_TRANSPORT` unset (the fake transport), `AQD_OUTBOUND_DISABLED=1`, or the dashboard's outbound stop. Sends in `unknown` need an operator (PILOT_RUNBOOK.md, "Incidents"). |
+| `psql` or migrations: "Peer authentication failed" | `/etc/postgresql/15/main/pg_hba.conf` | Local connections need `peer` for the role `aqd-teach`, which matches the system user. |
+| `NOTE: …service.d overrides parts of …` | `systemctl cat <unit>` on the VM | A drop-in from the hand deploy or an operator; it is left in place and wins over the shipped unit. Remove it if it is stale. |
+
+## Running it locally
+
+`docker start aqd-platform-pg` (PostgreSQL on port 55432), `npm run platform:migrate`, `npm run dev`, `npm run platform:worker`; tests with `AQD_TEST_PLATFORM_DB_URL=postgresql://postgres:aqd@127.0.0.1:55432/aqd_platform npm test`. The Claude project skill `.claude/skills/aqd-platform-ops/SKILL.md` walks through running, deploying, reading logs and traces, and the live end-to-end checks.
