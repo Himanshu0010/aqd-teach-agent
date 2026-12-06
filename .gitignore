@@ -16,3 +16,8 @@ next-env.d.ts
 
 .DS_Store
 npm-debug.log*
+
+# Claude Code: local worktrees, session logs and local settings stay untracked; project skills (.claude/skills/) are committed
+/.claude/worktrees/
+/.claude/*.jsonl
+/.claude/settings.local.json

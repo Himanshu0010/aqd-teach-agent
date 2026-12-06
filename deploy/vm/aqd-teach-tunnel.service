@@ -1,0 +1,26 @@
+# The public entry: a named Cloudflare tunnel, configured remotely in Cloudflare (the public hostname goes to
+# http://127.0.0.1:4310 and /api/internal/* is answered 404 at the edge). The token is TUNNEL_TOKEN=... in
+# /etc/aqd-teach-tunnel.env (root, 0600), which systemd reads before it drops to the dynamic user; cloudflared takes it
+# from the environment. Installed by deploy/vm/install.sh; replaces the old quick tunnel (--url).
+[Unit]
+Description=aqd-teach-agent: named Cloudflare tunnel
+After=network-online.target aqd-teach-agent.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+DynamicUser=true
+EnvironmentFile=/etc/aqd-teach-tunnel.env
+ExecStart=/usr/local/bin/cloudflared tunnel --no-autoupdate run
+Restart=always
+RestartSec=10
+TimeoutStopSec=30
+SyslogIdentifier=aqd-teach-tunnel
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+
+[Install]
+WantedBy=multi-user.target
