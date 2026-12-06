@@ -45,7 +45,7 @@ const provider = fauxProvider({ provider: "faux", models: [{ id: "test" }] });
 setProvider(provider.provider);
 
 let modelCalls = 0;
-const seen: { ownerContext?: string }[] = [];
+const seen: { ownerContext?: string; memoryReview?: unknown }[] = [];
 const answersAsModel = (text: string) =>
   provider.setResponses([
     (context) => {
@@ -60,12 +60,12 @@ const modelNotExpected = () => {
   provider.setResponses([() => (modelCalls++, fauxAssistantMessage("The model should not have been asked."))]);
 };
 
-async function respond(phone: string, message: string): Promise<{ kind: string; text: string }> {
+async function respond(phone: string, message: string, extra: Record<string, unknown> = {}): Promise<{ kind: string; text: string }> {
   const response = await POST(
     new Request("http://127.0.0.1:4310/api/internal/whatsapp", {
       method: "POST",
       headers: { host: "127.0.0.1:4310", authorization: `Bearer ${process.env.AQD_WHATSAPP_RPC_TOKEN}` },
-      body: JSON.stringify({ op: "respond", phone, context: { message, history: [] } }),
+      body: JSON.stringify({ op: "respond", phone, context: { message, history: [], ...extra } }),
     }),
   );
   const body = (await response.json()) as { result: { kind: string; text: string } };
@@ -176,6 +176,27 @@ test("a message that is not a command goes to the model and is queued for the me
       assert.equal(modelCalls, 3);
       assert.equal(await reviews(pool), 2, "nothing queued while the review is off");
       assert.equal((await turnsOf(pool, mine.id)).length, 3, "but the message is kept");
+    } finally {
+      delete process.env.AQD_MEMORY_REVIEW;
+    }
+  });
+});
+
+test("the chat model is told that a message is reviewed for memory exactly when it is queued for the review, and a caller cannot say so", { skip }, async () => {
+  await withPlatform(async (pool) => {
+    const ask = "Please remember that I prefer short replies.";
+    answersAsModel("What you said is reviewed after this message and may be remembered. Send MEMORY to check.");
+    await respond(first, ask);
+    assert.equal(await reviews(pool), 1, "the message is queued for the review");
+    assert.equal(seen.at(-1)!.memoryReview, true, "and the model is told so, so it neither promises nor denies it");
+
+    process.env.AQD_MEMORY_REVIEW = "0";
+    try {
+      answersAsModel("Nothing from this chat is reviewed right now.");
+      // Whatever the caller sends under that name is not what the backend knows.
+      await respond(first, ask, { memoryReview: true });
+      assert.equal(await reviews(pool), 1, "nothing queued while the review is off");
+      assert.equal(seen.at(-1)!.memoryReview, undefined, "and the model is not told it will be reviewed");
     } finally {
       delete process.env.AQD_MEMORY_REVIEW;
     }

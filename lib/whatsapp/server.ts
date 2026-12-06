@@ -5,6 +5,7 @@ import { findUserByPhone, listWhatsAppPhones } from "../auth";
 import { BrowserProfileError } from "../browser-profile";
 import { isOwner } from "../ownership";
 import type { PersonalAgent } from "../platform/agents";
+import { memoryReviewEnabled } from "../platform/config";
 import { getPlatformPool, isPlatformConfigured, type Queryable } from "../platform/db";
 import { findOwnerCommand, loggedReply } from "../platform/owner/commands";
 import { ownerContext, renderOwnerContext } from "../platform/owner/context";
@@ -133,6 +134,19 @@ async function ownerBlock(side: OwnerSide): Promise<string | undefined> {
   } catch (error) {
     console.warn(`WhatsApp could not read what the agent knows about the owner: ${describeError(error)}.`);
     return undefined;
+  }
+}
+
+/**
+ * Whether the memory review reads this message after the turn: it was kept as the owner's turn (`recordOwnerTurnSafely` queues the review
+ * of a `message` turn) and the review is on. The chat model is told, so that it neither promises nor denies that what was said is remembered.
+ */
+function reviewedAfterTurn(turn: OwnerTurn | null): boolean {
+  if (turn === null) return false;
+  try {
+    return memoryReviewEnabled();
+  } catch {
+    return false;
   }
 }
 
@@ -296,10 +310,16 @@ export const whatsappServer: WhatsAppBackend = {
     ]);
     const owned = (await Promise.all(summaries.filter(({ error }) => !error).map(({ id }) => ownSkill(owner, id)))).filter((detail) => detail !== undefined).map(skillView);
     const catalog = [...owned, ...email];
-    // `owner` and `localTime` are filled here and only here: whatever the caller sent under those names is not what the agent knows about this person.
+    // `owner`, `localTime` and `memoryReview` are filled here and only here: whatever the caller sent under those names is not what the agent knows about this person.
     // `historySince` is for this check alone, and is not part of what the model reads.
-    const { owner: _sent, localTime: _clock, historySince: _since, ...asked } = context;
-    const proposed = await respondToWhatsApp({ ...asked, history: historyAfterForget(context, forgotAt), ...(known === undefined ? {} : { owner: known }), ...(localTime === undefined ? {} : { localTime }) }, catalog);
+    const { owner: _sent, localTime: _clock, memoryReview: _review, historySince: _since, ...asked } = context;
+    const proposed = await respondToWhatsApp({
+      ...asked,
+      history: historyAfterForget(context, forgotAt),
+      ...(known === undefined ? {} : { owner: known }),
+      ...(localTime === undefined ? {} : { localTime }),
+      ...(reviewedAfterTurn(turn) ? { memoryReview: true } : {}),
+    }, catalog);
     // A reminder the model proposed is made (or refused) here, and the bot only ever sees the reply.
     const decision = proposed.kind === "remind" ? await setReminder(side, turn, proposed, { phone, startedAt, message: context.message }) : proposed;
     if (side && turn) await setTurnReply(side.db, side.agent.id, turn.id, renderedReply(decision, catalog));

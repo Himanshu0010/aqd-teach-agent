@@ -79,6 +79,11 @@ export type ChatContext = {
    * a reminder time. The backend fills it, from their zone; the chat model reads it as data.
    */
   localTime?: string;
+  /**
+   * True when this message was kept as the owner's turn and queued for the memory review (`afterOwnerTurn`), so the chat model can say that
+   * what they said may be remembered, without promising or denying it. The backend fills it; absent, nothing from this chat is reviewed.
+   */
+  memoryReview?: boolean;
   pending?: { skillId?: string; request: string; inputs: Record<string, string> };
   run?: {
     title: string;
