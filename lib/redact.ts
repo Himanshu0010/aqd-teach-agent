@@ -156,15 +156,37 @@ export function safeString(text: string): string {
 
 const SAFE_NAME = /^[A-Za-z0-9_.$-]{1,60}$/;
 const SAFE_CODE = /^[A-Za-z0-9_.-]{1,40}$/;
-const IDENTIFIER = /^[A-Za-z0-9_.:/-]{0,64}$/;
+/**
+ * A quoted name a message may keep: a SQL identifier in snake_case or a dotted name (`trace_id`, `jobs_kind_ref_id_key`,
+ * `public.jobs`), at most 63 characters, with an `_` or a `.` and a letter in every part. A single word (`hunter2`), a number
+ * (`483920`) or anything with other characters is not kept: a one-word password or a six-digit code looks exactly like a short name.
+ */
+const IDENTIFIER = /^(?=.{1,63}$)[a-z_]*[a-z][a-z0-9_]*(?:[._][a-z0-9_]*[a-z][a-z0-9_]*)+$/;
+const QUOTES = /["'`‘’“”]/g;
 
 export type SerializedError = { name: string; code?: string | number; message?: string };
 
 /**
+ * A message with what it quotes taken out. A message that quotes exactly one thing keeps it when it is a SQL identifier
+ * (`column "trace_id" does not exist`). Anything else, from the first quote character to the last, becomes `"…"`: quotes cannot be
+ * paired reliably (a value that itself contains a quote would leave its middle outside every pair), so everything between the
+ * outermost ones is treated as quoted.
+ */
+function scrubQuoted(message: string): string {
+  const marks = [...message.matchAll(QUOTES)];
+  if (marks.length < 2) return message;
+  const first = marks[0]!.index;
+  const last = marks[marks.length - 1]!.index;
+  if (marks.length === 2 && marks[0]![0] === marks[1]![0] && IDENTIFIER.test(message.slice(first + 1, last))) return message;
+  return `${message.slice(0, first)}"…"${message.slice(last + 1)}`;
+}
+
+/**
  * An error as a log line may carry it: its class name, its code when that looks like a code (a SQLSTATE, `ECONNRESET`, a
- * `GmailConnectionError` code), and its message only when, masked and with any quoted text that is not an identifier replaced by
- * `"…"`, it is one line of at most 200 characters. A message can quote the value that failed (a database error quotes the input,
- * a validation error the string it refused), which can be mail; a long or multi-line message is left out entirely.
+ * `GmailConnectionError` code), and its message only when, masked and with what it quotes taken out (see scrubQuoted), it is one
+ * line of at most 200 characters. A message can quote the value that failed (a database error quotes the input, a validation error
+ * the string it refused, JSON.parse the text it could not read), which can be mail; a long or multi-line message is left out entirely.
+ * The hot paths log `errorFields` (class and code only) instead; this is the floor for an Error that reaches the sink some other way.
  */
 export function serializeError(error: unknown): SerializedError {
   const source = error as { name?: unknown; code?: unknown; message?: unknown };
@@ -172,10 +194,7 @@ export function serializeError(error: unknown): SerializedError {
   const out: SerializedError = { name };
   if ((typeof source.code === "string" && SAFE_CODE.test(source.code)) || (typeof source.code === "number" && Number.isFinite(source.code))) out.code = source.code;
   if (typeof source.message === "string" && source.message !== "") {
-    const message = maskContacts(source.message.slice(0, MAX_SCAN)).replace(/"([^"]*)"|'([^']*)'/g, (quoted, double?: string, single?: string) => {
-      const inner = double ?? single ?? "";
-      return IDENTIFIER.test(inner) ? quoted : double !== undefined ? '"…"' : "'…'";
-    });
+    const message = scrubQuoted(maskContacts(source.message.slice(0, MAX_SCAN)));
     if (message.length <= MAX_ERROR_MESSAGE && !/[\r\n]/.test(message)) out.message = message;
   }
   return out;

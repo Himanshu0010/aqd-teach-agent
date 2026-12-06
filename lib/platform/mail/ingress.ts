@@ -7,8 +7,10 @@
 // request that fails one of the first three is refused and nothing is stored. Everything that gets past them is recorded
 // (even mail nobody owns), so a retry of the same delivery is a no-op and the Worker can be told 200 after the commit.
 //
-// Each step logs one line under the request's trace (docs/platform/ARCHITECTURE.md, "Logs and traces"): `mail.ingress.verified`
-// or `mail.ingress.signature_rejected` (a reason code), `mail.ingress.malformed`, `mail.ingress.routed` (the binding, agent, skill,
+// Each step logs one line under the request's trace (docs/platform/ARCHITECTURE.md, "Logs and traces"): `mail.ingress.received` (the
+// body's size and the key id), then `mail.ingress.verified` or `mail.ingress.signature_rejected` (a reason code). A rejected request's
+// lines stay under the request's own trace; for a good signature the caller may switch to the trace the Email Worker named
+// (`verified`), and every line from `received` on is logged under it: `mail.ingress.malformed`, `mail.ingress.routed` (the binding, agent, skill,
 // version and mode it matched, or why it matched none), `mail.ingress.stored` (the event id and status) and the `job.enqueued` of
 // its `mail.decide` job. Ids, counts, sizes and codes only: never an address, a subject, a header or the text.
 import * as v from "valibot";
@@ -21,7 +23,7 @@ import { sha256Hex } from "../digest";
 import { enqueueJob } from "../jobs";
 import { carriesEnrollmentCode } from "./enrollment-capture";
 import { parseMime } from "./mime";
-import { verifyRequest, type VerifyFailure, type VerifyResult } from "./signing";
+import { SIGNING_HEADERS, verifyRequest, type VerifyFailure, type VerifyResult } from "./signing";
 import { authenticationIsInconclusive, contentHash, deliveryKey, sourceCandidates, type SourceOptions } from "./source";
 
 /** The path the Email Worker posts to; the signature covers it. */
@@ -81,24 +83,53 @@ export type AdmitOptions = {
   sharedAddress?: string;
 };
 
+export type AdmitInboundOptions = AdmitOptions & {
+  /**
+   * Runs everything that follows a good signature (its log lines included). The ingress route passes `note.adoptTrace`, so the trace
+   * id the request names is believed only once the request is known to come from the Email Worker: until then it is an outsider's.
+   */
+  verified?: <T>(fn: () => Promise<T>) => Promise<T>;
+};
+
 /**
  * Verifies the signature of an ingress request, then admits the message it carries. Throws IngressNotConfiguredError
  * when the credentials or the shared address are not set, and lets database errors through, both of which the caller
  * must answer with a temporary failure so the Worker retries.
  */
-export async function admitInbound(db: Queryable, request: IngressRequest, options: AdmitOptions = {}): Promise<IngressOutcome> {
+export async function admitInbound(db: Queryable, request: IngressRequest, options: AdmitInboundOptions = {}): Promise<IngressOutcome> {
   const verdict = await verifyIngress(request);
+  const bytes = Buffer.byteLength(request.rawBody);
   if (!verdict.ok) {
+    // The key id it claims, when it has the shape of one: logged although the signature says it is not ours, to tell a stale key from noise.
+    log.info("mail.ingress.received", { bytes, keyId: claimedKeyId(request.headers) });
     log.warn("mail.ingress.signature_rejected", { reason: verdict.reason });
     return verdict.reason === "too_large" ? { ok: false, error: "too_large" } : { ok: false, error: "unauthorized", reason: verdict.reason };
   }
-  log.info("mail.ingress.verified", { keyId: verdict.keyId });
-  const parsed = parseIngressBody(request.rawBody);
-  if (!parsed.ok) {
-    log.warn("mail.ingress.malformed", { reason: parsed.reason });
-    return { ok: false, error: "malformed", reason: parsed.reason };
+  const { verified = (fn) => fn(), ...admitOptions } = options;
+  return verified(async (): Promise<IngressOutcome> => {
+    log.info("mail.ingress.received", { bytes, keyId: verdict.keyId });
+    log.info("mail.ingress.verified", { keyId: verdict.keyId });
+    const parsed = parseIngressBody(request.rawBody);
+    if (!parsed.ok) {
+      log.warn("mail.ingress.malformed", { reason: parsed.reason });
+      return { ok: false, error: "malformed", reason: parsed.reason };
+    }
+    return admit(db, parsed.body, admitOptions);
+  });
+}
+
+const KEY_ID = /^[A-Za-z0-9_.-]{1,64}$/;
+
+/** The key id a request claims in its signing header, when it has the shape of one; null otherwise. */
+export function claimedKeyId(headers: IngressRequest["headers"]): string | null {
+  let value: string | null | undefined;
+  if (typeof Headers !== "undefined" && headers instanceof Headers) value = headers.get(SIGNING_HEADERS.keyId);
+  else {
+    const bag = headers as Readonly<Record<string, string>>;
+    const name = Object.keys(bag).find((key) => key.toLowerCase() === SIGNING_HEADERS.keyId.toLowerCase());
+    value = name === undefined ? undefined : bag[name];
   }
-  return admit(db, parsed.body, options);
+  return typeof value === "string" && KEY_ID.test(value) ? value : null;
 }
 
 /** Checks the HMAC signature, key id, timestamp window, and size of a request. Run this before parsing the body. */

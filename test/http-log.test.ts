@@ -49,14 +49,81 @@ test("a request is one http.request line with the route template, the path witho
   assert.ok(!logs.lines.join("\n").includes("CANARY"), "the query string is never logged");
 });
 
-test("our own processes' calls adopt a valid trace header; an invalid one is replaced", async () => {
+test("a request runs under a new trace until its route adopts the header's, once the caller authenticated; an invalid header is never adopted", async () => {
   const logs = captureLogs();
   const sent = newTraceId();
-  const adopted = await logs.run(() => withRequestLog(new Request("http://127.0.0.1:4310/api/internal/whatsapp", { method: "POST", headers: { [TRACE_HEADER]: sent } }), () => new Response(null, { status: 204 }), { trace: "header" }));
-  assert.equal(adopted.headers.get(TRACE_HEADER), sent);
-  const replaced = await logs.run(() => withRequestLog(new Request("http://127.0.0.1:4310/x", { headers: { [TRACE_HEADER]: "not a trace; drop table" } }), () => new Response(null, { status: 204 }), { trace: "header" }));
+  const before: (string | null)[] = [];
+  const adopted = await logs.run(() =>
+    withRequestLog(new Request("http://127.0.0.1:4310/api/internal/whatsapp", { method: "POST", headers: { [TRACE_HEADER]: sent } }), (note) => {
+      before.push(currentTraceId());
+      log.info("before.auth", {});
+      return note.adoptTrace(() => {
+        log.info("after.auth", {});
+        return new Response(null, { status: 204 });
+      });
+    }),
+  );
+  assert.equal(adopted.headers.get(TRACE_HEADER), sent, "the answer names the adopted trace");
+  assert.notEqual(before[0], sent, "until the route adopts it, the request is under a trace of its own");
+  assert.deepEqual(logs.records.map((record) => [record.event, record.traceId]), [["before.auth", before[0]], ["after.auth", sent], ["http.request", sent]]);
+
+  const invalid = captureLogs();
+  const replaced = await invalid.run(() => withRequestLog(new Request("http://127.0.0.1:4310/x", { headers: { [TRACE_HEADER]: "not a trace; drop table" } }), (note) => note.adoptTrace(() => new Response(null, { status: 204 }))));
   assert.match(replaced.headers.get(TRACE_HEADER) ?? "", /^[0-9a-f]{32}$/);
-  assert.deepEqual(logs.records.map((record) => record.traceId), [sent, replaced.headers.get(TRACE_HEADER)]);
+  assert.deepEqual(invalid.records.map((record) => record.traceId), [replaced.headers.get(TRACE_HEADER)]);
+});
+
+test("a route that never adopts (a refused caller) keeps its own trace, whatever trace the request names", async () => {
+  const logs = captureLogs();
+  const victim = newTraceId();
+  const refused = await logs.run(() =>
+    withRequestLog(new Request("http://127.0.0.1:4310/api/internal/whatsapp", { method: "POST", headers: { [TRACE_HEADER]: victim } }), () => {
+      log.warn("refused.caller", {});
+      return Response.json({ error: "Not found." }, { status: 404 });
+    }),
+  );
+  assert.notEqual(refused.headers.get(TRACE_HEADER), victim);
+  assert.ok(logs.records.length === 2 && logs.records.every((record) => record.traceId !== victim), "no line carries the trace an outsider named");
+});
+
+test("a recurring failure's line is debug even for a 5xx; a thrown error carries the request's trace for onRequestError, which never reads the header", async () => {
+  const logs = captureLogs({ level: "debug" });
+  await logs.run(() => withRequestLog(new Request("http://localhost:4310/api/x"), (note) => (note.recurring(), new Response(null, { status: 503 }))));
+  assert.deepEqual(logs.records.map((record) => [record.severity, record.status]), [["DEBUG", 503]]);
+
+  const { onRequestError } = await import("../instrumentation");
+  const previous = process.env.NEXT_RUNTIME;
+  process.env.NEXT_RUNTIME = "nodejs";
+  try {
+    const victim = newTraceId();
+    let thrown: unknown;
+    let response: Response | undefined;
+    const failing = captureLogs();
+    await failing.run(async () => {
+      try {
+        response = await withRequestLog(new Request("http://localhost:4310/api/y", { headers: { [TRACE_HEADER]: victim } }), () => {
+          throw Object.assign(new Error('invalid input syntax for type uuid: "CANARY-483920"'), { code: "22P02" });
+        });
+      } catch (error) {
+        thrown = error;
+      }
+      const context = { routerKind: "App Router", routePath: "/api/y", routeType: "route", renderSource: undefined, revalidateReason: undefined } as const;
+      await onRequestError(thrown, { path: "/api/y?q=owner+words", method: "GET", headers: { [TRACE_HEADER]: victim } }, context as never);
+      // A page's error: no wrapped route marked it, so no trace at all, and never the header's.
+      await onRequestError(new Error("page failed"), { path: "/", method: "GET", headers: { [TRACE_HEADER]: victim } }, { ...context, routePath: "/", routeType: "render" } as never);
+    });
+    assert.equal(response, undefined);
+    const request = failing.named("http.request")[0]!;
+    const [routeFailure, pageFailure] = failing.named("http.request_failed");
+    assert.equal(routeFailure!.traceId, request.traceId, "onRequestError names the trace the request ran under");
+    assert.notEqual(routeFailure!.traceId, victim);
+    assert.equal(pageFailure!.traceId, undefined, "a page's error names no trace");
+    assert.deepEqual([routeFailure!.errorName, routeFailure!.errorCode, routeFailure!.path, routeFailure!.error], ["Error", "22P02", "/api/y", undefined]);
+    assert.ok(!failing.lines.join("\n").includes("CANARY") && !failing.lines.join("\n").includes(victim), "neither the message nor the named trace is logged");
+  } finally {
+    if (previous === undefined) delete process.env.NEXT_RUNTIME;
+    else process.env.NEXT_RUNTIME = previous;
+  }
 });
 
 test("a quiet route's success is debug, its failure is not; a 5xx is an error; a throw is logged as 500 and goes on to Next", async () => {

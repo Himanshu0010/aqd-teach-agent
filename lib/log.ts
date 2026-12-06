@@ -91,6 +91,31 @@ export function errorFields(error: unknown): { errorName: string; errorCode?: st
   return code === undefined ? { errorName: name } : { errorName: name, errorCode: code };
 }
 
+/** A configuration error's message: it starts with the variable it is about (`AQD_X is not set`, `AQD_X must be ...`). */
+const CONFIG_MESSAGE = /^([A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+) (is not set|must|and)\b/;
+
+/**
+ * `errorFields`, plus what an operator needs when the error is a setting they got wrong: the `variable` it names and whether it was
+ * `not_set` or `invalid` (`problem`), never its value. For the failures nothing else describes (the worker's start and shutdown, an
+ * error a route or page let escape to Next), whose raw message could otherwise quote whatever failed. A message is read as a
+ * configuration error only when it starts with the variable, which the platform's own (lib/platform/config.ts) always do and a
+ * database or validation error never does.
+ */
+export function configErrorFields(error: unknown): { errorName: string; errorCode?: string | number; variable?: string; problem?: "not_set" | "invalid" } {
+  const fields: ReturnType<typeof configErrorFields> = errorFields(error);
+  try {
+    const message = (error as { message?: unknown } | null)?.message;
+    const match = typeof message === "string" ? CONFIG_MESSAGE.exec(message) : null;
+    if (match !== null && match[1]!.length <= 64) {
+      fields.variable = match[1]!;
+      fields.problem = match[2] === "is not set" ? "not_set" : "invalid";
+    }
+  } catch {
+    // An error whose message cannot be read is described by its class and code alone.
+  }
+  return fields;
+}
+
 /** A new trace id: 32 hex characters (the shape of a W3C and Cloud Trace trace id). */
 export function newTraceId(): string {
   return randomBytes(16).toString("hex");
@@ -137,6 +162,25 @@ export function withLogContext<T>(fields: LogFields, fn: () => T): T {
       merged[key] = value;
     }
     store = { ...parent, fields: Object.freeze(merged) };
+  } catch {
+    return fn();
+  }
+  return state().storage.run(store, fn);
+}
+
+/**
+ * Runs `fn` (sync or async) with no log context fields: no trace, job or agent. For work that belongs to nobody's request even
+ * though it was started from inside one: a background loop a message happened to wake (the WhatsApp bot's run polling and notice
+ * claims), or an event an object emits in the context it was created in (pg reports a dropped pooled connection in the context of
+ * whichever job first opened it, possibly hours earlier). What `fn` starts, timers included, inherits the empty context. A test's
+ * capture and level stay, so the lines are still the test's to read. Returns what `fn` returns.
+ */
+export function withoutLogContext<T>(fn: () => T): T {
+  let store: Store;
+  try {
+    const parent = state().storage.getStore();
+    if (parent === undefined) return fn();
+    store = { ...parent, fields: EMPTY };
   } catch {
     return fn();
   }

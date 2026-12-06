@@ -198,3 +198,52 @@ test("a notice is claimed, sent and acknowledged under its own trace, on the bot
     for (const secret of ["NOTICE-CANARY", "invoices were forwarded", PHONE, "2025550100"]) assert.ok(!everything.includes(secret), `${secret} is not logged`);
   });
 });
+
+/** A call to the RPC route as the bot makes it, with the trace header it sends. */
+function rpc(body: unknown, options: { token?: string; traceId?: string } = {}) {
+  const headers = new Headers({ host: "127.0.0.1:4310", "content-type": "application/json", authorization: `Bearer ${options.token ?? process.env.AQD_WHATSAPP_RPC_TOKEN}` });
+  if (options.traceId !== undefined) headers.set("x-aqd-trace-id", options.traceId);
+  return POST(new Request("http://127.0.0.1:4310/api/internal/whatsapp", { method: "POST", headers, body: JSON.stringify(body) }));
+}
+
+test("a call with a wrong token cannot choose its trace: it is refused under a new one, and only the bot's token adopts the header", async () => {
+  const victim = newTraceId();
+  const logs = captureLogs({ level: "debug" });
+  const refused = await logs.run(() => rpc({ op: "authorize", phone: PHONE }, { token: "x".repeat(44), traceId: victim }));
+  assert.equal(refused.status, 404);
+  assert.notEqual(refused.headers.get("x-aqd-trace-id"), victim, "the answer does not echo it");
+  assert.ok(logs.records.length > 0 && logs.records.every((record) => record.traceId !== victim), "no line carries the trace a refused caller named");
+
+  const botTrace = newTraceId();
+  const accepted = await logs.run(() => rpc({ op: "authorize", phone: PHONE }, { traceId: botTrace }));
+  assert.equal(accepted.status, 200);
+  assert.equal(accepted.headers.get("x-aqd-trace-id"), botTrace);
+  assert.equal(logs.named("http.request").at(-1)!.traceId, botTrace);
+});
+
+test("while the platform database is down, the bot's notice poll is logged once when it starts failing, then at debug, and once when it recovers", async () => {
+  const previous = process.env.AQD_PLATFORM_DATABASE_URL;
+  const logs = captureLogs({ level: "debug" });
+  try {
+    process.env.AQD_PLATFORM_DATABASE_URL = "postgresql://postgres:unused@127.0.0.1:1/none";
+    await closePlatformPool();
+    for (let poll = 0; poll < 3; poll++) assert.equal((await logs.run(() => rpc({ op: "claimNotices", limit: 10 }))).status, 503);
+  } finally {
+    await closePlatformPool();
+    if (previous === undefined) delete process.env.AQD_PLATFORM_DATABASE_URL;
+    else process.env.AQD_PLATFORM_DATABASE_URL = previous;
+  }
+  assert.deepEqual(logs.named("whatsapp.notice_claim_failed").map((line) => [line.severity, line.errorCode]), [["WARNING", "ECONNREFUSED"]], "the failure is logged when it begins");
+  assert.deepEqual(logs.named("whatsapp.rpc_failed"), [], "and not again by the route");
+  assert.deepEqual(logs.named("http.request").map((line) => [line.severity, line.status, line.reason]), [["ERROR", 503, "notice_claim_failed"], ["DEBUG", 503, "notice_claim_failed"], ["DEBUG", 503, "notice_claim_failed"]]);
+  const loud = logs.records.filter((record) => record.severity === "WARNING" || record.severity === "ERROR");
+  assert.equal(loud.length, 2, "one warning and one error for the whole outage so far, not three lines a poll");
+
+  if (skip) return;
+  await withPlatform(async () => {
+    const recovered = captureLogs({ level: "debug" });
+    assert.equal((await recovered.run(() => rpc({ op: "claimNotices", limit: 10 }))).status, 200);
+    assert.equal((await recovered.run(() => rpc({ op: "claimNotices", limit: 10 }))).status, 200);
+    assert.equal(recovered.named("whatsapp.notice_claim_recovered").length, 1, "the recovery is logged once");
+  });
+});

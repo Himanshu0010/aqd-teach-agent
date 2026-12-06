@@ -4,15 +4,14 @@
 // body, 413 for an oversize body, and 503 for anything that should make the Worker temp-fail so the sender retries
 // (platform not configured, missing credentials, database errors). No mail content is logged or returned.
 //
-// Logs (docs/platform/ARCHITECTURE.md, "Logs and traces"): `mail.ingress.received` (the body's size and the key id it claims),
-// then the library's verified / signature_rejected / malformed / routed / stored lines, `mail.ingress.failed` for a 503, and the
-// request's `http.request` line with the status and duration. All of them carry the request's trace.
+// Logs (docs/platform/ARCHITECTURE.md, "Logs and traces"): the library's received / verified / signature_rejected / malformed / routed
+// / stored lines (`mail.ingress.received` with the body's size and the key id), `mail.ingress.received` with outcome too_large for a body
+// over the limit, `mail.ingress.failed` for a 503, and the request's `http.request` line with the status and duration.
 import { withRequestLog, type RequestNote } from "@/lib/http-log";
 import { errorFields, log } from "@/lib/log";
 import { trustedListRelayDomains } from "@/lib/platform/config";
 import { getPlatformPool, isPlatformConfigured } from "@/lib/platform/db";
-import { admitInbound, InconclusiveAuthenticationError, IngressNotConfiguredError, MAX_INGRESS_BODY_BYTES } from "@/lib/platform/mail/ingress";
-import { SIGNING_HEADERS } from "@/lib/platform/mail/signing";
+import { admitInbound, claimedKeyId, InconclusiveAuthenticationError, IngressNotConfiguredError, MAX_INGRESS_BODY_BYTES } from "@/lib/platform/mail/ingress";
 import { readCapped } from "@/lib/read-body";
 
 export const runtime = "nodejs";
@@ -22,15 +21,14 @@ const HEADERS = { "cache-control": "no-store" };
 // find the message in the logs.
 const reply = (body: Record<string, unknown>, status: number) => Response.json(body, { status, headers: HEADERS });
 const unavailable = () => reply({ error: "unavailable" }, 503);
-/** The key id a request claims, when it has the shape of one: it is logged before the signature says whether it is ours. */
-const KEY_ID = /^[A-Za-z0-9_.-]{1,64}$/;
 
 /**
- * The request runs under one trace (the Worker's `x-aqd-trace-id` when it sends a valid one, otherwise a new one): the event, its
- * `mail.decide` job, and everything that job leads to carry it (docs/platform/ARCHITECTURE.md, "Logs and traces").
+ * The request runs under a new trace until its signature checks out; from then on, under the Email Worker's `x-aqd-trace-id` when it
+ * sends a valid one (`note.adoptTrace`), so the event, its `mail.decide` job and everything that job leads to carry the Worker's trace
+ * (docs/platform/ARCHITECTURE.md, "Logs and traces"). An unsigned request can never put a line into someone else's trace.
  */
 export function POST(req: Request) {
-  return withRequestLog(req, (note) => admit(req, note), { trace: "header" });
+  return withRequestLog(req, (note) => admit(req, note));
 }
 
 async function admit(req: Request, note: RequestNote) {
@@ -39,12 +37,10 @@ async function admit(req: Request, note: RequestNote) {
     return reply({ error: "not_configured" }, 503);
   }
   const rawBody = await readCapped(req, MAX_INGRESS_BODY_BYTES);
-  const claimedKey = req.headers.get(SIGNING_HEADERS.keyId) ?? "";
   if (rawBody === undefined) {
-    log.warn("mail.ingress.received", { outcome: "too_large", maxBytes: MAX_INGRESS_BODY_BYTES, keyId: KEY_ID.test(claimedKey) ? claimedKey : null });
+    log.warn("mail.ingress.received", { outcome: "too_large", maxBytes: MAX_INGRESS_BODY_BYTES, keyId: claimedKeyId(req.headers) });
     return reply({ error: "too_large" }, 413);
   }
-  log.info("mail.ingress.received", { bytes: Buffer.byteLength(rawBody), keyId: KEY_ID.test(claimedKey) ? claimedKey : null });
 
   // The relays whose signature is trusted to cover List-Id (AQD_TRUSTED_LIST_RELAY_DOMAINS). A bad value is an operator
   // mistake: the Worker temp-fails and the sender retries once it is fixed. The line names the variable, never its value.
@@ -60,7 +56,7 @@ async function admit(req: Request, note: RequestNote) {
     const outcome = await admitInbound(
       getPlatformPool(),
       { rawBody, headers: req.headers, method: req.method, pathname: new URL(req.url).pathname },
-      { source: { trustedRelayDomains } },
+      { source: { trustedRelayDomains }, verified: (fn) => note.adoptTrace(fn) },
     );
     if (outcome.ok) {
       note({ outcome: outcome.status, eventId: outcome.eventId });

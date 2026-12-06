@@ -251,6 +251,20 @@ async function startForMessage(owner: string, skillId: string, inputs: Record<st
   return start;
 }
 
+/**
+ * The bot's notice claim failed (the platform database is down, most often). `repeated` when the claim before it failed too: the bot
+ * polls every 30 s through an outage, and only the change is news, so the route logs a repeat at debug (lib/http-log.ts `recurring`).
+ */
+export class NoticeClaimFailedError extends Error {
+  override name = "NoticeClaimFailedError";
+  constructor(readonly repeated: boolean, options: { cause: unknown }) {
+    super("The notices could not be claimed.", options);
+  }
+}
+
+/** Whether the last notice claim failed. Its failures are logged when this changes (`whatsapp.notice_claim_failed`, `..._recovered`). */
+let noticeClaimFailing = false;
+
 export const whatsappServer: WhatsAppBackend = {
   authorize: async (phone) => !!(await findUserByPhone(phone)),
 
@@ -364,12 +378,18 @@ export const whatsappServer: WhatsAppBackend = {
 
   async claimNotices(limit) {
     if (!isPlatformConfigured()) return [];
+    let claimed: Awaited<ReturnType<typeof claimWhatsAppNotices>>;
     try {
-      return await claimWhatsAppNotices(getPlatformPool(), { limit, served: await servedPhones() });
+      claimed = await claimWhatsAppNotices(getPlatformPool(), { limit, served: await servedPhones() });
     } catch (error) {
-      log.warn("whatsapp.notice_claim_failed", failureFields(error));
-      throw error;
+      const repeated = noticeClaimFailing;
+      noticeClaimFailing = true;
+      if (!repeated) log.warn("whatsapp.notice_claim_failed", failureFields(error));
+      throw new NoticeClaimFailedError(repeated, { cause: error });
     }
+    if (noticeClaimFailing) log.info("whatsapp.notice_claim_recovered", {});
+    noticeClaimFailing = false;
+    return claimed;
   },
 
   async ackNotice(id, result) {

@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import type pg from "pg";
-import { captureLogs } from "../lib/log";
+import { captureLogs, newTraceId, TRACE_HEADER } from "../lib/log";
 import { closePlatformPool } from "../lib/platform/db";
 import { sha256Hex } from "../lib/platform/digest";
 import { MAX_INGRESS_BODY_BYTES } from "../lib/platform/mail/ingress";
@@ -139,6 +139,40 @@ test("a bad signature, a stale timestamp, or a tampered body is answered 401 and
   assert.ok(logs.some((line) => /"event":"mail\.ingress\.signature_rejected".*"reason":"stale"/.test(line)));
   assert.doesNotMatch(everything.join("\n"), /Secret text/);
   assert.ok(!everything.join("\n").includes(INGRESS_CREDENTIALS.secret));
+});
+
+test("a request that is not signed cannot choose its trace: its lines and its answer are under a new one, and only a good signature adopts the header", { skip }, async () => {
+  const victim = newTraceId();
+  const capture = captureLogs();
+  await withRoute(async (pool) => {
+    const feed = await seedFeed(pool, { mode: "live" });
+    await capture.run(async () => {
+      const unsigned = await POST(new Request("http://localhost/api/platform/ingress/email", { method: "POST", headers: { [TRACE_HEADER]: victim }, body: "{}" }));
+      assert.equal(unsigned.status, 401);
+      assert.match(unsigned.headers.get(TRACE_HEADER) ?? "", /^[0-9a-f]{32}$/);
+      assert.notEqual(unsigned.headers.get(TRACE_HEADER), victim, "the answer does not echo the trace an outsider chose");
+      const badSignature = await ingressRequest(ingressBody(feed.mail({ text: "x" })), { secret: "y".repeat(48) });
+      const forged = new Headers(badSignature.headers);
+      forged.set(TRACE_HEADER, victim);
+      assert.equal((await POST(new Request(badSignature.url, { method: "POST", headers: forged, body: await badSignature.text() }))).status, 401);
+
+      // The same header on a request the Email Worker signed is believed, from the signature check on.
+      const signed = await ingressRequest(ingressBody(feed.mail({ messageId: "<adopted@vendor.example.com>", text: "y" })));
+      const headers = new Headers(signed.headers);
+      const workerTrace = newTraceId();
+      headers.set(TRACE_HEADER, workerTrace);
+      const accepted = await POST(new Request(signed.url, { method: "POST", headers, body: await signed.text() }));
+      assert.equal(accepted.status, 200);
+      assert.equal(accepted.headers.get(TRACE_HEADER), workerTrace);
+      const adopted = capture.records.filter((record) => record.traceId === workerTrace).map((record) => record.event);
+      for (const event of ["mail.ingress.received", "mail.ingress.verified", "mail.ingress.stored", "http.request"]) assert.ok(adopted.includes(event), `${event} is under the Worker's trace`);
+    });
+  });
+  const named = capture.records.filter((record) => record.traceId === victim);
+  assert.deepEqual(named, [], "no line carries the trace an unsigned request named");
+  const rejected = capture.named("mail.ingress.signature_rejected");
+  assert.equal(rejected.length, 2);
+  for (const line of rejected) assert.match(String(line.traceId), /^[0-9a-f]{32}$/);
 });
 
 test("a signed body that is not an ingress body, or whose raw message does not match its digest, is answered 400", { skip }, async () => {

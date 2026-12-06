@@ -6,6 +6,7 @@ import { afterEach, test } from "node:test";
 import { redact as auditRedact } from "./platform/audit";
 import {
   captureLogs,
+  configErrorFields,
   createLogger,
   currentLogContext,
   currentTraceId,
@@ -19,6 +20,7 @@ import {
   TRACE_HEADER,
   traceIdFromHeaders,
   withLogContext,
+  withoutLogContext,
   type LogRecord,
 } from "./log";
 import { isRedactedEntry, keyWords, maskContacts, MAIL_CONTENT_KEYS } from "./redact";
@@ -148,6 +150,28 @@ test("contexts nest and merge, inner over outer, and end with their function", (
     withLogContext({ traceId: "has spaces; and more" }, () => assert.equal(currentTraceId(), "outer"));
   });
   assert.deepEqual(currentLogContext(), {});
+});
+
+test("withoutLogContext runs with no fields at all, timers it makes included, while a test's capture keeps its lines", async () => {
+  const capture = captureLogs({ level: "debug" });
+  let timerTrace: string | null | undefined;
+  await capture.run(() =>
+    withLogContext({ traceId: "message-trace", jobId: "job-A", kind: "mail.decide" }, async () => {
+      const inside = withoutLogContext(() => {
+        log.info("background.line");
+        setTimeout(() => {
+          timerTrace = currentTraceId();
+        }, 1);
+        return currentLogContext();
+      });
+      assert.deepEqual(inside, {});
+      assert.equal(currentTraceId(), "message-trace", "the caller's context is untouched");
+      await sleep(10);
+    }),
+  );
+  assert.equal(timerTrace, null, "a timer made inside runs with no trace");
+  assert.deepEqual(capture.records.map((record) => [record.event, record.traceId, record.jobId, record.kind]), [["background.line", undefined, undefined, undefined]]);
+  assert.equal(withoutLogContext(() => 7), 7, "outside any context it just runs");
 });
 
 test("withLogContext returns what its function returns, sync or async, and lets its errors through", async () => {
@@ -392,7 +416,42 @@ test("errors become { name, code, message } with the message kept only when it i
     { name: "Error", message: "x" },
   ]);
   assert.equal(record.thrown, "a string thrown");
-  assert.deepEqual(serializeError(new TypeError("Cannot read properties of undefined (reading 'id')")), { name: "TypeError", message: "Cannot read properties of undefined (reading 'id')" });
+  assert.deepEqual(serializeError(new TypeError("Cannot read properties of undefined (reading 'id')")), { name: "TypeError", message: 'Cannot read properties of undefined (reading "…")' });
+});
+
+test("a message keeps nothing it quotes but one SQL identifier: not the middle of a value with quotes in it, a code, a one-word password or a name", () => {
+  const message = (error: Error) => serializeError(error).message;
+  // A value that itself contains quotes: pairing left to right would leave its middle outside every pair.
+  assert.equal(message(new Error('invalid input syntax for type uuid: "my "salary is 90k" here"')), 'invalid input syntax for type uuid: "…"');
+  const vali = Object.assign(new Error('Invalid type: Expected ("a" | "b") but received "Call "Dr Patel" re biopsy"'), { name: "ValiError" });
+  assert.equal(message(vali), 'Invalid type: Expected ("…"');
+  let parseError: Error | undefined;
+  try {
+    JSON.parse('Dear "Sam", the merger is off');
+  } catch (error) {
+    parseError = error as Error;
+  }
+  for (const leak of ["Sam", "Dear", "merger"]) assert.ok(!(message(parseError!) ?? "").includes(leak), message(parseError!));
+  // A short single token is not a name just because it is short: a six-digit code, a one-word password.
+  assert.equal(message(new Error('invalid input syntax for type integer: "483920"')), 'invalid input syntax for type integer: "…"');
+  assert.equal(message(new Error("bad value 'hunter2'")), 'bad value "…"');
+  assert.equal(message(new Error('relation "Patel" does not exist')), 'relation "…" does not exist');
+  // What stays: one quoted SQL identifier, which is what a database error names.
+  assert.equal(message(new Error('column "trace_id" does not exist')), 'column "trace_id" does not exist');
+  assert.equal(message(new Error('relation "public.jobs" does not exist')), 'relation "public.jobs" does not exist');
+  assert.equal(message(new Error("no quotes here at all")), "no quotes here at all");
+  assert.equal(message(new Error("it can't connect")), "it can't connect", "a lone apostrophe quotes nothing");
+});
+
+test("configErrorFields names the variable a configuration error is about and whether it was unset or invalid, never the message or the value", () => {
+  assert.deepEqual(configErrorFields(new Error("AQD_PLATFORM_DATABASE_URL is not set; the platform worker needs its PostgreSQL database.")), { errorName: "Error", variable: "AQD_PLATFORM_DATABASE_URL", problem: "not_set" });
+  const config = Object.assign(new Error("AQD_MEMORY_REVIEW must be 1 or 0."), { name: "ConfigError" });
+  assert.deepEqual(configErrorFields(config), { errorName: "ConfigError", variable: "AQD_MEMORY_REVIEW", problem: "invalid" });
+  // Anything else is its class and code alone, whatever its message says.
+  const database = Object.assign(new Error('invalid input syntax for type integer: "483920" near SECRET_VALUE is not set'), { code: "22P02" });
+  assert.deepEqual(configErrorFields(database), { errorName: "Error", errorCode: "22P02" });
+  assert.deepEqual(configErrorFields("a string"), { errorName: "Error" });
+  assert.deepEqual(configErrorFields(null), { errorName: "Error" });
 });
 
 test("cycles, BigInts, Dates, Buffers and typed arrays, Maps and Sets, URLs, depth and size are all printable", () => {
