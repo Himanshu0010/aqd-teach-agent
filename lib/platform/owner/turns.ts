@@ -110,6 +110,9 @@ const stored = (text: string, max: number): string => cutText(scrub(cutText(text
 /** The owner's words as `recordOwnerTurn` would store them (scrubbed, cut to the column), to compare with what is already stored. */
 export const storedOwnerText = (text: string): string => stored(text, MAX_OWNER_TEXT);
 
+/** What the agent showed the owner as `recordOwnerTurn` would store it (scrubbed, cut to the column), to compare with what is already stored. */
+export const storedContextText = (text: string): string => stored(text, MAX_CONTEXT_TEXT);
+
 /**
  * Records one turn and returns it. The text is scrubbed and cut to its column limit. A skill or run that is not this
  * agent's is stored as null rather than refused, so a stale id can never fail the owner's action or link across agents.
