@@ -56,12 +56,21 @@ const AUTHORING_CHIP: Record<AuthoringState, Chip> = {
 };
 
 /**
- * The status chip of an email skill in a list. The five authoring states say where the skill is; a skill that is waiting
- * for its examples, or whose research failed or was cancelled, says so instead. Browser skills (no authoring state) get none.
+ * The status chip of an email skill in a list. The five authoring states say where the skill is; a skill whose goal is
+ * still being read, that is waiting for its examples, or whose research failed or was cancelled, says so instead (the
+ * authoring state is `researching` for all of a run's working steps). With the newest run (`research`, on the skill's own
+ * page), a manual being rewritten from the owner's answers says that rather than "Researching". Browser skills get none.
  */
-export function skillStatusChip(item: { authoringState: AuthoringState | null; stage: SkillStage | null }): Chip | null {
+export function skillStatusChip(item: {
+  authoringState: AuthoringState | null;
+  stage: SkillStage | null;
+  research?: Pick<ResearchView, "status" | "revision"> | null;
+}): Chip | null {
   if (item.authoringState === null) return null;
+  if (item.stage === "researching" && rewritingManual(item.research)) return { label: "Rewriting the manual", tone: "info" };
   switch (item.stage) {
+    case "interpreting":
+      return { label: "Reading your description", tone: "info" };
     case "failed":
       return { label: "Research failed", tone: "bad" };
     case "cancelled":
@@ -70,6 +79,34 @@ export function skillStatusChip(item: { authoringState: AuthoringState | null; s
       return { label: "Needs examples", tone: "warn" };
     default:
       return AUTHORING_CHIP[item.authoringState];
+  }
+}
+
+/**
+ * The newest run is writing a later revision of the manual, from answers the owner sent (or destinations they confirmed):
+ * the research and the questions are behind it. Revision 1 is the first manual, written straight after the research.
+ */
+export function rewritingManual(research: Partial<Pick<ResearchView, "status" | "revision">> | null | undefined): boolean {
+  return research?.status === "synthesizing" && (research.revision ?? 0) > 1;
+}
+
+/** The line under a skill page's title: where the skill is, with a manual being rewritten from answers said as such. */
+export function stageText(stage: SkillStage, research: Pick<ResearchView, "status" | "revision"> | null | undefined): string {
+  return stage === "researching" && rewritingManual(research) ? "Rewriting the manual with your answers" : STAGE_TEXT[stage];
+}
+
+/** The page's button that stops the newest run, named for what the run is doing now, since research is only one step of it. */
+export function cancelRunLabel(status: ResearchStatus): string {
+  switch (status) {
+    case "queued":
+    case "interpreting":
+      return "Stop reading the description";
+    case "awaiting_scope":
+      return "Cancel this run";
+    case "synthesizing":
+      return "Stop writing the manual";
+    default:
+      return "Cancel research";
   }
 }
 
@@ -385,7 +422,8 @@ function failedStepIndex(research: Pick<ResearchView, "brief" | "source"> | null
 // The guided flow
 
 export type StepId = "goal" | "examples" | "research" | "questions" | "manual" | "feed" | "run";
-export type StepState = "done" | "current" | "upcoming" | "failed";
+/** `available`: not the current step, but open to the owner now (after approval, the run step while no feed is connected). */
+export type StepState = "done" | "current" | "upcoming" | "failed" | "available";
 export type StepInfo = { id: StepId; label: string; state: StepState };
 
 export const STEP_ORDER: readonly StepId[] = ["goal", "examples", "research", "questions", "manual", "feed", "run"];
@@ -403,9 +441,13 @@ export const STEP_LABEL: Record<StepId, string> = {
 const OPERATING: readonly SkillStage[] = ["ready_to_start", "shadow", "live", "paused"];
 
 /**
- * The seven steps of an email skill and where the owner is in them. After the manual is approved the skill is operating:
- * connecting a feed and running are both open (a person may start in shadow before adding the address, or the other way
- * round), the feed step is done once a feed is enrolled, and the run step stays the current one.
+ * The seven steps of an email skill and where the owner is in them, with one current step at most. After the manual is
+ * approved the skill is operating: connecting a feed and running are both open (a person may start in shadow before adding
+ * the address, or the other way round). Until a feed is enrolled, connecting it is the current step and the run step is
+ * `available`; once one is, the feed step is done and the run step is the current one.
+ *
+ * While the newest run rewrites the manual from the owner's answers (`rewritingManual`), the research and the questions are
+ * done and the manual is the current step, though the stage is `researching` again.
  *
  * A new research run on a skill that already has an approved version moves the stage back to the research steps, but the
  * approved version keeps running. Its feed and run steps stay reachable then (`hasVersion`, `activated`), so the owner can
@@ -413,7 +455,7 @@ const OPERATING: readonly SkillStage[] = ["ready_to_start", "shadow", "live", "p
  */
 export function skillSteps(input: {
   stage: SkillStage;
-  research: Pick<ResearchView, "brief" | "source"> | null;
+  research: (Pick<ResearchView, "brief" | "source"> & Partial<Pick<ResearchView, "status" | "revision">>) | null;
   feeds: number;
   /** An approved version exists. */
   hasVersion?: boolean;
@@ -425,7 +467,7 @@ export function skillSteps(input: {
     return STEP_ORDER.map((id) => ({
       id,
       label: STEP_LABEL[id],
-      state: id === "run" ? "current" : id === "feed" ? (input.feeds > 0 ? "done" : "current") : "done",
+      state: id === "run" ? (input.feeds > 0 ? "current" : "available") : id === "feed" ? (input.feeds > 0 ? "done" : "current") : "done",
     }));
   }
   let current: number;
@@ -438,7 +480,7 @@ export function skillSteps(input: {
       current = at("examples");
       break;
     case "researching":
-      current = at("research");
+      current = rewritingManual(input.research) ? at("manual") : at("research");
       break;
     case "answer_questions":
       current = at("questions");

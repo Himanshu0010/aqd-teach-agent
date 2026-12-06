@@ -5,6 +5,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
+  cancelRunLabel,
   canSubmitAnswers,
   capturedMessageText,
   importResultText,
@@ -12,6 +13,11 @@ import {
   missingDestinationsText,
   notifyChannelChoices,
   notifyEmailNote,
+  rewritingManual,
+  skillStatusChip,
+  skillSteps,
+  stageText,
+  STAGE_TEXT,
   toRecipientInput,
   undecidedText,
   validateRecipients,
@@ -68,6 +74,37 @@ test("messages the loop guard decided are reported as skipped, the rest of the u
   ]);
   assert.deepEqual(undecidedText({}), []);
   assert.deepEqual(undecidedText({ loop: 0, no_rule: Number.NaN }), [], "nothing counted, nothing said");
+});
+
+// ---------------------------------------------------------------------------------------------------------------
+// D8: stage labels
+
+test("while the goal is read, the chip and the header say so, and the button does not offer to cancel research", () => {
+  // Live run: "Reading your description / Researching / Cancel research".
+  assert.deepEqual(skillStatusChip({ authoringState: "researching", stage: "interpreting" }), { label: "Reading your description", tone: "info" });
+  assert.equal(stageText("interpreting", { status: "interpreting", revision: 1 }), STAGE_TEXT.interpreting);
+  assert.equal(cancelRunLabel("interpreting"), "Stop reading the description");
+  assert.equal(cancelRunLabel("queued"), "Stop reading the description");
+  assert.equal(cancelRunLabel("awaiting_scope"), "Cancel this run");
+  assert.equal(cancelRunLabel("acquiring"), "Cancel research");
+  assert.equal(cancelRunLabel("researching"), "Cancel research");
+  assert.equal(cancelRunLabel("synthesizing"), "Stop writing the manual");
+  assert.deepEqual(skillStatusChip({ authoringState: "researching", stage: "researching" }), { label: "Researching", tone: "info" }, "studying the examples is research");
+});
+
+test("after answers are sent, the questions stay done and the manual is the step being written", () => {
+  const rewriting = { brief: null, source: null, status: "synthesizing" as const, revision: 2 };
+  assert.equal(rewritingManual(rewriting), true);
+  assert.equal(rewritingManual({ status: "synthesizing", revision: 1 }), false, "the first manual is written straight after the research");
+  assert.equal(rewritingManual({ status: "needs_answers", revision: 2 }), false);
+  assert.equal(rewritingManual(null), false);
+  // Live run: after submitting, "3 Research, current step" and "4 Questions, not reached yet".
+  const states = skillSteps({ stage: "researching", research: rewriting, feeds: 0 }).map((step) => `${step.id}:${step.state}`);
+  assert.deepEqual(states, ["goal:done", "examples:done", "research:done", "questions:done", "manual:current", "feed:upcoming", "run:upcoming"]);
+  assert.equal(skillSteps({ stage: "researching", research: { ...rewriting, revision: 1 }, feeds: 0 }).find((step) => step.state === "current")?.id, "research");
+  assert.equal(stageText("researching", rewriting), "Rewriting the manual with your answers");
+  assert.equal(stageText("researching", { status: "researching", revision: 1 }), STAGE_TEXT.researching);
+  assert.deepEqual(skillStatusChip({ authoringState: "researching", stage: "researching", research: rewriting }), { label: "Rewriting the manual", tone: "info" });
 });
 
 // ---------------------------------------------------------------------------------------------------------------

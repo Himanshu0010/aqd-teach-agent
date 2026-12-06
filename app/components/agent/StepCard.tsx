@@ -4,11 +4,12 @@ import type { ReactNode } from "react";
 import type { StepInfo } from "./format";
 import styles from "./skill-page.module.css";
 
-const STATE_TEXT = { done: "Done", current: "Now", upcoming: "Later", failed: "Needs attention" } as const;
+const STATE_TEXT = { done: "Done", current: "Now", upcoming: "Later", failed: "Needs attention", available: "Ready" } as const;
 
 /**
- * One step of the guided flow. The current step is open; a finished one shows a one-line summary and opens on request;
- * a step that has not been reached yet says what it waits for and cannot be opened.
+ * One step of the guided flow. The current step is open; a finished one, or one that can be done now beside the current
+ * one (`available`), shows a one-line summary and opens on request; a step that has not been reached yet says what it waits
+ * for and cannot be opened.
  */
 export default function StepCard({
   step,

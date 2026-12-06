@@ -269,9 +269,11 @@ test("skillSteps: the current step moves with the stage", () => {
   assert.deepEqual(skillSteps({ stage: "review", research: null, feeds: 0 }).map((step) => step.label), ["Goal", "Examples", "Research", "Questions", "Manual", "Connect the feed", "Run"]);
 });
 
-test("skillSteps: once approved, the feed step is done only with a feed and the run step stays current", () => {
+test("skillSteps: once approved, connecting the feed is the one current step until a feed is enrolled, and the run step is open beside it", () => {
   for (const stage of ["ready_to_start", "shadow", "live", "paused"] as const) {
-    assert.equal(skillSteps({ stage, research: null, feeds: 0 }).map((step) => step.state).join(","), "done,done,done,done,done,current,current", stage);
+    // Live run: after approval both "Connect the feed" and "Run" were marked as the current step.
+    assert.equal(skillSteps({ stage, research: null, feeds: 0 }).map((step) => step.state).join(","), "done,done,done,done,done,current,available", stage);
+    assert.equal(skillSteps({ stage, research: null, feeds: 0 }).filter((step) => step.state === "current").length, 1, stage);
     assert.equal(skillSteps({ stage, research: null, feeds: 2 }).map((step) => step.state).join(","), "done,done,done,done,done,done,current", stage);
   }
 });
@@ -285,7 +287,7 @@ test("skillSteps: a new run on a skill that already runs keeps its feed and run 
   assert.equal(states({ stage: "answer_questions", hasVersion: true, activated: true }), "done,done,done,current,upcoming,done,done");
   assert.equal(states({ stage: "failed", hasVersion: true, activated: true }).split(",").at(-1), "done", "a failed rerun does not hide the running skill");
   // The new flags change nothing once the skill is operating.
-  assert.equal(skillSteps({ stage: "shadow", research: null, feeds: 0, hasVersion: true, activated: true }).map((step) => step.state).join(","), "done,done,done,done,done,current,current");
+  assert.equal(skillSteps({ stage: "shadow", research: null, feeds: 0, hasVersion: true, activated: true }).map((step) => step.state).join(","), "done,done,done,done,done,current,available");
 });
 
 test("skillSteps: a failed run marks the step where it stopped", () => {

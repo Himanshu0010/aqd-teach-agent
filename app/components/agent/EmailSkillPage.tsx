@@ -13,7 +13,7 @@ import RunStep from "./RunStep";
 import SkillStepper from "./SkillStepper";
 import StatusChip from "./StatusChip";
 import StepCard from "./StepCard";
-import { activationChip, MODE_TEXT, plural, skillStatusChip, skillSteps, STAGE_TEXT, type StepId, type StepInfo } from "./format";
+import { activationChip, cancelRunLabel, MODE_TEXT, plural, skillStatusChip, skillSteps, stageText, type StepId, type StepInfo } from "./format";
 import { useAction } from "./hooks";
 import { useSkillDetail } from "./useSkillDetail";
 import { useStartResearch } from "./useStartResearch";
@@ -117,7 +117,7 @@ export default function EmailSkillPage({
   // A skill that keeps running while a new run is studied keeps its Run step open, so how it runs and Pause are in view.
   const isOpen = (step: StepInfo) => opened[step.id] ?? (step.state === "current" || step.state === "failed" || (step.id === "run" && detail.activation !== null));
   const toggle = (step: StepInfo) => setOpened((current) => ({ ...current, [step.id]: !isOpen(step) }));
-  const status = skillStatusChip({ authoringState: skill.authoringState, stage });
+  const status = skillStatusChip({ authoringState: skill.authoringState, stage, research });
   const running = activationChip(detail.activation);
 
   async function cancelResearch(run: ResearchView) {
@@ -146,7 +146,7 @@ export default function EmailSkillPage({
       <header className={styles.header}>
         <div className={styles.headerText}>
           <h1>{skill.title}</h1>
-          <p role="status" aria-live="polite">{STAGE_TEXT[stage]}</p>
+          <p role="status" aria-live="polite">{stageText(stage, research)}</p>
         </div>
         <div className={styles.headerAside}>
           <span className={styles.chips}>
@@ -161,7 +161,7 @@ export default function EmailSkillPage({
             )}
             {research?.inFlight && (
               <button className="btn secondary compact" onClick={() => void cancelResearch(research)} disabled={cancel.busy}>
-                {cancel.busy ? "Cancelling…" : "Cancel research"}
+                {cancel.busy ? "Cancelling…" : cancelRunLabel(research.status)}
               </button>
             )}
           </span>
