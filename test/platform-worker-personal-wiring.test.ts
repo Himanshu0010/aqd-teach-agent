@@ -5,6 +5,7 @@ import "./helpers/runs-dir";
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { test } from "node:test";
+import { captureLogs, log } from "../lib/log";
 import { ensurePersonalAgent } from "../lib/platform/agents";
 import { setOutboundDisabled } from "../lib/platform/controls";
 import { enqueueNoticeSend, insertNotice } from "../lib/platform/owner/notices";
@@ -59,5 +60,35 @@ test("a notice.send job that the outbound stop holds is settled by the worker as
     await pool.query("update jobs set run_after = now() where kind = 'notice.send'");
     await settle(worker);
     assert.equal((await pool.query("select status from owner_notices where id = $1", [notice!.id])).rows[0].status, "sent");
+  });
+});
+
+test("a notice the outbound stop holds is logged at info when it becomes held and when it goes, and its rechecks every minute only at debug", { skip }, async () => {
+  await withTestSchema(async (pool) => {
+    const agent = await ensurePersonalAgent(pool, `owner-${randomUUID()}`);
+    await pool.query("insert into owner_settings (agent_id, notify_channel, notify_email, notify_email_verified_at, quiet_start, quiet_end) values ($1, 'email', 'owner@acme.test', now(), 0, 0)", [agent.id]);
+    const notice = await insertNotice(pool, { agentId: agent.id, kind: "daily_digest", dedupeKey: `held:${randomUUID()}`, subject: "Your update", body: "Nothing happened.", channel: "email", destination: "owner@acme.test", status: "queued", lastError: null, now: new Date() });
+    await enqueueNoticeSend(pool, notice!);
+    await setOutboundDisabled(pool, true, "operator");
+
+    const logs = captureLogs({ level: "debug" });
+    const worker = testWorker(pool, { logger: log });
+    // Five leases of the held job, a minute apart in the real world: each recheck finds the stop still on.
+    for (let lease = 0; lease < 5; lease++) {
+      await pool.query("update jobs set run_after = now() where kind = 'notice.send'");
+      assert.equal((await logs.run(() => worker.tickOnce())).released, 1);
+    }
+    await setOutboundDisabled(pool, false, "operator");
+    await pool.query("update jobs set run_after = now() where kind = 'notice.send'");
+    await logs.run(() => settle(worker));
+    assert.equal((await pool.query("select status from owner_notices where id = $1", [notice!.id])).rows[0].status, "sent");
+
+    const levels = (event: string) => logs.named(event).map((line) => line.severity);
+    assert.deepEqual(levels("notice.held"), ["INFO", "DEBUG", "DEBUG", "DEBUG", "DEBUG"], "held once at info, then rechecks at debug");
+    assert.deepEqual(levels("job.started"), ["INFO", "DEBUG", "DEBUG", "DEBUG", "DEBUG", "DEBUG"]);
+    assert.deepEqual(levels("job.settled"), ["INFO", "DEBUG", "DEBUG", "DEBUG", "DEBUG", "INFO"], "the lease that sent it is a line again");
+    assert.equal(levels("notice.send_started")[0], "INFO");
+    const info = logs.records.filter((record) => record.severity !== "DEBUG" && /^(job|notice)\./.test(record.event));
+    assert.ok(info.length <= 7, `a held notice is a few lines for the whole hold, not three a minute: ${info.map((record) => record.event).join(", ")}`);
   });
 });

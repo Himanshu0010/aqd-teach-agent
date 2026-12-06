@@ -42,17 +42,37 @@ export type StageUsage = {
 
 const MAX_TRACKED_INSTANCES = 1000;
 const usageByInstance = new Map<string, StageUsage>();
+/** The model an instance's last call went to (`anthropic/claude-sonnet-5-5`), for the stage's log line; never stored with the usage. */
+const modelByInstance = new Map<string, string>();
+const MODEL_ID = /^[A-Za-z0-9_.:/@-]{1,120}$/;
 const emptyUsage = (): StageUsage => ({ turns: 0, failedTurns: 0, input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: 0, modelMs: 0 });
 
 const finite = (value: unknown): number => (typeof value === "number" && Number.isFinite(value) ? value : 0);
 
 /** Adds one completed model call to the instance's running total. Only leaf `turn` events are summed, never their roll-ups. */
-function noteTurn(instanceId: string, turn: { durationMs?: unknown; isError?: unknown; response?: { usage?: Record<string, unknown> & { cost?: { total?: unknown } } } }): void {
+function noteTurn(
+  instanceId: string,
+  turn: {
+    durationMs?: unknown;
+    isError?: unknown;
+    request?: { providerId?: unknown; requestedModel?: unknown };
+    response?: { usage?: Record<string, unknown> & { cost?: { total?: unknown } } };
+  },
+): void {
   let total = usageByInstance.get(instanceId);
   if (total === undefined) {
-    if (usageByInstance.size >= MAX_TRACKED_INSTANCES) usageByInstance.delete(usageByInstance.keys().next().value!); // The oldest, whose attempt never reported back.
+    if (usageByInstance.size >= MAX_TRACKED_INSTANCES) {
+      const oldest = usageByInstance.keys().next().value!; // The oldest, whose attempt never reported back.
+      usageByInstance.delete(oldest);
+      modelByInstance.delete(oldest);
+    }
     total = emptyUsage();
     usageByInstance.set(instanceId, total);
+  }
+  const { providerId, requestedModel } = turn.request ?? {};
+  if (typeof requestedModel === "string") {
+    const model = typeof providerId === "string" && !requestedModel.startsWith(`${providerId}/`) ? `${providerId}/${requestedModel}` : requestedModel;
+    if (MODEL_ID.test(model)) modelByInstance.set(instanceId, model);
   }
   const usage = turn.response?.usage;
   total.turns += 1;
@@ -72,9 +92,15 @@ export function stageUsage(instanceId: string): StageUsage | undefined {
   return total === undefined ? undefined : { ...total, cost: Math.round(total.cost * 1e6) / 1e6 };
 }
 
+/** The model the instance's last call in this process went to; undefined when it made none here. */
+export function stageModel(instanceId: string): string | undefined {
+  return modelByInstance.get(instanceId);
+}
+
 /** Forgets an instance once its attempt is over. */
 export function forgetStageUsage(instanceId: string): void {
   usageByInstance.delete(instanceId);
+  modelByInstance.delete(instanceId);
 }
 
 type FlueHandle = { stop(): Promise<void> };

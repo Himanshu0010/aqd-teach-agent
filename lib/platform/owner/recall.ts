@@ -15,7 +15,8 @@ import * as v from "valibot";
 import { isUuid, ManualProposal, Question, SkillRecall, type DecisionAction, type Predicate, type Recipient, type Rule } from "../contracts";
 import { inTransaction, type Queryable } from "../db";
 import { cleanText, cutText, refusalFor, scrub } from "./refusals";
-import { describeError, storedContextText } from "./turns";
+import { log } from "../../log";
+import { failureFields, storedContextText } from "./turns";
 
 const MAX_ANSWERED = 12;
 const MAX_RULES = 12;
@@ -194,6 +195,6 @@ export async function refreshSkillRecallSafely(db: Queryable, agentId: string, s
   try {
     await refreshSkillRecall(db, agentId, skillId);
   } catch (error) {
-    console.warn(`A skill recall could not be refreshed (${describeError(error)}).`);
+    log.warn("owner.recall_refresh_failed", { skillId, ...failureFields(error) });
   }
 }

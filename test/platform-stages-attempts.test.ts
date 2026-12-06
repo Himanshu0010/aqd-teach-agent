@@ -7,6 +7,7 @@ import { after, test } from "node:test";
 import { AgentInstanceExistsError, AgentRunError, init, SubmissionConflictError, type AgentReply } from "@flue/runtime";
 import type { Pool } from "pg";
 import * as v from "valibot";
+import { withLogContext } from "../lib/log";
 import { digestOf } from "../lib/platform/digest";
 import { platformAgent, startPlatformFlue } from "../lib/platform/flue";
 import { ClassifyInput } from "../lib/platform/stage-io";
@@ -223,6 +224,16 @@ test("an attempt frozen but never dispatched is dispatched by the next call, on 
     assert.ok(result.ok, result.ok ? "" : result.detail);
     assert.equal(result.attemptId, frozen.id);
     assert.equal((await attemptsOf(pool, seed.jobId)).length, 1);
+  });
+});
+
+test("an attempt records the trace of the job that froze it", { skip }, async () => {
+  await withStages(async (stages, pool) => {
+    const seed = await seedStageJob(pool);
+    faux.setResponses([classified()]);
+    const result = await withLogContext({ traceId: "trace-of-the-mail" }, () => stages.classify(classifyInput(seed.scope)));
+    assert.ok(result.ok, result.ok ? "" : result.detail);
+    assert.deepEqual((await pool.query("select trace_id from stage_attempts where id = $1", [result.attemptId])).rows, [{ trace_id: "trace-of-the-mail" }]);
   });
 });
 
@@ -444,7 +455,9 @@ test("an observer that throws cannot change a stage's outcome, and the observer 
     assert.equal(seen.length, 1);
     const text = JSON.stringify(seen);
     assert.ok(!text.includes("invoice"), "timings and outcomes only");
-    assert.deepEqual(Object.keys(seen[0] as object).sort(), ["attemptId", "durationMs", "outcome", "reattached", "stage"]);
+    // The model id and what it used (numbers only) are measurements, not content.
+    assert.deepEqual(Object.keys(seen[0] as object).sort(), ["attemptId", "durationMs", "model", "outcome", "reattached", "stage", "usage"]);
+    assert.ok(Object.values((seen[0] as { usage: Record<string, unknown> }).usage).every((value) => typeof value === "number"));
   }, {
     onStage: (event) => {
       seen.push(event);

@@ -4,6 +4,8 @@ import path from "node:path";
 import { after } from "next/server";
 import { requireOwner } from "@/lib/api-auth";
 import { compileTask } from "@/lib/compile";
+import { withRequestLog } from "@/lib/http-log";
+import { errorFields, log } from "@/lib/log";
 import { saveTask } from "@/lib/procedures";
 import { replaceFile } from "@/lib/skills";
 import { RUNS_DIR, store } from "@/lib/store";
@@ -95,7 +97,12 @@ async function stopAndCompile(teaching: TeachingHandle, audio: Uint8Array, mime:
   return result;
 }
 
-export async function POST(req: Request, ctx: RouteContext<"/api/teach/[id]/stop">) {
+// Logged as `http.request`; the save that follows the answer logs `teach.saved` (counts and outcomes, never the narration or the steps).
+export function POST(req: Request, ctx: RouteContext<"/api/teach/[id]/stop">) {
+  return withRequestLog(req, () => stop(req, ctx));
+}
+
+async function stop(req: Request, ctx: RouteContext<"/api/teach/[id]/stop">) {
   const { id } = await ctx.params;
   const user = await requireOwner(req, "teaching", id);
   if (user instanceof Response) return user;
@@ -111,10 +118,18 @@ export async function POST(req: Request, ctx: RouteContext<"/api/teach/[id]/stop
   saving.add(id);
   store.teaching.delete(id);
   after(async () => {
+    const started = performance.now();
     try {
       const warning = audio ? undefined : "Could not read the narration upload or it exceeded 24 MB.";
-      const result = await stopAndCompile(teaching, audio ?? Buffer.alloc(0), mime, warning).catch(() => ({ error: failed }));
+      const result = await stopAndCompile(teaching, audio ?? Buffer.alloc(0), mime, warning).catch((): SaveResult => ({ error: failed }));
       await replaceFile(resultPath(id), JSON.stringify(result));
+      const outcome = "error" in result
+        ? { outcome: "failed" }
+        : { outcome: result.procedureId ? "compiled" : "recorded", steps: result.steps, narrated: Boolean(result.narration), narrationFailed: Boolean(result.narrationError), compileFailed: Boolean(result.compileError) };
+      log.info("teach.saved", { teachingId: id, ...outcome, audioBytes: audio?.length ?? 0, durationMs: Math.round(performance.now() - started) });
+    } catch (error) {
+      log.error("teach.save_failed", { teachingId: id, ...errorFields(error) });
+      throw error;
     } finally {
       saving.delete(id);
     }

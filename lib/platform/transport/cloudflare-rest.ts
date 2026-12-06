@@ -13,7 +13,18 @@
 //   429 (throttled)             rejected, not permanently: refused before sending
 //   timeout, network, 5xx, ...  unknown
 import * as v from "valibot";
-import { deadline, describeRequestFailure, MAX_ERROR_LENGTH, parseJson, readResponseText, type MailMessage, type MailTransport, type SendOutcome } from "./types";
+import {
+  deadline,
+  describeRequestFailure,
+  logTransportResponse,
+  MAX_ERROR_LENGTH,
+  parseJson,
+  readResponseText,
+  requestFailureCode,
+  type MailMessage,
+  type MailTransport,
+  type SendOutcome,
+} from "./types";
 
 const DEFAULT_TIMEOUT_MS = 30_000;
 const PERMANENT_REFUSALS = new Set([400, 401, 403, 404, 413, 422]);
@@ -65,6 +76,8 @@ export class CloudflareRestTransport implements MailTransport {
       text: message.text,
       headers: { "X-AQD-Effect": message.effectKey },
     });
+    const started = performance.now();
+    const elapsed = () => Math.round(performance.now() - started);
     const timeout = deadline(this.timeoutMs);
     let response: Response;
     let text: string;
@@ -78,12 +91,27 @@ export class CloudflareRestTransport implements MailTransport {
       });
       text = await readResponseText(response);
     } catch (error) {
+      logTransportResponse(this.kind, { outcome: "unknown", failure: requestFailureCode(timeout.signal, signal), durationMs: elapsed() });
       return { status: "unknown", error: describeRequestFailure(error, timeout.signal, signal) };
     } finally {
       timeout.clear();
     }
-    return interpret(response.status, text, message.to);
+    const outcome = interpret(response.status, text, message.to);
+    const providerErrorCode = providerCode(text);
+    logTransportResponse(this.kind, {
+      outcome: outcome.status,
+      httpStatus: response.status,
+      ...(providerErrorCode === undefined ? {} : { providerErrorCode }),
+      durationMs: elapsed(),
+    });
+    return outcome;
   }
+}
+
+/** Cloudflare's numeric error code (`10204`), the one part of its error list a log line may carry. */
+function providerCode(text: string): number | undefined {
+  const parsed = v.safeParse(ErrorEnvelope, parseJson(text));
+  return parsed.success ? parsed.output.errors?.[0]?.code : undefined;
 }
 
 function interpret(status: number, text: string, recipient: string): SendOutcome {

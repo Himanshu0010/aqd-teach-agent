@@ -1,9 +1,11 @@
 import { timingSafeEqual } from "node:crypto";
 import * as v from "valibot";
+import { withRequestLog, type RequestNote } from "@/lib/http-log";
+import { errorFields, log, maskPhoneNumber } from "@/lib/log";
 import { readCapped } from "@/lib/read-body";
 import { isSafeId } from "@/lib/store";
 import { WhatsAppBackendError } from "@/lib/whatsapp/contracts";
-import { whatsappServer } from "@/lib/whatsapp/server";
+import { NoticeClaimFailedError, whatsappServer } from "@/lib/whatsapp/server";
 
 export const runtime = "nodejs";
 const headers = { "cache-control": "no-store" };
@@ -76,8 +78,23 @@ async function dispatch(request: v.InferOutput<typeof body>): Promise<unknown> {
   }
 }
 
-export async function POST(req: Request) {
-  if (!validWorker(req)) return Response.json({ error: "Not found." }, { status: 404, headers });
+/** Calls the bot makes on a timer while a run is active or to look for notices: logged at debug when they succeed, so polling is not a line every few seconds. */
+const POLLING_OPS: ReadonlySet<string> = new Set(["authorize", "getRun"]);
+
+/**
+ * Each call runs under the trace of the WhatsApp message the bot is handling (its `x-aqd-trace-id`), or a new one, so the turn it
+ * records and the jobs it queues carry it (docs/platform/ARCHITECTURE.md, "Logs and traces"). The header is believed only once the
+ * bearer token has proved the caller is the bot (`note.adoptTrace`): a refused call stays under its own new trace. It is logged as
+ * `http.request` with the operation and the masked phone; a notice poll that found nothing, and the bot's run polling, only at debug.
+ */
+export function POST(req: Request) {
+  return withRequestLog(req, (note) => {
+    if (!validWorker(req)) return Response.json({ error: "Not found." }, { status: 404, headers });
+    return note.adoptTrace(() => handle(req, note));
+  });
+}
+
+async function handle(req: Request, note: RequestNote) {
   const raw = await readCapped(req, 64 * 1024);
   if (raw === undefined) return Response.json({ error: "Request too large." }, { status: 413, headers });
   let parsed: unknown;
@@ -88,12 +105,30 @@ export async function POST(req: Request) {
   }
   const validated = v.safeParse(body, parsed);
   if (!validated.success) return Response.json({ error: "Invalid request." }, { status: 400, headers });
+  const request = validated.output;
+  note({ op: request.op, ...("phone" in request ? { phone: maskPhoneNumber(request.phone) } : {}) });
+  if (POLLING_OPS.has(request.op)) note.quiet();
   try {
-    return Response.json({ result: (await dispatch(validated.output)) ?? null }, { headers });
+    const result = await dispatch(request);
+    if (request.op === "claimNotices") {
+      const claimed = Array.isArray(result) ? result.length : 0;
+      note({ notices: claimed });
+      if (claimed === 0) note.quiet();
+    }
+    return Response.json({ result: result ?? null }, { headers });
   } catch (error) {
     if (error instanceof WhatsAppBackendError) {
+      note({ reason: "backend_error" });
       return Response.json({ error: error.message }, { status: error.status, headers });
     }
+    if (error instanceof NoticeClaimFailedError) {
+      // whatsappServer logged the failure when it began (`whatsapp.notice_claim_failed`); this request's line is the one other line,
+      // and while the claims keep failing (a poll every 30 s through an outage) it drops to debug.
+      note({ reason: "notice_claim_failed" });
+      if (error.repeated) note.recurring();
+      return Response.json({ error: "I couldn't complete the request. Try again shortly." }, { status: 503, headers });
+    }
+    log.error("whatsapp.rpc_failed", { op: request.op, ...errorFields(error) });
     return Response.json({ error: "I couldn't complete the request. Try again shortly." }, { status: 503, headers });
   }
 }

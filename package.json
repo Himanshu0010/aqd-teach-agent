@@ -21,6 +21,7 @@
     "platform:migrate": "tsx --env-file-if-exists=.env scripts/platform-migrate.ts",
     "platform:worker": "tsx --env-file-if-exists=.env scripts/platform-worker.ts",
     "platform:report": "tsx --env-file-if-exists=.env scripts/platform-report.ts",
+    "platform:ops": "tsx --env-file-if-exists=.env scripts/platform-ops.ts",
     "platform:e2e": "tsx --env-file-if-exists=.env scripts/platform-e2e.ts",
     "platform:eval": "tsx --env-file-if-exists=.env scripts/platform-eval.ts",
     "platform:mail-sim": "tsx --env-file-if-exists=.env scripts/platform-mail-sim.ts"

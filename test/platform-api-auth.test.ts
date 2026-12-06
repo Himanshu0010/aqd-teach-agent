@@ -3,6 +3,7 @@
 // 503 too, and the operator route refuses everyone else before it reads anything. None of this needs a database.
 import { send, signedInUsers, withEnv, type Handler, type Session } from "./helpers/platform-api";
 import assert from "node:assert/strict";
+import { captureLogs } from "../lib/log";
 import { test } from "node:test";
 import * as activityRoute from "../app/api/agent/activity/route";
 import * as controlsRoute from "../app/api/agent/controls/outbound/route";
@@ -119,11 +120,9 @@ test("an unconfigured platform answers 503 with a plain message and what the das
 
 test("an unreachable database answers 503, and logs the failure's class and never its message", async () => {
   const { alice } = await signedInUsers();
-  const logged: string[] = [];
-  const original = console.error;
-  console.error = (...args: unknown[]) => void logged.push(args.join(" "));
-  try {
-    await withEnv({ AQD_PLATFORM_DATABASE_URL: "postgresql://postgres:unused@127.0.0.1:1/none" }, async () => {
+  const logs = captureLogs();
+  await logs.run(() =>
+    withEnv({ AQD_PLATFORM_DATABASE_URL: "postgresql://postgres:unused@127.0.0.1:1/none" }, async () => {
       try {
         const reply = await call(ROUTES[0]!, alice);
         assert.deepEqual([reply.status, reply.body.code], [503, "platform_unavailable"]);
@@ -132,12 +131,13 @@ test("an unreachable database answers 503, and logs the failure's class and neve
       } finally {
         await closePlatformPool();
       }
-    });
-  } finally {
-    console.error = original;
-  }
-  assert.equal(logged.length, 1);
-  assert.match(logged[0]!, /^Owner API failed: \w*Error ECONNREFUSED\.$/);
+    }),
+  );
+  const failed = logs.named("api.failed");
+  assert.equal(failed.length, 1);
+  assert.match(String(failed[0]!.errorName), /^\w*Error$/);
+  assert.equal(failed[0]!.errorCode, "ECONNREFUSED");
+  assert.ok(!logs.lines.join("\n").includes("unused"), "no connection details are logged");
 });
 
 test("the outbound stop is refused to everyone but an operator before anything else is read", async () => {

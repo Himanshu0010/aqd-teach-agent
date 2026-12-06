@@ -66,6 +66,23 @@ test("memory is for the signed-in owner only, never cached, and says what each e
   });
 });
 
+test("each dashboard request runs under a trace of its own, which its turn and its entry carry; a trace id from the browser is not taken", { skip }, async () => {
+  await withApi(async (api) => {
+    const first = await send(memoryRoute.POST, api.alice, "POST", "/api/agent/memory", { body: { target: "notes", text: "Finance is on the third floor." }, headers: { "x-aqd-trace-id": "chosen-by-the-browser" } });
+    assert.equal(first.status, 201, first.text);
+    assert.equal((await addMemory(api, { target: "notes", text: "The auditor visits in March." })).status, 201);
+    const agentId = (await api.agentOf(api.alice)).id;
+    const turns = (await api.pool.query<{ owner_text: string; trace_id: string }>("select owner_text, trace_id from owner_turns where agent_id = $1 order by created_at, id", [agentId])).rows;
+    const entries = (await api.pool.query<{ text: string; trace_id: string }>("select text, trace_id from agent_memories where agent_id = $1 order by created_at, id", [agentId])).rows;
+    assert.equal(turns.length, 2);
+    for (const [index, turn] of turns.entries()) {
+      assert.match(turn.trace_id, /^[0-9a-f]{32}$/);
+      assert.equal(entries[index]!.trace_id, turn.trace_id, "the entry and the turn of one request share its trace");
+    }
+    assert.notEqual(turns[0]!.trace_id, turns[1]!.trace_id, "two requests, two traces");
+  });
+});
+
 test("an entry that is refused says which rule, never repeats the text, and saves nothing; the body is strict", { skip }, async () => {
   await withApi(async (api) => {
     const secret = "hunter22!";

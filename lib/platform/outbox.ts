@@ -13,8 +13,15 @@
 // may never run again (its last lease expired, it was cancelled, or the worker failed it), so `reconcileStalledEffects`
 // finds such effects without a job. The only automatic retry is a rejection the transport proves happened before the
 // provider accepted anything.
+//
+// Logs, under the trace of the message the effect serves (docs/platform/ARCHITECTURE.md, "Logs and traces"): `outbox.send_started`
+// (effect, attempt, transport), `outbox.send_finished` (what became of the effect: sent, failed, requeued, unknown, with how long the
+// transport took), `outbox.suppressed` and `outbox.refused` (a reason code), `outbox.unknown` (a send that started and never reported:
+// never sent again) and `outbox.resolved`. The transport adds its own `mail.transport.response` (HTTP status, provider code). Never the
+// recipient, the subject, the text or a provider's error text.
 import type pg from "pg";
 import * as v from "valibot";
+import { currentTraceId, log, withLogContext } from "../log";
 import { audit } from "./audit";
 import { EmailAddress, isUuid, parseJobPayload, Sha256Hex, type EffectAttemptStatus, type EffectStatus } from "./contracts";
 import { isOutboundDisabled } from "./controls";
@@ -122,8 +129,24 @@ export async function handleOutboxSend(db: pg.Pool, job: Job, options: OutboxSen
 
   const authorized = await authorize(db, job, effectId, now());
   if (authorized === null) return "done";
+  const transport = options.transport.kind;
+  log.info("outbox.send_started", { effectId, attempt: authorized.attempt, transport });
+  const started = performance.now();
   const outcome = await send(options, authorized.message);
-  await settle(db, job, authorized, outcome, options);
+  const sendMs = Math.round(performance.now() - started);
+  const settled = await settle(db, job, authorized, outcome, options);
+  const fields = {
+    effectId,
+    attempt: authorized.attempt,
+    transport,
+    outcome: settled,
+    transportOutcome: outcome.status,
+    ...(outcome.status === "rejected" ? { permanent: outcome.permanent, acceptedByProvider: outcome.acceptedByProvider === true } : {}),
+    durationMs: sendMs,
+  };
+  if (settled === "sent" || settled === "requeued") log.info("outbox.send_finished", fields);
+  else if (settled === "failed") log.error("outbox.send_finished", fields);
+  else log.warn("outbox.send_finished", fields);
   return "done";
 }
 
@@ -139,6 +162,7 @@ async function authorize(db: pg.Pool, job: Job, effectId: string, now: Date): Pr
     );
     const effect = rows[0];
     if (!effect) {
+      log.warn("outbox.missing", { effectId });
       await audit(tx, { agentId: job.agentId, actor: ACTOR, operation: "outbox.missing", target: effectId, detail: { jobId: job.id } });
       return null;
     }
@@ -148,7 +172,10 @@ async function authorize(db: pg.Pool, job: Job, effectId: string, now: Date): Pr
       await markInterrupted(tx, effect, "interrupted_after_start");
       return null;
     }
-    if (effect.status !== "pending") return null;
+    if (effect.status !== "pending") {
+      log.info("outbox.send_skipped", { effectId, status: effect.status });
+      return null;
+    }
 
     const attemptNumber = (await tx.query<{ next: number }>("select coalesce(max(attempt), 0) + 1 as next from effect_attempts where effect_id = $1", [effect.id])).rows[0]!.next;
 
@@ -191,10 +218,11 @@ async function authorize(db: pg.Pool, job: Job, effectId: string, now: Date): Pr
     if (reserved.rowCount === 0) return stopSend(tx, effect, "suppressed", "daily_cap", { dailyCap: activation.daily_cap });
 
     await setStatus(tx, effect, "authorized");
-    await tx.query("insert into effect_attempts (effect_id, attempt, status, response) values ($1, $2, 'started', $3::jsonb)", [
+    await tx.query("insert into effect_attempts (effect_id, attempt, status, response, trace_id) values ($1, $2, 'started', $3::jsonb, $4)", [
       effect.id,
       attemptNumber,
       JSON.stringify({ counterDay: day } satisfies AttemptResponse),
+      currentTraceId(),
     ]);
     await audit(tx, {
       agentId: effect.agent_id,
@@ -213,6 +241,9 @@ async function authorize(db: pg.Pool, job: Job, effectId: string, now: Date): Pr
 
 /** Ends an effect that will not be sent: `suppressed` by policy, or `failed` because its record is wrong. */
 async function stopSend(tx: Queryable, effect: EffectRow, status: "suppressed" | "failed", reason: Reason, detail: Record<string, unknown> = {}): Promise<null> {
+  // Detail holds codes and numbers only (the daily cap, the payload fields a schema refused), so the log line can carry it too.
+  if (status === "suppressed") log.warn("outbox.suppressed", { effectId: effect.id, skillId: effect.skill_id, reason, ...detail });
+  else log.error("outbox.refused", { effectId: effect.id, skillId: effect.skill_id, reason, ...detail });
   await setStatus(tx, effect, status);
   await audit(tx, {
     agentId: effect.agent_id,
@@ -232,6 +263,8 @@ async function markInterrupted(tx: Queryable, effect: Pick<EffectRow, "id" | "ag
     [effect.id, JSON.stringify({ error: "The send started and never reported an outcome." } satisfies AttemptResponse)],
   );
   await setStatus(tx, effect, "unknown");
+  // Nobody knows whether this one went out, so nothing sends it again: an operator settles it (resolveUnknownEffect).
+  log.warn("outbox.unknown", { effectId: effect.id, reason, attempt: rows[0]?.attempt ?? null, resent: false });
   await audit(tx, {
     agentId: effect.agent_id,
     actor: ACTOR,
@@ -286,8 +319,11 @@ function defaultBackoffMs(attempt: number): number {
   return Math.min(5 * 60_000, 15_000 * 2 ** Math.max(0, attempt - 1));
 }
 
-async function settle(db: pg.Pool, job: Job, authorized: Authorized, outcome: SendOutcome, options: OutboxSendOptions): Promise<void> {
-  await withTransaction(db, async (tx) => {
+/** What a send left the effect as: `late_result` when another run or an operator had settled it first (the outcome is only recorded). */
+type Settled = "sent" | "failed" | "requeued" | "unknown" | "late_result";
+
+async function settle(db: pg.Pool, job: Job, authorized: Authorized, outcome: SendOutcome, options: OutboxSendOptions): Promise<Settled> {
+  return withTransaction(db, async (tx): Promise<Settled> => {
     const effect = (
       await tx.query<{ id: string; agent_id: string; skill_id: string; status: EffectStatus }>(
         "select id, agent_id, skill_id, status from outbox_effects where id = $1 and agent_id = $2 for update",
@@ -310,7 +346,7 @@ async function settle(db: pg.Pool, job: Job, authorized: Authorized, outcome: Se
     const base = { attempt: authorized.attempt };
     if (!open && !recovered) {
       await audit(tx, { agentId: effect.agent_id, actor: ACTOR, operation: "outbox.late_result", target: effect.id, detail: { ...base, outcome: outcome.status } });
-      return;
+      return "late_result";
     }
 
     switch (outcome.status) {
@@ -324,7 +360,7 @@ async function settle(db: pg.Pool, job: Job, authorized: Authorized, outcome: Se
           target: effect.id,
           detail: { ...base, providerMessageId: outcome.providerMessageId, recoveredFromUnknown: recovered },
         });
-        return;
+        return "sent";
 
       case "rejected": {
         const acceptedByProvider = outcome.acceptedByProvider === true;
@@ -341,29 +377,29 @@ async function settle(db: pg.Pool, job: Job, authorized: Authorized, outcome: Se
             target: effect.id,
             detail: { ...base, permanent: true, capReleased: !acceptedByProvider, error: outcome.error },
           });
-          return;
+          return "failed";
         }
         const backoffMs = Math.max(0, Math.round((options.backoffMs ?? defaultBackoffMs)(job.attempts)));
         const requeued = open ? await failJob(tx, job, { error: outcome.error, retryable: true, backoffMs }) : null;
         if (requeued === "queued") {
           await setStatus(tx, effect, "pending");
           await audit(tx, { agentId: effect.agent_id, actor: ACTOR, operation: "outbox.requeued", target: effect.id, detail: { ...base, error: outcome.error, backoffMs } });
-          return;
+          return "requeued";
         }
         // No job is left to try again (retries ran out, the lease was lost, or another run owns the effect now), so
         // the effect fails rather than waiting for a job that will never come.
         const why = recovered ? "recovered_elsewhere" : requeued === "failed" ? "retries_exhausted" : "lease_lost";
         await setStatus(tx, effect, "failed");
         await audit(tx, { agentId: effect.agent_id, actor: ACTOR, operation: "outbox.rejected", target: effect.id, detail: { ...base, permanent: false, reason: why, error: outcome.error } });
-        return;
+        return "failed";
       }
 
       case "unknown":
-        if (!open) return; // Already unknown; nothing better to record.
+        if (!open) return "unknown"; // Already unknown; nothing better to record.
         await finishAttempt(tx, effect.id, authorized.attempt, "unknown", null, { error: outcome.error });
         await setStatus(tx, effect, "unknown");
         await audit(tx, { agentId: effect.agent_id, actor: ACTOR, operation: "outbox.unknown", target: effect.id, detail: { ...base, reason: "outcome_unknown", error: outcome.error } });
-        return;
+        return "unknown";
     }
   });
 }
@@ -409,8 +445,8 @@ export async function reconcileStalledEffects(db: Queryable, olderThanMs: number
   if (!Number.isInteger(limit) || limit < 1 || limit > MAX_RECONCILE_BATCH) throw new RangeError(`limit must be an integer from 1 to ${MAX_RECONCILE_BATCH}.`);
 
   return inTransaction(db, async (tx) => {
-    const { rows } = await tx.query<{ id: string; agent_id: string }>(
-      `select e.id, e.agent_id from outbox_effects e
+    const { rows } = await tx.query<{ id: string; agent_id: string; trace_id: string | null }>(
+      `select e.id, e.agent_id, e.trace_id from outbox_effects e
        where e.status = 'authorized'
          and coalesce((select max(a.started_at) from effect_attempts a where a.effect_id = e.id and a.status = 'started'), e.updated_at)
              <= now() - $1 * interval '1 millisecond'
@@ -419,7 +455,11 @@ export async function reconcileStalledEffects(db: Queryable, olderThanMs: number
        for update of e skip locked`,
       [olderThanMs, limit],
     );
-    for (const effect of rows) await markInterrupted(tx, effect, "stalled_after_start");
+    // Each under its own message's trace (the sweep serves no request of its own), so `outbox.unknown` and its audit row join the story
+    // `logs --trace` and `platform:ops trace` tell for that message.
+    for (const effect of rows) {
+      await withLogContext({ traceId: effect.trace_id ?? undefined, agentId: effect.agent_id }, () => markInterrupted(tx, effect, "stalled_after_start"));
+    }
     return rows.length;
   });
 }
@@ -467,6 +507,7 @@ export async function resolveUnknownEffect(
     if (!sent) await releaseQuota(tx, effect.skill_id, attempt?.response?.counterDay);
     const status = sent ? "sent" : "failed";
     await setStatus(tx, effect, status);
+    log.info("outbox.resolved", { effectId: effect.id, resolution, attempt: attempt?.attempt ?? null });
     await audit(tx, {
       agentId: effect.agent_id,
       actor,

@@ -601,7 +601,7 @@ test("health reports the queue, the oldest due job, unknown sends and unknown ow
   await withTestSchema(async (pool) => {
     const worker = testWorker(pool, { handlers: { "mail.decide": async () => "done" } });
     const empty = await worker.health();
-    assert.deepEqual(empty, { queued: 0, oldestQueuedAgeMs: null, unknownEffects: 0, unknownNotices: 0, failedJobs: 0, inFlight: 0, alerts: [] });
+    assert.deepEqual(empty, { queued: 0, oldestQueuedAgeMs: null, unknownEffects: 0, unknownNotices: 0, failedJobs: 0, inFlight: 0, overdueSchedules: 0, stalledJobs: 0, deadJobs: 0, alerts: [] });
 
     const agent = await newAgent(pool);
     await enqueueJob(pool, { kind: "mail.decide", agentId: agent.id, refId: "due", payload: { eventId: randomUUID() }, runAfter: new Date(Date.now() - 5_000) });

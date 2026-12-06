@@ -20,8 +20,14 @@ import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import pino from "pino";
 import QRCode from "qrcode";
+import { errorFields, log as processLog, type Logger } from "../log";
 import type { IncomingMessage, MessageTarget, WhatsAppMessenger } from "./contracts";
 
+// Baileys' own logger stays silent: it prints message keys, JIDs and payloads. The connection's lifecycle is logged here instead, as
+// structured events (docs/platform/ARCHITECTURE.md, "Logs and traces"): `whatsapp.connecting`, `whatsapp.qr_ready` (pairing needed),
+// `whatsapp.connected`, `whatsapp.disconnected` (with Baileys' status code and what happens next), `whatsapp.reconnect_scheduled`
+// (attempt n, delay), `whatsapp.logged_out` and `whatsapp.rejected` (both stop the process), and `whatsapp.message_ignored` (at debug:
+// a message that is not a private text, by its content type only).
 const logger = pino({ level: "silent" });
 const MAX_MESSAGE_LENGTH = 4_096;
 const MAX_QUOTES = 512;
@@ -153,14 +159,22 @@ type TransportOptions = {
   handle: (message: IncomingMessage) => Promise<void>;
   connected: () => void | Promise<void>;
   terminal: () => void;
-  log?: (status: string) => void;
+  /** Where the lifecycle events go. Default the process logger. */
+  logger?: Pick<Logger, "debug" | "info" | "warn" | "error">;
 };
+
+/** What kind of content a message carried (`imageMessage`, `reactionMessage`, ...): a protobuf field name, never the content. */
+function contentType(message: WAMessage): string {
+  const content = normalizeMessageContent(message.message ?? undefined);
+  const type = content ? Object.keys(content).find((key) => key.endsWith("Message") || key === "conversation") : undefined;
+  return type !== undefined && /^[A-Za-z]{1,40}$/.test(type) ? type : "none";
+}
 const keyFor = (target: MessageTarget): WAMessageKey => ({ remoteJid: target.jid, id: target.id, fromMe: false });
 const targetKey = ({ jid, id }: MessageTarget) => `${jid}:${id}`;
 
 export async function createWhatsAppTransport(options: TransportOptions) {
   const auth = await openWhatsAppAuth(options.directory);
-  const log = options.log ?? console.log;
+  const log = options.logger ?? processLog;
   const qrFile = path.join(options.directory, "qr.png");
   const quotes = new Map<string, WAMessage>();
   let socket: Socket | undefined;
@@ -174,7 +188,7 @@ export async function createWhatsAppTransport(options: TransportOptions) {
   let closeWork: Promise<void> | undefined;
 
   function queueQr(work: () => Promise<void>) {
-    qrWork = qrWork.then(work).catch(() => log("WhatsApp could not update its local QR image."));
+    qrWork = qrWork.then(work).catch((error: unknown) => log.warn("whatsapp.qr_write_failed", errorFields(error)));
   }
 
   async function writeQr(qr: string) {
@@ -218,6 +232,7 @@ export async function createWhatsAppTransport(options: TransportOptions) {
   function scheduleReconnect(immediate = false) {
     if (stopped || reconnect) return;
     const delay = immediate ? 1000 : Math.min(1000 * 2 ** reconnectAttempts++, 30_000);
+    log.info("whatsapp.reconnect_scheduled", { attempt: reconnectAttempts, delayMs: delay, immediate });
     reconnect = setTimeout(() => {
       reconnect = undefined;
       connect();
@@ -226,6 +241,7 @@ export async function createWhatsAppTransport(options: TransportOptions) {
 
   function connect() {
     if (stopped || socket) return;
+    log.info("whatsapp.connecting", { attempt: reconnectAttempts, registered: auth.state.creds.registered === true });
     let current: Socket;
     try {
       current = makeWASocket({
@@ -239,8 +255,8 @@ export async function createWhatsAppTransport(options: TransportOptions) {
           ? quotes.get(targetKey({ jid: jidNormalizedUser(key.remoteJid), id: key.id }))?.message ?? undefined
           : undefined,
       });
-    } catch {
-      log("Could not open WhatsApp. Reconnecting.");
+    } catch (error) {
+      log.error("whatsapp.open_failed", { ...errorFields(error), next: "reconnect" });
       scheduleReconnect();
       return;
     }
@@ -269,8 +285,8 @@ export async function createWhatsAppTransport(options: TransportOptions) {
       if (stopped || socket !== current) return;
       try {
         auth.saveCreds(update);
-      } catch {
-        log("WhatsApp could not save authentication. Stopping the connection.");
+      } catch (error) {
+        log.error("whatsapp.creds_save_failed", { ...errorFields(error), next: "stop" });
         options.terminal();
       }
     });
@@ -279,28 +295,34 @@ export async function createWhatsAppTransport(options: TransportOptions) {
       if (qr) queueQr(async () => {
         if (socket !== current || ready || stopped) return;
         await writeQr(qr);
-        log("WhatsApp QR ready.");
+        // Pairing is needed: the QR image is in the bot's directory (never in the log).
+        log.warn("whatsapp.qr_ready", { pairingNeeded: true });
       });
       if (connection === "open") {
         ready = true;
+        const attempts = reconnectAttempts;
         reconnectAttempts = 0;
         queueQr(() => rm(qrFile, { force: true }));
-        log("WhatsApp connected.");
-        void Promise.resolve().then(options.connected).catch(() => log("Could not resume WhatsApp work."));
+        log.info("whatsapp.connected", { afterAttempts: attempts });
+        void Promise.resolve().then(options.connected).catch((error: unknown) => log.error("whatsapp.resume_failed", errorFields(error)));
       }
       if (connection !== "close") return;
       socket = undefined;
       ready = false;
       queueQr(() => rm(qrFile, { force: true }));
       const code = (lastDisconnect?.error as { output?: { statusCode?: number } } | undefined)?.output?.statusCode;
+      const reason = typeof code === "number" ? (DisconnectReason[code] ?? String(code)) : "unknown";
+      const statusCode = typeof code === "number" ? code : null;
       if (code === DisconnectReason.loggedOut || code === DisconnectReason.badSession || code === DisconnectReason.multideviceMismatch) {
-        log("WhatsApp authentication ended. Reset its authentication deliberately and pair again.");
+        // Reset the bot's authentication deliberately and pair again.
+        log.error("whatsapp.logged_out", { statusCode, reason, next: "stop" });
         options.terminal();
       } else if (code === DisconnectReason.connectionReplaced || code === DisconnectReason.forbidden) {
-        log("WhatsApp rejected this connection. Check the linked device before restarting.");
+        // Check the linked device before restarting.
+        log.error("whatsapp.rejected", { statusCode, reason, next: "stop" });
         options.terminal();
       } else {
-        log("WhatsApp disconnected. Reconnecting.");
+        log.warn("whatsapp.disconnected", { statusCode, reason, next: "reconnect" });
         scheduleReconnect(code === DisconnectReason.restartRequired);
       }
     });
@@ -310,12 +332,17 @@ export async function createWhatsAppTransport(options: TransportOptions) {
         for (const message of messages) {
           if (socket !== current || stopped) return;
           const incoming = await incomingWhatsAppText(type, message, (jid) => resolveLid(jid, !phoneFromJid(message.key.remoteJidAlt)));
-          if (!incoming || socket !== current || stopped) continue;
+          if (!incoming) {
+            // Not a private text from someone else (a group, our own message, a reaction, media, an unknown sender): nothing is handled.
+            if (message.key.fromMe === false) log.debug("whatsapp.message_ignored", { reason: message.key.participant ? "group" : "not_private_text", mediaType: contentType(message) });
+            continue;
+          }
+          if (socket !== current || stopped) continue;
           quotes.set(targetKey(incoming.target), { key: message.key, message: { conversation: incoming.text } });
           if (quotes.size > MAX_QUOTES) quotes.delete(quotes.keys().next().value!);
-          void Promise.resolve().then(() => options.handle(incoming)).catch(() => log("Could not handle a WhatsApp message."));
+          void Promise.resolve().then(() => options.handle(incoming)).catch((error: unknown) => log.error("whatsapp.handle_failed", errorFields(error)));
         }
-      }).catch(() => log("Could not read an incoming WhatsApp message."));
+      }).catch((error: unknown) => log.error("whatsapp.read_failed", errorFields(error)));
     });
   }
 

@@ -4,6 +4,7 @@ import { apiRequest, formOf, seedProcedure, testDatabaseUrl, withApi, withEnv } 
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import * as v from "valibot";
+import { captureLogs } from "../lib/log";
 import { ActivationError, BindingNotFoundError, EnrollmentProofError, FeedAlreadyEnrolledError } from "../lib/platform/activations";
 import { AgentNotFoundError } from "../lib/platform/agents";
 import {
@@ -35,16 +36,17 @@ import { createEmailSkill } from "../lib/platform/skills";
 
 const skip = !testDatabaseUrl();
 
-/** Runs fn and returns what it wrote with console.error. */
-async function logging<T>(fn: () => Promise<T> | T): Promise<{ result: T; logged: string[] }> {
-  const logged: string[] = [];
-  const original = console.error;
-  console.error = (...args: unknown[]) => void logged.push(args.join(" "));
-  try {
-    return { result: await fn(), logged };
-  } finally {
-    console.error = original;
-  }
+/**
+ * Runs fn and returns the warnings and errors it logged (the request lines aside), each as `event reason variable errorName errorCode`
+ * (the fields it has), and the raw lines, which must never carry what the error quoted.
+ */
+async function logging<T>(fn: () => Promise<T> | T): Promise<{ result: T; logged: string[]; lines: string[] }> {
+  const logs = captureLogs();
+  const result = await logs.run(fn);
+  const logged = logs.records
+    .filter((record) => (record.severity === "ERROR" || record.severity === "WARNING") && record.event !== "http.request")
+    .map((record) => [record.event, record.reason, record.variable, record.errorName, record.errorCode].filter((part) => part !== undefined).join(" "));
+  return { result, logged, lines: logs.lines };
 }
 
 const answer = async (error: unknown) => {
@@ -117,25 +119,25 @@ test("Composio failures say to import instead or to try again, and never carry t
   const { result, logged } = await logging(() => answer(new ComposioError("http", "Composio Connect answered HTTP 500: key ck_abcdef12345 rejected", 500)));
   assert.deepEqual([result.status, result.body.code], [502, "composio_unavailable"]);
   assert.ok(!result.body.error.includes("ck_") && !result.body.error.includes("rejected"));
-  assert.deepEqual(logged, ["Owner API: Composio failed (http)."]);
+  assert.deepEqual(logged, ["api.composio_failed http"]);
 });
 
 test("an unexpected failure is a 500 that logs only its class and database code, never its message", async () => {
   const secret = "duplicate key value violates unique constraint: (Please find invoice INV-1001)";
-  const { result, logged } = await logging(async () => [
+  const { result, logged, lines } = await logging(async () => [
     await answer(new Error(secret)),
     await answer(Object.assign(new Error(secret), { code: "23505" })),
     await answer("a thrown string"),
     await answer(null),
   ]);
   for (const reply of result) assert.deepEqual([reply.status, reply.body.code, reply.body.error], [500, "internal", "Something went wrong on our side. Try again."]);
-  assert.deepEqual(logged, ["Owner API failed: Error.", "Owner API failed: Error 23505.", "Owner API failed: Error.", "Owner API failed: Error."]);
-  assert.ok(!logged.join("\n").includes("INV-1001"));
+  assert.deepEqual(logged, ["api.failed Error", "api.failed Error 23505", "api.failed Error", "api.failed Error"]);
+  assert.ok(!lines.join("\n").includes("INV-1001"));
 });
 
 test("a value the database cannot take (SQLSTATE class 22) is a 400 that still logs only its class and code, and a constraint failure is still a 500", async () => {
   const secret = "invalid byte sequence for encoding UTF8: 0x00 in (Please find invoice INV-1001)";
-  const { result, logged } = await logging(async () => [
+  const { result, logged, lines } = await logging(async () => [
     await answer(Object.assign(new Error(secret), { code: "22021" })),
     await answer(Object.assign(new Error(secret), { code: "22008" })),
     await answer(Object.assign(new Error(secret), { code: "22P02" })),
@@ -145,8 +147,8 @@ test("a value the database cannot take (SQLSTATE class 22) is a 400 that still l
   for (const reply of result.slice(0, 3)) assert.deepEqual([reply.status, reply.body.code], [400, "invalid_request"]);
   assert.ok(!result[0]!.body.error.includes("INV-1001"));
   assert.deepEqual(result.slice(3).map((reply) => reply.status), [500, 500], "a unique violation and a malformed code are not data exceptions");
-  assert.deepEqual(logged.slice(0, 3), ["Owner API failed: Error 22021.", "Owner API failed: Error 22008.", "Owner API failed: Error 22P02."]);
-  assert.ok(!logged.join("\n").includes("INV-1001"));
+  assert.deepEqual(logged.slice(0, 3), ["api.failed Error 22021", "api.failed Error 22008", "api.failed Error 22P02"]);
+  assert.ok(!lines.join("\n").includes("INV-1001"));
 });
 
 test("a database that cannot be reached is a 503, however the driver says so", async () => {
@@ -231,7 +233,7 @@ test("an operator is a phone in AQD_PLATFORM_OPERATOR_PHONES, compared in canoni
   });
   const { result, logged } = await logging(() => withEnv({ AQD_PLATFORM_OPERATOR_PHONES: "+12025550100, nonsense" }, async () => isPlatformOperator("+12025550100")));
   assert.equal(result, false);
-  assert.deepEqual(logged, ["AQD_PLATFORM_OPERATOR_PHONES is not valid; nobody is an operator until it is fixed."]);
+  assert.deepEqual(logged, ["config.invalid AQD_PLATFORM_OPERATOR_PHONES"]);
 });
 
 test("platformOperatorPhones reads a comma list in international format and refuses a bad entry without echoing it", async () => {
@@ -290,7 +292,7 @@ test("withOwner and withOperator run the handler for the right person and turn w
       assert.equal((await withOwner(apiRequest(alice, "POST", "/x", { origin: "https://evil.example" }), async () => { ran = true; return json({}); })).status, 403);
       assert.equal(ran, true);
       const { logged } = await logging(async () => assert.equal((await run(alice, async () => { throw new Error("quoted mail text"); })).status, 500));
-      assert.deepEqual(logged, ["Owner API failed: Error."]);
+      assert.deepEqual(logged, ["api.failed Error"]);
 
       // Mirroring browser procedures is on request only.
       await seedProcedure(alice.user.id, "session-helper-proc-1");

@@ -5,6 +5,7 @@ import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { test } from "node:test";
 import type pg from "pg";
+import { captureLogs } from "../lib/log";
 import { withTransaction } from "../lib/platform/db";
 import { buildReference, judgeText } from "../lib/platform/owner/own-words";
 import {
@@ -36,16 +37,11 @@ import { newAgent } from "./helpers/platform-fixtures";
 
 const skip = !testDatabaseUrl();
 
-/** Collects what is logged through console.warn while fn runs. */
+/** Collects the warnings logged while fn runs, as the JSON lines the process would print. */
 async function warnings<T>(fn: () => Promise<T>): Promise<{ value: T; logged: string }> {
-  const lines: string[] = [];
-  const original = console.warn;
-  console.warn = (...args: unknown[]) => void lines.push(args.map(String).join(" "));
-  try {
-    return { value: await fn(), logged: lines.join("\n") };
-  } finally {
-    console.warn = original;
-  }
+  const logs = captureLogs();
+  const value = await logs.run(fn);
+  return { value, logged: logs.lines.filter((_, index) => logs.records[index]!.severity === "WARNING").join("\n") };
 }
 
 const base = (agentId: string, overrides: Partial<Parameters<typeof recordOwnerTurn>[1]> = {}) =>
@@ -107,7 +103,7 @@ test("nothing to record is an error, and the safe form returns null and says so 
     for (const empty of ["", "   ", "\u0000\u0000", "‮"]) await assert.rejects(recordOwnerTurn(pool, base(agent.id, { ownerText: empty })), OwnerTurnError);
     const { value, logged } = await warnings(() => recordOwnerTurnSafely(pool, base(agent.id, { ownerText: "   " })));
     assert.equal(value, null);
-    assert.match(logged, /could not be recorded \(OwnerTurnError\)/);
+    assert.match(logged, /"event":"owner\.turn_failed".*"errorName":"OwnerTurnError"/);
     assert.equal((await pool.query("select count(*)::int as n from owner_turns")).rows[0].n, 0);
   });
 });
@@ -117,7 +113,7 @@ test("recording never fails the caller: a database failure is logged by class an
     const marker = `MARKER-${randomUUID()}`;
     const { value, logged } = await warnings(() => recordOwnerTurnSafely(pool, base(randomUUID(), { ownerText: `please remember ${marker}` })));
     assert.equal(value, null, "an agent that does not exist: the foreign key refuses it");
-    assert.match(logged, /could not be recorded \(error 23503\)/);
+    assert.match(logged, /"event":"owner\.turn_failed".*"errorName":"error","errorCode":"23503"/);
     assert.ok(!logged.includes(marker));
     assert.equal(describeError(Object.assign(new Error(`quoted ${marker}`), { code: "23503" })), "Error 23503");
     assert.equal(describeError(new TypeError("x")), "TypeError");
