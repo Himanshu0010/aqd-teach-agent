@@ -3,7 +3,7 @@
 // makes for that message (lib/whatsapp/backend.ts), so the turn, the reminder or memory it leads to, and the jobs after it share it.
 import path from "node:path";
 import { listWhatsAppPhones } from "../lib/auth";
-import { newTraceId, setLogService, withLogContext } from "../lib/log";
+import { errorFields, log, newTraceId, setLogService, withLogContext } from "../lib/log";
 import { RUNS_DIR } from "../lib/store";
 import { createWhatsAppBackend } from "../lib/whatsapp/backend";
 import { createWhatsAppBot } from "../lib/whatsapp/bot";
@@ -36,23 +36,27 @@ async function main() {
   }
 
   function requestStop() {
-    void stop().catch(() => {
-      console.error("WhatsApp worker could not finish shutting down.");
+    log.info("whatsapp.stopping", {});
+    void stop().catch((error: unknown) => {
+      log.error("whatsapp.shutdown_failed", errorFields(error));
       process.exitCode = 1;
     });
   }
   try {
     await bot.ready();
-  } catch {
+  } catch (error) {
     await stop();
+    log.error("whatsapp.store_init_failed", errorFields(error));
     throw new Error("WhatsApp conversation storage could not be initialized.");
   }
   process.once("SIGINT", requestStop);
   process.once("SIGTERM", requestStop);
   transport.start();
+  log.info("whatsapp.ready", {});
 }
 
-void main().catch(() => {
-  console.error("WhatsApp worker could not start. Check its conversation database, authentication storage, and backend configuration.");
+void main().catch((error: unknown) => {
+  // Check the conversation database, the authentication storage and the backend configuration (AQD_WHATSAPP_RPC_TOKEN).
+  log.error("whatsapp.start_failed", errorFields(error));
   process.exitCode = 1;
 });
