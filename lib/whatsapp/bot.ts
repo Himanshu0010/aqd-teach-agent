@@ -1,5 +1,20 @@
+// The WhatsApp bot: one conversation per owner's phone, serialised per chat.
+//
+// Logs (docs/platform/ARCHITECTURE.md, "Logs and traces"), each incoming message under its own trace (scripts/whatsapp.ts starts it,
+// and lib/whatsapp/backend.ts carries it to the app on every call for that message): `whatsapp.message_received` (masked phone, the
+// message id, a length bucket), `whatsapp.message_ignored` (not authorized, a duplicate), `whatsapp.turn` (what the turn came to: a
+// reply, a clarification, a start, a control, empty, a secure redirect, or an error; with its duration), `whatsapp.reply_sent` or
+// `whatsapp.reply_failed`. Each notice is delivered under the notice's own trace: `whatsapp.notice_sent`, `whatsapp.notice_failed`,
+// `whatsapp.notice_acked`. The notice poll logs `whatsapp.notices_claimed` only when it found some, and its failures once per change.
+// Never the text of a message, a reply or a notice.
+//
+// The background loops (run polling, the notice poll, the history sweep) never run in the context of the message that happened to wake
+// them: their entry points and timers start from an empty log context (`withoutLogContext`), or one owner's trace would be carried into
+// another owner's calls. A run is polled under the trace of the message that started it (kept in `state.active.traceId`), and each
+// notice poll under a new trace of its own, which its claim call carries to the app.
 import { createHash } from "node:crypto";
 import path from "node:path";
+import { currentTraceId, errorFields, lengthBucket, log, maskPhoneNumber, newTraceId, withLogContext, withoutLogContext } from "../log";
 import { ownerTurnRetentionDays } from "../platform/config";
 import { RUNS_DIR } from "../store";
 import { FINISHED } from "../types";
@@ -136,6 +151,25 @@ export function createWhatsAppBot(backend: WhatsAppBackend, {
   let scanning = false;
   const polling = new Set<string>();
   let closed = false;
+  /** Whether the last notice poll failed: its failures are logged when this changes, not every 30 s. */
+  let noticePollFailing = false;
+  /** What each message's turn came to, by message id, for its `whatsapp.turn` line. */
+  const turnOutcomes = new Map<string, string>();
+  const noteTurn = (message: IncomingMessage, outcome: string) => {
+    turnOutcomes.set(message.target.id, outcome);
+  };
+
+  /** Sends one message and logs `whatsapp.reply_sent` or `whatsapp.reply_failed` (its length bucket, never its text); a failure is rethrown. */
+  async function sendReply(target: MessageTarget, text: string, purpose: string, delivery?: string): Promise<string | undefined> {
+    try {
+      const id = await messenger.reply(target, text, delivery);
+      log.info("whatsapp.reply_sent", { purpose, length: lengthBucket(text.length) });
+      return id;
+    } catch (error) {
+      log.warn("whatsapp.reply_failed", { purpose, ...errorFields(error), connected: messenger.ready?.() ?? null });
+      throw error;
+    }
+  }
 
   function serial<T>(phone: string, fn: () => Promise<T>) {
     const work = (locks.get(phone) ?? Promise.resolve()).catch(() => {}).then(fn);
@@ -201,7 +235,7 @@ export function createWhatsAppBot(backend: WhatsAppBackend, {
     const active = state.active;
     if (closed || active?.phase !== "finishing") return;
     if (!active.replied) {
-      await messenger.reply(active.target, active.text, deliveryId(active.target, "final"));
+      await sendReply(active.target, active.text, "run_final", deliveryId(active.target, "final"));
       active.replied = true;
       await stateStore.save(state, remember(state, Date.now(), { role: "assistant", text: active.text }));
     }
@@ -221,17 +255,22 @@ export function createWhatsAppBot(backend: WhatsAppBackend, {
     const notice = waitingText(run);
     const preview = approvalPreview(run);
     if (!notice || !run.checkpoint || (active.prompt?.checkpoint === run.checkpoint && active.prompt.approvalPrompt === preview)) return;
-    const messageId = await messenger.reply(active.target, notice, deliveryId(active.target, preview ? `${run.checkpoint}:${digest(preview)}` : run.checkpoint));
+    const messageId = await sendReply(active.target, notice, preview ? "run_approval" : "run_question", deliveryId(active.target, preview ? `${run.checkpoint}:${digest(preview)}` : run.checkpoint));
     if (preview && !messageId) throw new Error("Approval prompt delivery was not confirmed.");
     const sentAt = Date.now();
     active.prompt = { checkpoint: run.checkpoint, messageId, sentAt, approvalPrompt: preview };
     await stateStore.save(state, remember(state, sentAt, { role: "assistant", text: notice }));
   }
 
+  /** One poll of a phone's active run, under the trace of the message that started it (none for a run saved before runs kept one). */
   async function tick(phone: string) {
     const state = await stateStore.read(phone);
     const active = state.active;
     if (!active || closed) return;
+    return withLogContext({ traceId: active.traceId }, () => advance(phone, state, active));
+  }
+
+  async function advance(phone: string, state: ChatState, active: ActiveRun) {
     if (!(await backend.authorize(phone))) {
       const key = targetKey(active.target);
       cancelTimer(key);
@@ -262,6 +301,7 @@ export function createWhatsAppBot(backend: WhatsAppBackend, {
         receivedAt: active.receivedAt,
         skillId: active.skillId,
         title: active.title,
+        ...(active.traceId === undefined ? {} : { traceId: active.traceId }),
         runId: run.id,
       };
       await stateStore.save(state);
@@ -286,8 +326,9 @@ export function createWhatsAppBot(backend: WhatsAppBackend, {
     }
   }
 
+  /** Polls every active run, outside the context of whatever called it (a message's turn, a timer): each tick takes its run's own trace. */
   function wake() {
-    void poll().catch(() => {});
+    withoutLogContext(() => void poll().catch(() => {}));
   }
 
   /**
@@ -304,28 +345,48 @@ export function createWhatsAppBot(backend: WhatsAppBackend, {
    * once: a send that fails after the connection looked up is not told to the app, so the app's hold on the notice runs out and it
    * becomes unknown (never sent again). Only a send that provably never left (the connection was down) is reported as not sent.
    */
+  /**
+   * The answer to the app for a notice, logged as `whatsapp.notice_acked`: whether the app recorded it. A failed answer is not retried:
+   * the app's hold on the notice runs out and it becomes unknown, which is what an unanswered send must become.
+   */
+  async function ack(notice: WhatsAppNotice, result: { sent: boolean; providerId?: string }) {
+    try {
+      const recorded = await backend.ackNotice(notice.id, result);
+      log.info("whatsapp.notice_acked", { noticeId: notice.id, sent: result.sent, recorded });
+    } catch (error) {
+      log.warn("whatsapp.notice_ack_failed", { noticeId: notice.id, sent: result.sent, ...errorFields(error), ...(error instanceof WhatsAppBackendError ? { httpStatus: error.status } : {}) });
+    }
+  }
+
   async function deliverNotice(notice: WhatsAppNotice) {
     if (!VALID_PHONE.test(notice.phone)) return;
-    await serial(notice.phone, async () => {
-      if (closed) return unsent(notice);
-      const target: MessageTarget = { jid: `${notice.phone.slice(1)}@s.whatsapp.net`, id: notice.id, unsolicited: true };
-      const text = limit(notice.text, REPLY_LIMIT);
-      let providerId: string | undefined;
-      try {
-        providerId = await messenger.reply(target, text, deliveryId(target, "notice"));
-      } catch {
-        if (messenger.ready?.() === false) await backend.ackNotice(notice.id, { sent: false }).catch(() => {});
-        return;
-      }
-      await backend.ackNotice(notice.id, { sent: true, ...(providerId === undefined ? {} : { providerId }) }).catch(() => {});
-      try {
-        const state = await stateStore.read(notice.phone);
-        // A reminder is the owner's own note, so its history entry is a marker: a forget could not otherwise be sure to reach every copy.
-        await stateStore.save(state, remember(state, Date.now(), { role: "assistant", text: notice.logAs ?? text }));
-      } catch {
-        // The notice is sent and answered; only the note of it in the chat's history is lost.
-      }
-    });
+    // Under the notice's own trace (the turn that asked for a reminder, the schedule's occurrence), so its delivery and the app's record
+    // of it join the rest of its story; a notice from before traces existed gets a new one.
+    await withLogContext({ traceId: notice.traceId ?? newTraceId(), noticeId: notice.id }, () =>
+      serial(notice.phone, async () => {
+        if (closed) return unsent(notice);
+        const target: MessageTarget = { jid: `${notice.phone.slice(1)}@s.whatsapp.net`, id: notice.id, unsolicited: true };
+        const text = limit(notice.text, REPLY_LIMIT);
+        let providerId: string | undefined;
+        try {
+          providerId = await messenger.reply(target, text, deliveryId(target, "notice"));
+        } catch (error) {
+          const connectionDown = messenger.ready?.() === false;
+          log.warn("whatsapp.notice_failed", { noticeId: notice.id, phone: maskPhoneNumber(notice.phone), ...errorFields(error), connectionDown });
+          if (connectionDown) await ack(notice, { sent: false });
+          return;
+        }
+        log.info("whatsapp.notice_sent", { noticeId: notice.id, phone: maskPhoneNumber(notice.phone), length: lengthBucket(text.length) });
+        await ack(notice, { sent: true, ...(providerId === undefined ? {} : { providerId }) });
+        try {
+          const state = await stateStore.read(notice.phone);
+          // A reminder is the owner's own note, so its history entry is a marker: a forget could not otherwise be sure to reach every copy.
+          await stateStore.save(state, remember(state, Date.now(), { role: "assistant", text: notice.logAs ?? text }));
+        } catch {
+          // The notice is sent and answered; only the note of it in the chat's history is lost.
+        }
+      }),
+    );
   }
 
   /** Asks the app for notices to send and sends them, one batch at a time. Does nothing while the connection is down: a claimed notice is held for two minutes. */
@@ -333,7 +394,18 @@ export function createWhatsAppBot(backend: WhatsAppBackend, {
     if (delivering || closed || messenger.ready?.() === false) return;
     delivering = true;
     try {
-      for (const notice of await backend.claimNotices(NOTICE_BATCH)) {
+      let notices: WhatsAppNotice[];
+      try {
+        notices = await backend.claimNotices(NOTICE_BATCH);
+      } catch (error) {
+        if (!noticePollFailing) log.warn("whatsapp.notice_poll_failed", { ...errorFields(error), ...(error instanceof WhatsAppBackendError ? { httpStatus: error.status } : {}) });
+        noticePollFailing = true;
+        throw error;
+      }
+      if (noticePollFailing) log.info("whatsapp.notice_poll_recovered", {});
+      noticePollFailing = false;
+      if (notices.length > 0) log.info("whatsapp.notices_claimed", { notices: notices.length });
+      for (const notice of notices) {
         if (closed) await unsent(notice);
         else await deliverNotice(notice).catch(() => {});
       }
@@ -342,8 +414,9 @@ export function createWhatsAppBot(backend: WhatsAppBackend, {
     }
   }
 
+  /** A notice poll under a new trace of its own, whoever woke it: the claim and its `whatsapp.notices_claimed` line share it with the app's. */
   function wakeNotices() {
-    void pollNotices().catch(() => {});
+    withoutLogContext(() => withLogContext({ traceId: newTraceId() }, () => void pollNotices().catch(() => {})));
   }
 
   /**
@@ -371,17 +444,21 @@ export function createWhatsAppBot(backend: WhatsAppBackend, {
   }
 
   function wakeSweep() {
-    void sweepHistory().catch(() => console.error("WhatsApp worker could not sweep its old conversation history."));
+    withoutLogContext(() => void sweepHistory().catch((error: unknown) => log.error("whatsapp.history_sweep_failed", errorFields(error))));
   }
 
   function resume() {
     if (closed) return;
-    pollTimer ??= setInterval(wake, pollIntervalMs);
-    pollTimer.unref?.();
-    noticeTimer ??= setInterval(wakeNotices, noticePollMs);
-    noticeTimer.unref?.();
-    sweepTimer ??= setInterval(wakeSweep, SWEEP_INTERVAL);
-    sweepTimer.unref?.();
+    // The timers are made outside the caller's context too: a timer runs in the context it was created in, and the first resume() can
+    // come from inside a message's turn (prepareRun).
+    withoutLogContext(() => {
+      pollTimer ??= setInterval(wake, pollIntervalMs);
+      pollTimer.unref?.();
+      noticeTimer ??= setInterval(wakeNotices, noticePollMs);
+      noticeTimer.unref?.();
+      sweepTimer ??= setInterval(wakeSweep, SWEEP_INTERVAL);
+      sweepTimer.unref?.();
+    });
     wake();
     wakeNotices();
     wakeSweep();
@@ -408,7 +485,7 @@ export function createWhatsAppBot(backend: WhatsAppBackend, {
   /** `kept` is what the short history keeps in place of the reply (a marker for a view of what the agent stored about the owner). */
   async function conversationalReply(state: ChatState, message: IncomingMessage, text: string, reaction: Reaction = "✅", kept?: string) {
     const replyText = limit(text, REPLY_LIMIT);
-    await messenger.reply(message.target, replyText);
+    await sendReply(message.target, replyText, "reply");
     await stateStore.save(state, remember(state, Date.now(), { role: "assistant", text: kept ?? replyText }));
     await finishReaction(message.target, reaction).catch(() => {});
   }
@@ -432,6 +509,7 @@ export function createWhatsAppBot(backend: WhatsAppBackend, {
   }
 
   async function openSecurely(state: ChatState, message: IncomingMessage, url?: string) {
+    noteTurn(message, "secure_redirect");
     delete state.pending;
     await conversationalReply(state, message, `Open the Teach Agent dashboard to continue securely.${dashboard(url)}`, "❓");
   }
@@ -459,6 +537,7 @@ export function createWhatsAppBot(backend: WhatsAppBackend, {
     };
 
     delete state.pending;
+    const traceId = currentTraceId();
     state.active = {
       phase: "starting",
       target: message.target,
@@ -466,6 +545,7 @@ export function createWhatsAppBot(backend: WhatsAppBackend, {
       receivedAt,
       skillId: skill.id,
       title: skill.title,
+      ...(traceId === null ? {} : { traceId }),
       inputs,
       intent,
     };
@@ -564,6 +644,7 @@ export function createWhatsAppBot(backend: WhatsAppBackend, {
 
     const decision = await backend.respond(state.phone, context);
     if (decision.forgotAt !== undefined) await forgetBefore(state, decision.forgotAt);
+    noteTurn(message, decision.kind === "reply" ? (decision.clarification ? "clarification" : "reply") : decision.kind);
 
     if (decision.kind === "start") {
       return prepareRun(state, message, decision, pending?.request ?? text, receivedAt);
@@ -589,11 +670,21 @@ export function createWhatsAppBot(backend: WhatsAppBackend, {
   async function handle(message: IncomingMessage) {
     if (closed || !VALID_PHONE.test(message.phone) || !message.target.id || !message.target.jid) return;
     const receivedAt = Date.now();
+    const started = performance.now();
+    const about = { phone: maskPhoneNumber(message.phone), messageId: message.target.id };
+    log.info("whatsapp.message_received", { ...about, length: lengthBucket(message.text.length), quoted: message.quotedId !== undefined, mediaType: "text" });
     await serial(message.phone, async () => {
-      if (closed || !(await backend.authorize(message.phone))) return;
+      if (closed) return;
+      if (!(await backend.authorize(message.phone))) {
+        log.info("whatsapp.message_ignored", { ...about, reason: "not_authorized" });
+        return;
+      }
       const state = await stateStore.read(message.phone);
       const id = message.target.id;
-      if (state.seen.includes(id)) return;
+      if (state.seen.includes(id)) {
+        log.info("whatsapp.message_ignored", { ...about, reason: "duplicate" });
+        return;
+      }
       state.seen = [...state.seen.slice(-(HISTORY_LIMIT - 1)), id];
       const key = targetKey(message.target);
       await stateStore.save(state);
@@ -601,10 +692,22 @@ export function createWhatsAppBot(backend: WhatsAppBackend, {
       await react(message.target, "👀").catch(() => {});
       scheduleWorking(message.target, receivedAt);
       const text = limit(message.text, 4096);
+      const turnDone = (fields: Record<string, string | number | boolean>) => {
+        const outcome = turnOutcomes.get(id) ?? "reply";
+        turnOutcomes.delete(id);
+        log.info("whatsapp.turn", { ...about, outcome, ...fields, durationMs: Math.round(performance.now() - started) });
+      };
       try {
-        if (!text) return await conversationalReply(state, message, "Tell me what you’d like me to do.", "❓");
+        if (!text) {
+          noteTurn(message, "empty");
+          await conversationalReply(state, message, "Tell me what you’d like me to do.", "❓");
+          return turnDone({});
+        }
         await applyConversation(state, message, text, receivedAt);
+        turnDone({});
       } catch (error) {
+        turnOutcomes.set(id, "error");
+        turnDone({ ...errorFields(error), ...(error instanceof WhatsAppBackendError ? { httpStatus: error.status } : {}) });
         if (state.active?.requestId === runRequestId(message)) return;
         await conversationalReply(state, message, error instanceof WhatsAppBackendError && error.status < 500 ? (error.message || errorMessage) : errorMessage, "⚠️").catch(() => {});
       } finally {

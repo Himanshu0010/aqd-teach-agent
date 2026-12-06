@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
-import { format } from "node:util";
 import { test } from "node:test";
 import type pg from "pg";
+import { captureLogs, newTraceId, TRACE_HEADER } from "../lib/log";
 import { closePlatformPool } from "../lib/platform/db";
 import { sha256Hex } from "../lib/platform/digest";
 import { MAX_INGRESS_BODY_BYTES } from "../lib/platform/mail/ingress";
@@ -52,14 +52,22 @@ async function withRoute(fn: (pool: pg.Pool) => Promise<void>, logs: string[] = 
   );
 }
 
-/** Runs fn while console output (warn, error, log, info) is collected into `logs`. */
+/** Every line any test of this file logged through the route, info included: none may ever carry mail content or a secret. */
+const everything: string[] = [];
+
+/**
+ * Runs fn while its log lines are captured: the warnings and errors (the request's own `http.request` line aside) go into `logs` as the
+ * JSON lines the process would print, and every line into `everything`.
+ */
 async function collecting<T>(logs: string[], fn: () => Promise<T>): Promise<T> {
-  const original = { warn: console.warn, error: console.error, log: console.log, info: console.info };
-  for (const name of Object.keys(original) as (keyof typeof original)[]) console[name] = (...args: unknown[]) => void logs.push(format(...args));
+  const capture = captureLogs();
   try {
-    return await fn();
+    return await capture.run(fn);
   } finally {
-    Object.assign(console, original);
+    everything.push(...capture.lines);
+    capture.records.forEach((record, index) => {
+      if ((record.severity === "WARNING" || record.severity === "ERROR") && record.event !== "http.request") logs.push(capture.lines[index]!);
+    });
   }
 }
 
@@ -90,7 +98,8 @@ test("a signed delivery is committed and answered 200 with its status and event 
     const again = await json(await POST(await ingressRequest(ingressBody(mail))));
     assert.deepEqual(again, { status: "duplicate", eventId: body.eventId });
   }, logs);
-  assert.deepEqual(logs, [], "an accepted delivery logs nothing");
+  assert.deepEqual(logs, [], "an accepted delivery logs no warning and no error");
+  assert.doesNotMatch(everything.join("\n"), /never reach a log|route-1@vendor/, "nor its text or its Message-ID");
 });
 
 test("mail from a stranger and mail to another address are answered 200 so the Worker does not retry them", { skip }, async () => {
@@ -126,11 +135,44 @@ test("a bad signature, a stale timestamp, or a tampered body is answered 401 and
     assert.equal(await countRows(pool, "select 1 from inbound_events"), events);
     assert.equal(await countRows(pool, "select 1 from jobs where kind = 'mail.decide'"), 0);
   }, logs);
-  assert.ok(logs.some((line) => /refused a request: bad_signature/.test(line)), "the operator can see why, as a code");
-  assert.ok(logs.some((line) => /refused a request: stale/.test(line)));
-  const everything = logs.join("\n");
-  assert.doesNotMatch(everything, /Secret text/);
-  assert.ok(!everything.includes(INGRESS_CREDENTIALS.secret));
+  assert.ok(logs.some((line) => /"event":"mail\.ingress\.signature_rejected".*"reason":"bad_signature"/.test(line)), "the operator can see why, as a code");
+  assert.ok(logs.some((line) => /"event":"mail\.ingress\.signature_rejected".*"reason":"stale"/.test(line)));
+  assert.doesNotMatch(everything.join("\n"), /Secret text/);
+  assert.ok(!everything.join("\n").includes(INGRESS_CREDENTIALS.secret));
+});
+
+test("a request that is not signed cannot choose its trace: its lines and its answer are under a new one, and only a good signature adopts the header", { skip }, async () => {
+  const victim = newTraceId();
+  const capture = captureLogs();
+  await withRoute(async (pool) => {
+    const feed = await seedFeed(pool, { mode: "live" });
+    await capture.run(async () => {
+      const unsigned = await POST(new Request("http://localhost/api/platform/ingress/email", { method: "POST", headers: { [TRACE_HEADER]: victim }, body: "{}" }));
+      assert.equal(unsigned.status, 401);
+      assert.match(unsigned.headers.get(TRACE_HEADER) ?? "", /^[0-9a-f]{32}$/);
+      assert.notEqual(unsigned.headers.get(TRACE_HEADER), victim, "the answer does not echo the trace an outsider chose");
+      const badSignature = await ingressRequest(ingressBody(feed.mail({ text: "x" })), { secret: "y".repeat(48) });
+      const forged = new Headers(badSignature.headers);
+      forged.set(TRACE_HEADER, victim);
+      assert.equal((await POST(new Request(badSignature.url, { method: "POST", headers: forged, body: await badSignature.text() }))).status, 401);
+
+      // The same header on a request the Email Worker signed is believed, from the signature check on.
+      const signed = await ingressRequest(ingressBody(feed.mail({ messageId: "<adopted@vendor.example.com>", text: "y" })));
+      const headers = new Headers(signed.headers);
+      const workerTrace = newTraceId();
+      headers.set(TRACE_HEADER, workerTrace);
+      const accepted = await POST(new Request(signed.url, { method: "POST", headers, body: await signed.text() }));
+      assert.equal(accepted.status, 200);
+      assert.equal(accepted.headers.get(TRACE_HEADER), workerTrace);
+      const adopted = capture.records.filter((record) => record.traceId === workerTrace).map((record) => record.event);
+      for (const event of ["mail.ingress.received", "mail.ingress.verified", "mail.ingress.stored", "http.request"]) assert.ok(adopted.includes(event), `${event} is under the Worker's trace`);
+    });
+  });
+  const named = capture.records.filter((record) => record.traceId === victim);
+  assert.deepEqual(named, [], "no line carries the trace an unsigned request named");
+  const rejected = capture.named("mail.ingress.signature_rejected");
+  assert.equal(rejected.length, 2);
+  for (const line of rejected) assert.match(String(line.traceId), /^[0-9a-f]{32}$/);
 });
 
 test("a signed body that is not an ingress body, or whose raw message does not match its digest, is answered 400", { skip }, async () => {
@@ -203,8 +245,8 @@ test("missing ingress credentials are a 503 that names the variable in the log a
     { AQD_EMAIL_INGRESS_SECRET: "too short" },
   );
   assert.equal(logs.length, 1);
-  assert.match(logs[0]!, /Platform email ingress failed: AQD_EMAIL_INGRESS_SECRET must be at least 32 bytes/);
-  assert.doesNotMatch(logs[0]!, /too short|Never logged/);
+  assert.match(logs[0]!, /"event":"mail\.ingress\.failed".*"reason":"config","variable":"AQD_EMAIL_INGRESS_SECRET"/);
+  assert.doesNotMatch(everything.join("\n"), /too short|Never logged/);
 });
 
 test("a database error is a 503 and the log has the error class and code, never mail", async () => {
@@ -220,10 +262,9 @@ test("a database error is a 503 and the log has the error class and code, never 
     ),
   );
   assert.equal(logs.length, 1);
-  assert.match(logs[0]!, /^Platform email ingress failed: \w+( ECONNREFUSED)?\.$/);
-  const everything = logs.join("\n");
-  assert.doesNotMatch(everything, /Confidential/);
-  assert.ok(!everything.includes(INGRESS_CREDENTIALS.secret));
+  assert.match(logs[0]!, /"event":"mail\.ingress\.failed".*"reason":"error","errorName":"\w+"(,"errorCode":"ECONNREFUSED")?\}$/);
+  assert.doesNotMatch(everything.join("\n"), /Confidential/);
+  assert.ok(!everything.join("\n").includes(INGRESS_CREDENTIALS.secret));
 });
 
 test("a fault while recording a delivery is a 503 with nothing committed, and the Worker's retry is then admitted", { skip }, async () => {
@@ -247,9 +288,9 @@ test("a fault while recording a delivery is a 503 with nothing committed, and th
     assert.equal(body.status, "admitted");
     assert.equal(await countRows(pool, "select 1 from jobs where kind = 'mail.decide' and ref_id = $1", [body.eventId]), 1);
   }, logs);
-  assert.equal(logs.length, 1, "only the failure is logged");
-  assert.match(logs[0]!, /^Platform email ingress failed: \w+ P0001\.$/);
-  assert.doesNotMatch(logs.join("\n"), /never reach a log|injected/);
+  assert.equal(logs.length, 1, "only the failure is a warning or an error");
+  assert.match(logs[0]!, /"event":"mail\.ingress\.failed".*"errorName":"\w+","errorCode":"P0001"/);
+  assert.doesNotMatch(everything.join("\n"), /never reach a log|injected/);
 });
 
 test("the route accepts POST only and runs on Node", () => {
@@ -276,5 +317,6 @@ test("an unattributable message whose authentication ended in a transient error 
     assert.equal(retried.status, 200);
     assert.equal((await json(retried)).status, "admitted");
   }, logs);
-  assert.ok(!logs.join("\n").includes("Text that must never reach a log."), "no mail content reached the log");
+  assert.ok(!everything.join("\n").includes("Text that must never reach a log."), "no mail content reached the log");
+  assert.ok(logs.some((line) => /"event":"mail\.ingress\.failed".*"reason":"temperror"/.test(line)), "the retry is explained by a code");
 });

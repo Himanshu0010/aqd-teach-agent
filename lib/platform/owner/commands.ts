@@ -10,6 +10,7 @@
 // The registry is module-level and ignores a duplicate name, so registering a feature twice is one command. A feature
 // registers at the bottom of its own module (this file registers HELP and PROFILE); nothing pins the whole list, and HELP
 // is built from whatever is registered.
+import { log } from "../../log";
 import type { PersonalAgent } from "../agents";
 import type { Queryable } from "../db";
 import { dashboardHomeUrl } from "../whatsapp";
@@ -81,7 +82,7 @@ export function findOwnerCommand(message: string): OwnerCommand | undefined {
     try {
       if (command.match(text)) return command;
     } catch {
-      console.warn(`The WhatsApp command ${command.name} failed to match a message and was skipped.`);
+      log.warn("owner.command_match_failed", { command: command.name, outcome: "skipped" });
     }
   }
   return undefined;

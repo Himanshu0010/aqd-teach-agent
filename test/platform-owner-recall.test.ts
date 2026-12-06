@@ -6,6 +6,7 @@ import { randomUUID } from "node:crypto";
 import { test } from "node:test";
 import type pg from "pg";
 import * as v from "valibot";
+import { captureLogs } from "../lib/log";
 import { setActivation } from "../lib/platform/activations";
 import { SkillRecall, type Rule } from "../lib/platform/contracts";
 import { ownerContext } from "../lib/platform/owner/context";
@@ -214,16 +215,12 @@ test("a prompt that was scrubbed when the turn was stored is still found, and an
 });
 
 test("a recall that cannot be rebuilt is logged by class and code, and never fails the action it follows", async () => {
-  const lines: string[] = [];
-  const original = console.warn;
-  console.warn = (...args: unknown[]) => void lines.push(args.map(String).join(" "));
-  try {
+  const logs = captureLogs();
+  await logs.run(async () => {
     const failing = { query: async () => { throw Object.assign(new Error("relation \"skills\" holds the secret hunter22"), { code: "42P01" }); } };
     await refreshSkillRecallSafely(failing as never, randomUUID(), randomUUID());
-  } finally {
-    console.warn = original;
-  }
-  assert.equal(lines.length, 1);
-  assert.match(lines[0]!, /Error 42P01/);
-  assert.ok(!lines[0]!.includes("hunter22"));
+  });
+  assert.equal(logs.lines.length, 1);
+  assert.deepEqual([logs.records[0]!.event, logs.records[0]!.errorName, logs.records[0]!.errorCode], ["owner.recall_refresh_failed", "Error", "42P01"]);
+  assert.ok(!logs.lines[0]!.includes("hunter22"));
 });

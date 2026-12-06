@@ -193,11 +193,18 @@ export async function handleMemoryReview(
   context: { signal?: AbortSignal } = {},
 ): Promise<"done" | "retry"> {
   const { turnId } = parseJobPayload("memory.review", job.payload);
-  if (!isUuid(turnId) || !memoryReviewEnabled()) return "done";
+  const skipped = (reason: string) => {
+    deps.log?.("memory.review_skipped", { jobId: job.id, agentId: job.agentId, turnId, reason });
+    return "done" as const;
+  };
+  if (!isUuid(turnId)) return skipped("invalid_turn");
+  if (!memoryReviewEnabled()) return skipped("review_off");
   const turn = await loadTurn(db, job.agentId, turnId);
   // Gone (retention, a forget) or said before a forget: nothing of it may be kept. Not a kind that is reviewed: nothing to read.
-  if (turn === null || turn.forgotten || !(REVIEWED_KINDS as readonly string[]).includes(turn.kind)) return "done";
-  if (turn.owner_text.trim().length < MIN_REVIEW_CHARS) return "done";
+  if (turn === null) return skipped("turn_gone");
+  if (turn.forgotten) return skipped("forgotten");
+  if (!(REVIEWED_KINDS as readonly string[]).includes(turn.kind)) return skipped("not_reviewed_kind");
+  if (turn.owner_text.trim().length < MIN_REVIEW_CHARS) return skipped("too_short");
   if (context.signal?.aborted) return "done"; // The lease is gone: no model call for a job another worker may hold.
 
   const input = await buildReviewInput(db, job.agentId, job.id, turn);
@@ -234,6 +241,8 @@ export async function handleMemoryReview(
   }
   await clearIfForgotten();
   const proposed = counts.proposed + result.output.profile.length;
+  // "Nothing to save" is the usual answer: one line that says so, with nothing else to count.
+  if (proposed === 0) deps.log?.("memory.review_done", { jobId: job.id, agentId: job.agentId, turnId, proposed: 0 });
   if (proposed > 0) {
     deps.log?.("memory.review_done", {
       jobId: job.id,

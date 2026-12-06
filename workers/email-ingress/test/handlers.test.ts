@@ -3,7 +3,7 @@ import { test } from "node:test";
 import PostalMime from "postal-mime";
 import * as v from "valibot";
 import { IngressBody, SendBody } from "../../../lib/platform/contracts";
-import { handleEmail, handleFetch, MAX_DRAIN_BYTES, MAX_RAW_BYTES, MAX_SEND_BODY_BYTES } from "../src/handlers";
+import { handleEmail, handleFetch, MAX_DRAIN_BYTES, MAX_RAW_BYTES, MAX_SEND_BODY_BYTES, TRACE_HEADER } from "../src/handlers";
 import { signRequest, verifyRequest } from "../src/signing";
 import {
   AGENT,
@@ -39,6 +39,8 @@ test("handleEmail posts a signed IngressBody that the app's contract accepts", a
   const body = init.body as string;
   const headers = new Headers(init.headers);
   assert.equal(headers.get("content-type"), "application/json");
+  // The delivery's trace starts at the Worker: 32 hex characters, the shape the app adopts.
+  assert.match(headers.get(TRACE_HEADER) ?? "", /^[0-9a-f]{32}$/);
 
   const parsed = v.parse(IngressBody, JSON.parse(body));
   assert.equal(parsed.v, 1);

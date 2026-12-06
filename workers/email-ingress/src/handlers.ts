@@ -16,6 +16,8 @@ const HEAD_BYTES = 64 * 1024;
 /** The app's verifier refuses bodies over 1 MiB, so the Worker refuses them before verifying anything. */
 export const MAX_SEND_BODY_BYTES = 1024 * 1024;
 const INGRESS_TIMEOUT_MS = 25_000;
+/** The header the app reads a trace id from (lib/log.ts TRACE_HEADER). */
+export const TRACE_HEADER = "x-aqd-trace-id";
 
 // ---------------------------------------------------------------------------------------------------------------
 // Inbound mail
@@ -59,9 +61,12 @@ export async function handleEmail(message: EmailMessageLike, env: Env, deps: Dep
     cfAuthenticationResults: firstAuthenticationResults(raw.head),
   });
   const headers = await signRequest({ secret: env.INGRESS_SECRET, keyId: env.INGRESS_KEY_ID, method: "POST", pathname: ingress.pathname, body, timestamp: seconds(now) });
+  // The delivery's trace starts here (docs/platform/ARCHITECTURE.md, "Logs and traces"): the app adopts it, so the event, its decision
+  // and its send carry it. It is outside the signature on purpose: the app accepts only the shape of a trace id, which proves nothing.
+  const traceId = deps.randomUUID().replaceAll("-", "");
   const response = await deps.fetch(ingress.href, {
     method: "POST",
-    headers: { "content-type": "application/json", ...headers },
+    headers: { "content-type": "application/json", [TRACE_HEADER]: traceId, ...headers },
     body,
     // workerd does not implement "error"; "manual" returns a 3xx as-is, and any non-2xx answer is handled below.
     redirect: "manual",

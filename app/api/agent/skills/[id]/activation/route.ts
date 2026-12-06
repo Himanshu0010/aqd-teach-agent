@@ -7,7 +7,8 @@ import { getActivation, setActivation } from "@/lib/platform/activations";
 import { refreshSkillRecallSafely } from "@/lib/platform/owner/recall";
 import { recordActivationTurn } from "@/lib/platform/owner/record";
 import { ensureDefaultSchedules } from "@/lib/platform/owner/schedules";
-import { describeError } from "@/lib/platform/owner/turns";
+import { log } from "@/lib/log";
+import { failureFields } from "@/lib/platform/owner/turns";
 import { getVersion } from "@/lib/platform/skills";
 import { activationView } from "@/lib/platform/views";
 
@@ -46,9 +47,18 @@ export async function POST(req: Request, ctx: RouteContext<"/api/agent/skills/[i
       try {
         await ensureDefaultSchedules(db, agent.id);
       } catch (error) {
-        console.warn(`The default schedules could not be created (${describeError(error)}).`);
+        log.warn("schedules.defaults_failed", failureFields(error));
       }
     }
+    log.info("activation.changed", {
+      skillId: id,
+      versionId: activation.versionId,
+      mode: activation.mode,
+      previousMode: previous?.mode ?? null,
+      generation: activation.generation,
+      recipients: activation.allowedRecipients.length,
+      dailyCap: activation.dailyCap,
+    });
     return json(await activationView(db, agent.id, activation));
   });
 }
