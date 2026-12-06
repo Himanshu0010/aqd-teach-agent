@@ -24,6 +24,7 @@ import type {
   Weekday,
 } from "@/lib/platform/contracts";
 import type {
+  CapturedMessageView,
   ConnectionView,
   EmailSkillDetail,
   ForgetResponse,
@@ -763,6 +764,22 @@ export function describeIdentity(identity: string | null): string {
   if (identity.startsWith("list:")) return `Mailing list ${identity.slice(5)}`;
   if (identity.startsWith("sender:")) return `Sender ${identity.slice(7)}`;
   return identity;
+}
+
+const dateTimeSeconds = new Intl.DateTimeFormat(undefined, { dateStyle: "medium", timeStyle: "medium" });
+
+/**
+ * One captured test message, in lines that tell several apart without showing any of their content: the feed it would
+ * connect, that it carries this skill's code in its text (the only messages listed), when it arrived to the second, and
+ * who it is from. Never the subject: a captured message is unassigned mail, and the platform shows only its metadata.
+ */
+export function capturedMessageText(message: Pick<CapturedMessageView, "identity" | "from" | "receivedAt">, now: Date = new Date()): { title: string; lines: string[] } {
+  const at = new Date(message.receivedAt);
+  const arrived = Number.isNaN(at.getTime()) ? "Arrival time unknown" : `Arrived ${dateTimeSeconds.format(at)} (${relativeTime(message.receivedAt, now)})`;
+  return {
+    title: describeIdentity(message.identity),
+    lines: ["Carries this skill’s code in its text", arrived, `From ${message.from || "an unknown sender"}`],
+  };
 }
 
 /** Why a message was kept without a decision, for the owner. Nothing was sent for it and resuming a skill does not go back for it. */

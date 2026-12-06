@@ -6,6 +6,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
   canSubmitAnswers,
+  capturedMessageText,
   importResultText,
   missingDestinations,
   missingDestinationsText,
@@ -65,6 +66,23 @@ test("messages the loop guard decided are reported as skipped, the rest of the u
   ]);
   assert.deepEqual(undecidedText({}), []);
   assert.deepEqual(undecidedText({ loop: 0, no_rule: Number.NaN }), [], "nothing counted, nothing said");
+});
+
+// ---------------------------------------------------------------------------------------------------------------
+// D9: captured test messages
+
+test("a captured test message says it carries this skill's code and when it arrived, to the second, and never its content", () => {
+  const now = new Date("2026-12-06T08:20:00.000Z");
+  const first = capturedMessageText({ identity: "sender:himanshu@aqd.law", from: "himanshu@aqd.law", receivedAt: "2026-12-06T08:14:05.000Z" }, now);
+  const second = capturedMessageText({ identity: "sender:himanshu@aqd.law", from: "himanshu@aqd.law", receivedAt: "2026-12-06T08:14:41.000Z" }, now);
+  assert.equal(first.title, "Sender himanshu@aqd.law");
+  assert.equal(first.lines[0], "Carries this skill’s code in its text");
+  assert.match(first.lines[1]!, /^Arrived .+ \(6 min ago\)$/);
+  assert.equal(first.lines[2], "From himanshu@aqd.law");
+  // Live run: two messages read "Sender ... · From ... · just now" alike. Seconds tell messages of the same minute apart.
+  assert.notEqual(first.lines[1], second.lines[1]);
+  const unknown = capturedMessageText({ identity: null, from: "", receivedAt: "not a date" }, now);
+  assert.deepEqual(unknown, { title: "Not identified", lines: ["Carries this skill’s code in its text", "Arrival time unknown", "From an unknown sender"] });
 });
 
 // ---------------------------------------------------------------------------------------------------------------
