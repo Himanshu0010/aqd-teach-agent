@@ -13,6 +13,7 @@
 // A trace (`opsTrace`) is every row that carries the trace id (migration 007), merged with what the foreign keys reach from them, so rows
 // written before trace ids existed (null trace_id) still join the story: an inbound event, its decision, the decision's effect and the
 // effect's send attempts; a job and its stage attempts; a turn and the memory, reminder and review job it led to; a notice and its send job.
+// A job with no trace id ran under its own id (the worker's fallback), so that id is followed as a trace too.
 import { isTraceId, maskContacts } from "../log";
 import { isRedactedEntry, safeString } from "../redact";
 import { isUuid, JobKind, JobStatus } from "./contracts";
@@ -126,6 +127,8 @@ const iso = (value: Date | string | null | undefined): string | null => (value =
 const ms = (value: number | string | null): number | null => (value === null ? null : Math.round(Number(value)));
 const toCounts = (rows: readonly { key: string | null; n: number }[]): Counts => Object.fromEntries(rows.map((row) => [row.key ?? "none", row.n]));
 const short = (id: string | null): string => (id === null ? "-" : id.slice(0, 8));
+/** The trace a job runs under, the one its log lines carry: its trace id, or its own id for a job queued before trace ids (`traceIdOf` in lib/platform/worker.ts). */
+const jobTrace = (row: { id: string; trace_id: string | null }): string => row.trace_id ?? row.id;
 
 // ---------------------------------------------------------------------------------------------------------------
 // Status
@@ -141,6 +144,7 @@ export type RunningJob = {
   ageMs: number;
   /** Until its lease runs out; negative when it ran out (the worker holding it is gone, or stuck). */
   leaseExpiresInMs: number | null;
+  /** The trace its log lines are under (`jobTrace`). */
   traceId: string | null;
 };
 
@@ -154,6 +158,7 @@ export type FailedJob = {
   maxAttempts: number;
   error: string | null;
   at: string;
+  /** The trace its log lines are under (`jobTrace`). */
   traceId: string | null;
 };
 
@@ -238,11 +243,11 @@ export async function opsStatus(db: Queryable): Promise<OpsStatus> {
       byKind: kinds,
       running: running.rows.map((row) => ({
         id: row.id, kind: row.kind, agentId: row.agent_id, attempt: row.attempts, maxAttempts: row.max_attempts, leaseOwner: row.lease_owner,
-        ageMs: ms(row.age_ms)!, leaseExpiresInMs: ms(row.lease_ms), traceId: row.trace_id,
+        ageMs: ms(row.age_ms)!, leaseExpiresInMs: ms(row.lease_ms), traceId: jobTrace(row),
       })),
       failed: failed.rows.map((row) => ({
         id: row.id, kind: row.kind, agentId: row.agent_id, state: row.state, attempts: row.attempts, maxAttempts: row.max_attempts,
-        error: jobErrorOf(row.last_error), at: iso(row.updated_at)!, traceId: row.trace_id,
+        error: jobErrorOf(row.last_error), at: iso(row.updated_at)!, traceId: jobTrace(row),
       })),
     },
     effects: toCounts(effects.rows),
@@ -318,7 +323,7 @@ export async function opsJobs(db: Queryable, filter: OpsJobsFilter = {}): Promis
   return rows.map((row) => ({
     id: row.id, kind: row.kind, status: row.is_dead ? "dead" : row.status, agentId: row.agent_id, refId: row.ref_id === null ? null : maskContacts(row.ref_id),
     attempts: row.attempts, maxAttempts: row.max_attempts, leaseOwner: row.lease_owner, leaseExpiresInMs: row.status === "leased" ? ms(row.lease_ms) : null,
-    runAfter: iso(row.run_after)!, createdAt: iso(row.created_at)!, updatedAt: iso(row.updated_at)!, error: jobErrorOf(row.last_error), traceId: row.trace_id,
+    runAfter: iso(row.run_after)!, createdAt: iso(row.created_at)!, updatedAt: iso(row.updated_at)!, error: jobErrorOf(row.last_error), traceId: jobTrace(row),
   }));
 }
 
@@ -363,6 +368,7 @@ export type OpsTrace =
       query: string;
       /** The rows the id named directly (by id, message id or job reference); empty when it was only a trace id. */
       matched: { source: TraceSource; id: string }[];
+      /** The trace ids the rows carry, to look up in the logs (`logs --trace`); a job queued before trace ids existed ran under its own id. */
       traceIds: string[];
       entries: TraceEntry[];
       /** More rows were reachable than MAX_TRACE_ROWS. */
@@ -526,24 +532,46 @@ async function followKeys(db: Queryable, frontier: Map<TraceSource, Row[]>): Pro
   return found;
 }
 
-/** Everything a set of trace ids and starting rows lead to (see followKeys), as a timeline. */
-async function gather(db: Queryable, traceIds: readonly string[], seeds: readonly { source: TraceSource; row: Row }[]): Promise<Gathered> {
+/**
+ * The trace a job without a trace id ran under: the worker uses the job's own id (`traceIdOf` in lib/platform/worker.ts), so the rows its
+ * handler wrote, the jobs it queued and its log lines all carry that id.
+ */
+const jobTraces = (jobs: readonly Row[] = []): string[] => ids(jobs.filter((row) => row.trace_id === null || row.trace_id === undefined));
+
+/**
+ * Everything a set of trace ids and starting rows lead to (see followKeys), as a timeline, and the job ids among the traces that matched
+ * rows (a job queued before trace ids existed, whose handler wrote under its id).
+ */
+async function gather(db: Queryable, traceIds: readonly string[], seeds: readonly { source: TraceSource; row: Row }[]): Promise<{ gathered: Gathered; jobTraceIds: string[] }> {
   const gathered = new Gathered();
+  const searched = new Set<string>();
+  const jobTraceIds: string[] = [];
   let frontier = new Map<TraceSource, Row[]>();
   const push = (source: TraceSource, rows: readonly Row[]) => {
     const added = gathered.add(source, rows);
     if (added.length > 0) frontier.set(source, [...(frontier.get(source) ?? []), ...added]);
   };
+  const byTrace = async (wanted: readonly string[]): Promise<Set<string>> => {
+    const fresh = wanted.filter((traceId) => !searched.has(traceId));
+    const matched = new Set<string>();
+    if (fresh.length === 0) return matched;
+    for (const traceId of fresh) searched.add(traceId);
+    for (const source of TRACE_SOURCES) {
+      const rows = await select(db, source, "trace_id = any($1::text[])", [fresh]);
+      for (const row of rows) matched.add(row.trace_id);
+      push(source, rows);
+    }
+    return matched;
+  };
   for (const seed of seeds) push(seed.source, [seed.row]);
-  if (traceIds.length > 0) {
-    for (const source of TRACE_SOURCES) push(source, await select(db, source, "trace_id = any($1::text[])", [traceIds]));
-  }
+  await byTrace(traceIds);
   for (let round = 0; round < MAX_FK_ROUNDS && frontier.size > 0 && !gathered.truncated; round++) {
     const current = frontier;
     frontier = new Map();
+    for (const traceId of await byTrace(jobTraces(current.get("jobs")))) jobTraceIds.push(traceId);
     for (const [source, rows] of await followKeys(db, current)) push(source, rows);
   }
-  return gathered;
+  return { gathered, jobTraceIds };
 }
 
 /**
@@ -575,12 +603,12 @@ export async function opsTrace(db: Queryable, rawQuery: string): Promise<OpsTrac
   for (const seed of seeds) if (typeof seed.row.trace_id === "string") traceIds.add(seed.row.trace_id);
   if (seeds.length === 0 && traceIds.size === 0) return { kind: "not_found", query };
 
-  const gathered = await gather(db, [...traceIds], seeds);
+  const { gathered, jobTraceIds } = await gather(db, [...traceIds], seeds);
   return {
     kind: "trace",
     query,
     matched: seeds.slice(0, 20).map((seed) => ({ source: seed.source, id: String(seed.row.id) })),
-    traceIds: [...traceIds],
+    traceIds: [...new Set([...traceIds, ...jobTraceIds])],
     entries: gathered.entries(),
     truncated: gathered.truncated,
   };

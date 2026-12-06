@@ -231,6 +231,32 @@ test("opsTrace follows foreign keys for rows written before trace ids: an email'
   });
 });
 
+test("opsTrace follows a job queued before trace ids by its own id, the trace the worker ran it under, and names that trace for the logs", { skip }, async () => {
+  await withTestSchema(async (pool) => {
+    const seed = await seedLiveSkill(pool);
+    // The event and its decide job predate migration 007; the job ran after it, under its own id (lib/platform/worker.ts `traceIdOf`).
+    const mail = await seedMailStory(pool, seed, { traceId: null, base: BASE });
+    for (const [table, id] of [["decisions", mail.decisionId], ["outbox_effects", mail.effectId], ["jobs", mail.sendJobId], ["effect_attempts", mail.sendAttemptId], ["audit_events", mail.auditId]] as const) {
+      await pool.query(`update ${table} set trace_id = $2 where id = $1`, [id, mail.decideJobId]);
+    }
+    // A row nothing links to by a key: only the job's trace finds it.
+    const unlinked = (await pool.query<{ id: string }>(
+      "insert into audit_events (agent_id, actor, operation, target, detail, created_at, trace_id) values ($1, 'worker', 'decision.classifier_cached', null, '{}'::jsonb, $2, $3) returning id",
+      [seed.agent.id, new Date(BASE.getTime() + 2_100), mail.decideJobId],
+    )).rows[0]!.id;
+    for (const id of [mail.eventId, mail.decideJobId]) {
+      const result = await opsTrace(pool, id);
+      assert.equal(result.kind, "trace");
+      if (result.kind !== "trace") continue;
+      assert.deepEqual(result.traceIds, [mail.decideJobId], `the log trace of the story, from ${id}`);
+      assert.ok(result.entries.some((entry) => entry.id === unlinked), `the row only the job's trace reaches, from ${id}`);
+      assert.equal(result.entries.length, 9);
+    }
+    const [job] = await opsJobs(pool, { kind: "mail.decide" });
+    assert.deepEqual([job!.id, job!.traceId], [mail.decideJobId, mail.decideJobId], "the jobs list names the trace its log lines carry");
+  });
+});
+
 test("opsTrace of a repeating schedule's occurrence stops at the schedule: it does not pull in every notice the schedule ever sent", { skip }, async () => {
   await withTestSchema(async (pool) => {
     const agent = await newAgent(pool);
