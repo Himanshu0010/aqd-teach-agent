@@ -12,6 +12,7 @@
 import { randomUUID } from "node:crypto";
 import { AgentInstanceExistsError, AgentInstanceNotFoundError, AgentRunError, FlueError, init, type AgentReply, type DispatchReceipt } from "@flue/runtime";
 import * as v from "valibot";
+import { currentTraceId } from "../log";
 import { PLATFORM_AGENT_NAMES, STAGE_PARTS, STAGE_SIGNAL_TYPE, type PlatformAgentName } from "../../agents/platform/common";
 import { reviewerAttachmentFor } from "../../agents/platform/evidence-reviewer";
 import { isAttachmentStillCurrent, type AttachmentChecker } from "./attachment-check";
@@ -556,8 +557,8 @@ export function createPlatformStages(options: PlatformStagesOptions): PlatformSt
       const attemptId = randomUUID();
       try {
         const { rows: inserted } = await query<AttemptRow>(
-          `insert into stage_attempts (id, job_id, agent_id, attachment_revision, stage, flue_agent, instance_id, idempotency_key, input_digest)
-           values ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+          `insert into stage_attempts (id, job_id, agent_id, attachment_revision, stage, flue_agent, instance_id, idempotency_key, input_digest, trace_id)
+           values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
            returning ${ATTEMPT_COLUMNS}`,
           [
             attemptId,
@@ -569,6 +570,7 @@ export function createPlatformStages(options: PlatformStagesOptions): PlatformSt
             `${spec.stage}-${attemptId}`,
             attemptKey(spec.stage, scope.jobId, inputDigest, rows.length + 1),
             inputDigest,
+            currentTraceId(),
           ],
         );
         return { kind: "open", row: inserted[0]! };

@@ -14,6 +14,7 @@
 // The owner can always see them (`REMINDERS`) and stop them (`CANCEL REMINDERS`, and the dashboard). `cancelOwnerReminders` is also what
 // forgetting everything calls.
 import * as v from "valibot";
+import { currentTraceId } from "../../log";
 import { isUuid } from "../contracts";
 import { inTransaction, type Queryable } from "../db";
 import { cancelJobs } from "../jobs";
@@ -171,10 +172,10 @@ export async function createOwnerReminder(db: Queryable, input: CreateReminderIn
     }
     const sourceTurn = await tx.query<{ id: string }>("select id from owner_turns where id = $1 and agent_id = $2", [input.sourceTurnId ?? null, input.agentId]);
     const { rows } = await tx.query<ScheduleRow>(
-      `insert into agent_schedules (agent_id, kind, status, repeat, local_time, weekday, exact, note, next_run_at, created_by, source_turn_id, created_at, updated_at)
-       values ($1, 'reminder', 'active', $2, $3, $4, true, $5, $6, 'owner', $7, $8, $8)
+      `insert into agent_schedules (agent_id, kind, status, repeat, local_time, weekday, exact, note, next_run_at, created_by, source_turn_id, created_at, updated_at, trace_id)
+       values ($1, 'reminder', 'active', $2, $3, $4, true, $5, $6, 'owner', $7, $8, $8, $9)
        returning ${SCHEDULE_COLUMNS}`,
-      [input.agentId, repeat, repeat === null ? null : localTime, repeat === "weekly" ? local.weekday : null, note, first, sourceTurn.rows[0]?.id ?? null, now],
+      [input.agentId, repeat, repeat === null ? null : localTime, repeat === "weekly" ? local.weekday : null, note, first, sourceTurn.rows[0]?.id ?? null, now, currentTraceId()],
     );
     return { reminder: toSchedule(rows[0]!), created: true, zone, whenText: formatLocal(first, zone) };
   });

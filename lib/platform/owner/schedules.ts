@@ -10,12 +10,17 @@
 //
 // All times are the owner's wall clock in their zone, so "09:00" stays 09:00 across a daylight saving change (time.ts).
 //
+// Traces (docs/platform/ARCHITECTURE.md, "Logs and traces"): a one-off reminder's occurrence runs under the trace of the turn that
+// asked for it, so "remind me at 5" can be followed from the WhatsApp message to the notice that said it; every occurrence of a
+// series gets a trace of its own (enqueueJob makes one), since a daily digest is not the consequence of whatever created it.
+//
 // The handler decides whether and where to say it, in this order: what there is to say (nothing: record nothing); who to say it
 // to (no usable handle: record it as suppressed, so the dashboard shows it); quiet hours (an occurrence that is not `exact` waits
 // until they end, by handing the job back with a later `run_after`); the daily cap (a one-off waits for tomorrow, a series skips
 // this one). What it says is built in code (schedule-content.ts); what leaves is a notice (notices.ts).
 import { randomUUID } from "node:crypto";
 import type pg from "pg";
+import { currentTraceId } from "../../log";
 import { getAgent } from "../agents";
 import { isUuid, parseJobPayload, type Weekday } from "../contracts";
 import { inTransaction, withTransaction, type Queryable } from "../db";
@@ -163,10 +168,10 @@ export async function ensureDefaultSchedules(db: Queryable, agentId: string, opt
     const weekday = repeat === "weekly" ? firstWorkingWeekday(settings.weekend) : null;
     const next = nextOccurrence({ repeat, localTime, ...(weekday === null ? {} : { weekday }), weekend: settings.weekend }, now, zone);
     const { rowCount } = await db.query(
-      `insert into agent_schedules (agent_id, kind, status, repeat, local_time, weekday, exact, created_by, next_run_at, created_at, updated_at)
-       values ($1, $2, 'active', $3, $4, $5, false, 'system', $6, $7, $7)
+      `insert into agent_schedules (agent_id, kind, status, repeat, local_time, weekday, exact, created_by, next_run_at, created_at, updated_at, trace_id)
+       values ($1, $2, 'active', $3, $4, $5, false, 'system', $6, $7, $7, $8)
        on conflict (agent_id, kind) where created_by = 'system' do nothing`,
-      [agentId, kind, repeat, localTime, weekday, next, now],
+      [agentId, kind, repeat, localTime, weekday, next, now, currentTraceId()],
     );
     if (rowCount === 1) created.push(kind);
   }
@@ -249,8 +254,8 @@ export async function sweepDueSchedules(db: pg.Pool, options: { now?: Date; limi
   const now = options.now ?? new Date();
   const limit = options.limit ?? DEFAULT_SWEEP_LIMIT;
   return withTransaction(db, async (tx) => {
-    const { rows } = await tx.query<ScheduleRow>(
-      `select ${SCHEDULE_COLUMNS} from agent_schedules
+    const { rows } = await tx.query<ScheduleRow & { trace_id: string | null }>(
+      `select ${SCHEDULE_COLUMNS}, trace_id from agent_schedules
        where status = 'active' and next_run_at <= $1
        order by next_run_at, id
        limit $2
@@ -279,6 +284,8 @@ export async function sweepDueSchedules(db: pg.Pool, options: { now?: Date; limi
         agentId: schedule.agentId,
         refId: `${schedule.id}:${occurrence}`,
         payload: { scheduleId: schedule.id, occurrence },
+        // A one-off is said under the trace of the turn that asked for it; a series occurrence gets a new trace.
+        ...(recurrence === null && row.trace_id !== null ? { traceId: row.trace_id } : {}),
       });
       if (recurrence === null) {
         await tx.query("update agent_schedules set status = 'done', runs = runs + 1, last_run_at = $3, updated_at = $3 where id = $1 and agent_id = $2", [schedule.id, schedule.agentId, now]);

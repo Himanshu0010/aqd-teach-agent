@@ -15,6 +15,7 @@
 // provider accepted anything.
 import type pg from "pg";
 import * as v from "valibot";
+import { currentTraceId } from "../log";
 import { audit } from "./audit";
 import { EmailAddress, isUuid, parseJobPayload, Sha256Hex, type EffectAttemptStatus, type EffectStatus } from "./contracts";
 import { isOutboundDisabled } from "./controls";
@@ -191,10 +192,11 @@ async function authorize(db: pg.Pool, job: Job, effectId: string, now: Date): Pr
     if (reserved.rowCount === 0) return stopSend(tx, effect, "suppressed", "daily_cap", { dailyCap: activation.daily_cap });
 
     await setStatus(tx, effect, "authorized");
-    await tx.query("insert into effect_attempts (effect_id, attempt, status, response) values ($1, $2, 'started', $3::jsonb)", [
+    await tx.query("insert into effect_attempts (effect_id, attempt, status, response, trace_id) values ($1, $2, 'started', $3::jsonb, $4)", [
       effect.id,
       attemptNumber,
       JSON.stringify({ counterDay: day } satisfies AttemptResponse),
+      currentTraceId(),
     ]);
     await audit(tx, {
       agentId: effect.agent_id,

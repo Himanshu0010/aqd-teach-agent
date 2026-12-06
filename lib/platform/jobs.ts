@@ -1,6 +1,10 @@
 // The durable job queue in PostgreSQL. Workers lease jobs with FOR UPDATE SKIP LOCKED, keep a lease alive with a
 // heartbeat, and settle each job exactly once while they still hold the lease. A lease is identified by the job id, the
 // owner, and the attempt number, so a handler left over from an earlier attempt can never act for a later one.
+//
+// Every job carries a trace id (docs/platform/ARCHITECTURE.md, "Logs and traces"): the one of the request or job that queued it,
+// so the worker can run it, and the rows it writes, under the trace of the inbound event it serves.
+import { currentTraceId, isTraceId, newTraceId } from "../log";
 import { JobKind, parseJobPayload, type JobPayloads, type JobStatus } from "./contracts";
 import type { Queryable } from "./db";
 
@@ -35,6 +39,8 @@ export type Job = {
   lastError: string | null;
   createdAt: Date;
   updatedAt: Date;
+  /** The trace this job belongs to. Null only for a job queued before trace ids existed; the worker then uses the job id. */
+  traceId: string | null;
 };
 
 type JobRow = {
@@ -52,6 +58,7 @@ type JobRow = {
   last_error: string | null;
   created_at: Date;
   updated_at: Date;
+  trace_id: string | null;
 };
 
 function toJob(row: JobRow): Job {
@@ -70,6 +77,7 @@ function toJob(row: JobRow): Job {
     lastError: row.last_error,
     createdAt: row.created_at,
     updatedAt: row.updated_at,
+    traceId: row.trace_id,
   };
 }
 
@@ -81,21 +89,34 @@ export type EnqueueJobInput<K extends JobKind> = {
   /** Not leased before this time. Defaults to now. */
   runAfter?: Date;
   maxAttempts?: number;
+  /**
+   * The trace the job belongs to. Defaults to the active log context's trace (the request or job doing the queueing), and to a new
+   * trace when there is none, so every job has one. A value that is not a valid trace id is ignored.
+   */
+  traceId?: string;
 };
 
 /**
  * Enqueues a job, or returns the job that already holds this (kind, refId) in whatever state it is in, so a retried
- * step never duplicates work. The payload is validated for its kind first.
+ * step never duplicates work (the existing job keeps its own trace id). The payload is validated for its kind first.
  */
 export async function enqueueJob<K extends JobKind>(db: Queryable, input: EnqueueJobInput<K>): Promise<Job> {
   const payload = parseJobPayload(input.kind, input.payload);
   if (input.maxAttempts !== undefined) assertPositiveInteger("maxAttempts", input.maxAttempts);
   const { rows } = await db.query<JobRow>(
-    `insert into jobs (kind, agent_id, ref_id, payload, run_after, max_attempts)
-     values ($1, $2, $3, $4::jsonb, coalesce($5::timestamptz, now()), $6)
+    `insert into jobs (kind, agent_id, ref_id, payload, run_after, max_attempts, trace_id)
+     values ($1, $2, $3, $4::jsonb, coalesce($5::timestamptz, now()), $6, $7)
      on conflict (kind, ref_id) do nothing
      returning *`,
-    [input.kind, input.agentId, input.refId, JSON.stringify(payload), input.runAfter ?? null, input.maxAttempts ?? DEFAULT_MAX_ATTEMPTS],
+    [
+      input.kind,
+      input.agentId,
+      input.refId,
+      JSON.stringify(payload),
+      input.runAfter ?? null,
+      input.maxAttempts ?? DEFAULT_MAX_ATTEMPTS,
+      isTraceId(input.traceId) ? input.traceId : (currentTraceId() ?? newTraceId()),
+    ],
   );
   if (rows[0]) return toJob(rows[0]);
   const existing = await db.query<JobRow>("select * from jobs where kind = $1 and ref_id = $2", [input.kind, input.refId]);

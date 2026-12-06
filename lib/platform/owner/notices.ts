@@ -20,6 +20,7 @@
 //
 // Nothing here logs or stores more than ids, counts and error classes: a notice body is the owner's own digest or reminder.
 import type pg from "pg";
+import { currentTraceId } from "../../log";
 import { agentEmailAddress } from "../config";
 import { isUuid, parseJobPayload } from "../contracts";
 import { isOutboundDisabled } from "../controls";
@@ -247,11 +248,11 @@ type InsertInput = {
 /** Inserts one notice (null when its dedupe key is taken). The clock is the caller's, so a notice sits in the day it was made for. */
 export async function insertNotice(db: Queryable, input: InsertInput): Promise<OwnerNotice | null> {
   const { rows } = await db.query<NoticeRow>(
-    `insert into owner_notices (agent_id, schedule_id, kind, channel, destination, dedupe_key, subject, body, status, last_error, created_at, updated_at)
-     values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $11)
+    `insert into owner_notices (agent_id, schedule_id, kind, channel, destination, dedupe_key, subject, body, status, last_error, created_at, updated_at, trace_id)
+     values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $11, $12)
      on conflict (dedupe_key) do nothing
      returning ${COLUMNS}`,
-    [input.agentId, input.scheduleId ?? null, input.kind, input.channel, input.destination, input.dedupeKey, input.subject, input.body, input.status, input.lastError, input.now],
+    [input.agentId, input.scheduleId ?? null, input.kind, input.channel, input.destination, input.dedupeKey, input.subject, input.body, input.status, input.lastError, input.now, currentTraceId()],
   );
   return rows[0] ? toNotice(rows[0]) : null;
 }

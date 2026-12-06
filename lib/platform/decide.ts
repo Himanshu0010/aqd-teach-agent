@@ -4,6 +4,7 @@
 // for a live forward the outbox row and its send job, in one transaction. Everything is idempotent: a decision exists
 // at most once per event, and an effect at most once per effect key, however often the job runs or races itself.
 import * as v from "valibot";
+import { currentTraceId } from "../log";
 import {
   ManualProposal,
   NormalizedMail,
@@ -194,8 +195,8 @@ async function record(db: Queryable, event: PinnedEvent, policyDecision: Decisio
     }
 
     const { rows } = await tx.query<{ id: string }>(
-      `insert into decisions (event_id, agent_id, skill_id, version_id, generation, mode, action, rule_id, recipient, reason, classification, stage_attempt_id)
-       values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11::jsonb, $12)
+      `insert into decisions (event_id, agent_id, skill_id, version_id, generation, mode, action, rule_id, recipient, reason, classification, stage_attempt_id, trace_id)
+       values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11::jsonb, $12, $13)
        on conflict (event_id) do nothing
        returning id`,
       [
@@ -211,6 +212,7 @@ async function record(db: Queryable, event: PinnedEvent, policyDecision: Decisio
         decision.reason,
         evidence.classification === null ? null : JSON.stringify(evidence.classification),
         evidence.stageAttemptId,
+        currentTraceId(),
       ],
     );
     const decisionId = rows[0]?.id;
@@ -268,11 +270,11 @@ async function queueForward(tx: Queryable, event: PinnedEvent, decision: Recorde
   });
   const key = effectKey(event.deliveryKey, event.skillId, "forward", decision.recipient);
   const inserted = await tx.query<{ id: string }>(
-    `insert into outbox_effects (effect_key, agent_id, skill_id, decision_id, version_id, generation, recipient, payload, payload_hash)
-     values ($1, $2, $3, $4, $5, $6, $7, $8::jsonb, $9)
+    `insert into outbox_effects (effect_key, agent_id, skill_id, decision_id, version_id, generation, recipient, payload, payload_hash, trace_id)
+     values ($1, $2, $3, $4, $5, $6, $7, $8::jsonb, $9, $10)
      on conflict (effect_key) do nothing
      returning id`,
-    [key, event.agentId, event.skillId, decisionId, event.versionId, event.generation, payload.to, JSON.stringify(payload), forwardPayloadHash(payload)],
+    [key, event.agentId, event.skillId, decisionId, event.versionId, event.generation, payload.to, JSON.stringify(payload), forwardPayloadHash(payload), currentTraceId()],
   );
   const effectId =
     inserted.rows[0]?.id ?? (await tx.query<{ id: string }>("select id from outbox_effects where effect_key = $1 and agent_id = $2", [key, event.agentId])).rows[0]?.id;
@@ -284,12 +286,13 @@ async function queueForward(tx: Queryable, event: PinnedEvent, decision: Recorde
  * Gives every admitted message whose `mail.decide` job failed for good a `review` decision with the reason `decide_failed`,
  * so a message the platform acknowledged never ends with no trace for its owner: it shows in Activity as held for them,
  * and nothing is forwarded for it. A message that already has a decision, and one that arrived while its skill was paused
- * (it never had a job), is left alone. Safe to run again and from several workers. Returns how many decisions it wrote.
+ * (it never had a job), is left alone. Safe to run again and from several workers. Returns how many decisions it wrote. The
+ * decision carries the message's own trace id, since the sweep that writes it serves no request of its own.
  */
 export async function recordFailedDecisions(db: Queryable): Promise<number> {
   const { rowCount } = await db.query(
-    `insert into decisions (event_id, agent_id, skill_id, version_id, generation, mode, action, reason)
-     select e.id, e.agent_id, e.skill_id, e.version_id, e.generation, e.mode, 'review', 'decide_failed'
+    `insert into decisions (event_id, agent_id, skill_id, version_id, generation, mode, action, reason, trace_id)
+     select e.id, e.agent_id, e.skill_id, e.version_id, e.generation, e.mode, 'review', 'decide_failed', e.trace_id
      from inbound_events e
      where e.status = 'admitted' and e.mode <> 'paused'
        and exists (select 1 from jobs j where j.kind = 'mail.decide' and j.ref_id = e.id::text and j.status = 'failed')

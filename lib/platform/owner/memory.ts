@@ -19,6 +19,7 @@
 // A refusal names the rule and never repeats the text, which might be the secret. All the writes of one call happen in one
 // transaction under a lock on the agent's row, so parallel writes (and a forget, which updates that row) cannot interleave.
 import { randomUUID } from "node:crypto";
+import { currentTraceId } from "../../log";
 import { isUuid, type MemorySource, type MemoryState, type MemoryTarget } from "../contracts";
 import { inTransaction, type Queryable } from "../db";
 import { ownWordsChecker, type OwnWordsVerdict } from "./own-words";
@@ -397,9 +398,9 @@ export async function applyMemory(db: Queryable, agentId: string, input: ApplyMe
         if (plan.inserted.has(entry.id)) {
           // `clock_timestamp()`, not one time for the batch: entries are listed (and numbered by MEMORY) in the order they were written.
           await tx.query(
-            `insert into agent_memories (id, agent_id, target, text, state, source, source_turn_id, skill_id, created_at, updated_at)
-             values ($1, $2, $3, $4, $5, $6, $7, $8, clock_timestamp(), clock_timestamp())`,
-            [entry.id, agentId, entry.target, entry.text, entry.state, entry.source, entry.sourceTurnId, entry.skillId],
+            `insert into agent_memories (id, agent_id, target, text, state, source, source_turn_id, skill_id, created_at, updated_at, trace_id)
+             values ($1, $2, $3, $4, $5, $6, $7, $8, clock_timestamp(), clock_timestamp(), $9)`,
+            [entry.id, agentId, entry.target, entry.text, entry.state, entry.source, entry.sourceTurnId, entry.skillId, currentTraceId()],
           );
         } else if (plan.changed.has(entry.id)) {
           await tx.query(

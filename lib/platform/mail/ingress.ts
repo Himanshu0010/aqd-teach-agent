@@ -7,6 +7,7 @@
 // request that fails one of the first three is refused and nothing is stored. Everything that gets past them is recorded
 // (even mail nobody owns), so a retry of the same delivery is a no-op and the Worker can be told 200 after the commit.
 import * as v from "valibot";
+import { currentTraceId } from "../../log";
 import { getActivation, resolveBinding } from "../activations";
 import { agentEmailAddress, emailIngressKeyId, emailIngressSecret } from "../config";
 import { IngressBody, INGRESS_MAX_HEAD_BYTES, INGRESS_MAX_RAW_BYTES, type ActivationMode, type InboundStatus, type NormalizedMail } from "../contracts";
@@ -352,8 +353,8 @@ async function insertEvent(db: Queryable, row: EventRow): Promise<string | null>
   const { rows } = await db.query<{ id: string }>(
     `insert into inbound_events
        (delivery_key, shared_address, source_identity, binding_id, agent_id, skill_id, version_id, generation, mode,
-        status, message_id, content_hash, mail, review_reason, received_at)
-     values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13::jsonb, $14, $15::timestamptz)
+        status, message_id, content_hash, mail, review_reason, received_at, trace_id)
+     values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13::jsonb, $14, $15::timestamptz, $16)
      on conflict (delivery_key) do nothing
      returning id`,
     [
@@ -372,6 +373,8 @@ async function insertEvent(db: Queryable, row: EventRow): Promise<string | null>
       row.mail === null ? null : JSON.stringify(row.mail),
       row.reviewReason,
       row.receivedAt,
+      // The ingress request's trace: the decision, the send and every row after it carry the same one.
+      currentTraceId(),
     ],
   );
   return rows[0]?.id ?? null;

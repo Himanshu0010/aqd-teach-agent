@@ -10,6 +10,7 @@
 //
 // Everything is scoped by `agent_id`, and a read sees only what came after the owner's last forget (`personal_agents.forgot_at`).
 import pg from "pg";
+import { currentTraceId } from "../../log";
 import { ConfigError, memoryReviewEnabled } from "../config";
 import { isUuid, type OwnerChannel, type OwnerTurnKind } from "../contracts";
 import type { Queryable } from "../db";
@@ -131,11 +132,11 @@ export async function recordOwnerTurn(db: Queryable, input: RecordTurnInput): Pr
   const context = input.contextText === undefined || input.contextText === null ? null : stored(input.contextText, MAX_CONTEXT_TEXT) || null;
   const reply = input.replyText === undefined || input.replyText === null ? null : stored(input.replyText, MAX_REPLY_TEXT) || null;
   const { rows } = await db.query<{ id: string }>(
-    `insert into owner_turns (agent_id, channel, kind, skill_id, run_id, owner_text, context_text, reply_text)
+    `insert into owner_turns (agent_id, channel, kind, skill_id, run_id, owner_text, context_text, reply_text, trace_id)
      values ($1, $2, $3,
        (select id from skills where id = $4::uuid and agent_id = $1),
        (select id from research_runs where id = $5::uuid and agent_id = $1),
-       $6, $7, $8)
+       $6, $7, $8, $9)
      returning id`,
     [
       input.agentId,
@@ -146,6 +147,7 @@ export async function recordOwnerTurn(db: Queryable, input: RecordTurnInput): Pr
       ownerText,
       context,
       reply,
+      currentTraceId(),
     ],
   );
   const turn = await getOwnerTurn(db, input.agentId, rows[0]!.id);
