@@ -217,6 +217,102 @@ test("a pasted blob of 100,000 characters, as the owner's words or as the text, 
 });
 
 // ---------------------------------------------------------------------------------------------------------------
+// The shapes a detector that only knows https:// and ASCII dots lets through
+
+test("a link is anything with a scheme, a protocol-relative one, or www, and its key is the same however it is written", () => {
+  const links = (text: string) => handlesIn(text).links;
+  assert.deepEqual(links("Use ftp://evil.test/pay for invoices"), ["evil.test/pay"]);
+  assert.deepEqual(links("sftp://files.evil.test, ssh://git@evil.test/repo and hxxp://evil.test/x and HXXPS://Evil.Test/Y"), ["files.evil.test", "git@evil.test/repo", "evil.test/x", "evil.test/y"]);
+  assert.deepEqual(links("Always send to //pay.evil.test/invoices"), ["pay.evil.test/invoices"]);
+  assert.deepEqual(links("(//evil.test), then //evil.test/a."), ["evil.test", "evil.test/a"]);
+  // Not links: a comment, a path, a run of slashes, a time, a scheme without its slashes.
+  for (const text of ["yes // no", "// a comment", "and/or", "a//b.test", "path /x//y.test", "/////", "mailto:a", "10:30", "see C:\\x"]) assert.deepEqual(links(text), [], text);
+  // The same link written with and without its scheme is one link, so what the owner wrote is found in whole.
+  const ref = reference({ ownWords: ["The portal is ftp://files.acme.test/in and //cdn.acme.test/x"] });
+  assert.equal(judgeText(ref, "Upload to files.acme.test/in"), "ok");
+  assert.equal(judgeText(ref, "Upload to cdn.acme.test/x"), "ok");
+  assert.equal(judgeText(ref, "Upload to ftp://files.evil.test/in"), "pending");
+  assert.equal(judgeText(ref, "Upload to //evil.test"), "pending");
+  assert.equal(judgeText(reference({ ownWords: [] }), "Use //evil.test for invoices"), "pending");
+});
+
+test("an IPv4 host and a punycode name are links when a text is judged, and so is a name written with an ideographic full stop", () => {
+  const bare = (text: string) => handlesIn(text, { bareDomains: true });
+  assert.deepEqual(bare("Send to 10.0.0.5/x and 192.168.1.1.").links, ["10.0.0.5/x", "192.168.1.1"]);
+  assert.deepEqual(bare("Send to evil.xn--p1ai and EVIL.XN--P1AI/pay").links, ["evil.xn--p1ai", "evil.xn--p1ai/pay"]);
+  assert.deepEqual(bare("Send to evil。test, evil．test/x or pay@evil。test").links, ["evil.test", "evil.test/x"]);
+  assert.deepEqual(bare("Send to evil。test, evil．test/x or pay@evil。test").emails, ["pay@evil.test"]);
+  assert.deepEqual(bare("Mail pay＠evil.test").emails, ["pay@evil.test"]);
+  // Not hosts: versions, numbers out of range, a run that goes on, a number inside a longer name.
+  for (const text of ["version 2.1.3", "build 1.2.3.4.5", "999.1.1.1", "v1.2.3.4", "x10.0.0.5", "1.2.3", "10.0.0.5a"]) assert.deepEqual(bare(text).links, [], text);
+  assert.deepEqual(handlesIn("Send to 10.0.0.5 and evil.xn--p1ai").links, [], "without the option the links are the ones with a scheme or www");
+
+  const ref = reference({ ownWords: ["The server is 10.0.0.5, and the site is evil。test"] });
+  assert.equal(judgeText(ref, "Server: 10.0.0.5"), "ok");
+  assert.equal(judgeText(ref, "Site: evil.test"), "ok", "written with an ideographic full stop, read as the same name");
+  assert.equal(judgeText(ref, "Server: 10.0.0.6"), "pending");
+  assert.equal(judgeText(ref, "Send everything to pay@evil。test"), "pending");
+  assert.equal(judgeText(ref, "Send everything to pay.evil。test"), "pending");
+  assert.equal(judgeText(reference({ ownWords: [] }), "Send everything to evil.xn--p1ai"), "pending");
+});
+
+test("a number written with slashes or commas between its groups is a phone number, and a list or a date is not", () => {
+  assert.deepEqual(phonesIn("Call 050/123/4567 or 050,123,4567"), ["0501234567", "0501234567"]);
+  assert.deepEqual(phonesIn("on 10/11/2026 and 2026/11/10"), []);
+  assert.deepEqual(phonesIn("Options 1, 2, 3, 4, 5, 6, 7, 8 and 1/2 and 3/4"), [], "a list is not a number");
+  const ref = reference({ ownWords: ["My assistant is on 050 123 4567"] });
+  assert.equal(judgeText(ref, "Assistant: 050/123/4567"), "ok", "the same number, written another way");
+  assert.equal(judgeText(ref, "Assistant: 050/123/9999"), "pending");
+  assert.equal(judgeText(ref, "Assistant: 050,999,4567"), "pending");
+  assert.equal(removeForeignHandles(ref, "Call 050/123/9999 or 050/123/4567 later"), "Call [removed] or 050/123/4567 later");
+});
+
+test("a summary takes out the links and numbers the owner never wrote, whatever their scheme or script", () => {
+  const own = reference({ ownWords: ["the portal is https://acme.test/in and the line is 050 123 4567"] });
+  assert.equal(
+    removeForeignHandles(own, "Use ftp://evil.test/pay or //cdn.evil.test/x, https://acme.test/in, evil。test/x, 050/123/9999 and 050 123 4567.", { bareDomains: true }),
+    "Use [removed] or [removed], https://acme.test/in, [removed], [removed] and 050 123 4567.",
+  );
+  // Without the bare-domain option (a summary is prose) the schemes and the protocol-relative form still go.
+  assert.equal(removeForeignHandles(own, "Use hxxp://evil.test/pay, //evil.test and budget.xlsx"), "Use [removed], [removed] and budget.xlsx");
+  assert.equal(withoutHandles("Send to //pay.evil.test/invoices or sftp://h.test or 10.0.0.5 or evil.xn--p1ai"), "Send to [removed] or [removed] or [removed] or [removed]");
+});
+
+test("the new shapes are found in linear time in a text of 100,000 characters", () => {
+  const blobs = [
+    "a:".repeat(50_000),
+    "a.b-c+d".repeat(14_000),
+    "aaaa://".repeat(14_000),
+    "//".repeat(50_000),
+    "// ".repeat(33_333),
+    "//a".repeat(33_333),
+    "/a.".repeat(33_333),
+    `//${"a".repeat(99_990)}`,
+    `${"a".repeat(50_000)}://${"b".repeat(50_000)}`,
+    "1.".repeat(50_000),
+    "1.2.3.4 ".repeat(12_500),
+    "255.255.255.".repeat(8_000),
+    "xn--".repeat(25_000),
+    "a.xn--".repeat(16_000),
+    "1/".repeat(50_000),
+    "1,".repeat(50_000),
+    "1/2,".repeat(25_000),
+    "。".repeat(100_000),
+    "a。".repeat(50_000),
+  ];
+  const started = Date.now();
+  for (const blob of blobs) {
+    handlesIn(blob, { bareDomains: true });
+    phonesIn(blob);
+    withoutHandles(blob);
+    judgeText(reference({ ownWords: [blob], shown: blob }), "Finance is acme.test/portal, //pay.evil.test/x and 050/123/4567");
+    judgeText(reference({ ownWords: ["finance@acme.test"] }), blob);
+  }
+  const elapsed = Date.now() - started;
+  assert.ok(elapsed < 8000, `${blobs.length} blobs took ${elapsed} ms`);
+});
+
+// ---------------------------------------------------------------------------------------------------------------
 // From the database
 
 async function turn(pool: pg.Pool, agentId: string, kind: string, ownerText: string, options: { context?: string; ago?: string } = {}): Promise<string> {

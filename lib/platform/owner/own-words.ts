@@ -29,21 +29,46 @@ export type OwnWordsVerdict = "ok" | "pending";
  */
 const LOCAL_CHAR = "[^\\s@<>\"'(),;:[\\]]";
 const EMAIL = new RegExp(`(?<!${LOCAL_CHAR})${LOCAL_CHAR}+@[^\\s@<>"'(),;[\\]]+\\.\\p{L}{2,}`, "giu");
-const LINK = /\bhttps?:\/\/[^\s<>"')\]]+|\bwww\.[^\s<>"')\]]+/gi;
+/**
+ * A link: anything with a scheme (`https://`, but also `ftp://`, `sftp://`, `ssh://` and `hxxp://`, which a detector that only knows
+ * http would let through), a protocol-relative one (`//pay.evil.test/x`: it needs a dot in its host, so `// a comment` is not one), or
+ * `www.`. Linear: a scheme can only begin where a run of scheme characters begins (the lookbehind), so a blob of letters, dots and
+ * plusses is read once and not from every position, and `//` is only read at the start of a run of slashes.
+ */
+const LINK = /(?<![a-z0-9+.-])[a-z][a-z0-9+.-]*:\/\/[^\s<>"')\]]+|(?<![\p{L}\p{N}_:/.-])\/\/(?=[^\s<>"')\]/]*\.)[^\s<>"')\]]+|\bwww\.[^\s<>"')\]]+/giu;
+/** The scheme of a link, at its start. */
+const SCHEME = /^[a-z][a-z0-9+.-]*:\/\//;
+/** The scheme of a link anywhere in a text (the owner's own words), found only where a scheme begins, so a long run of letters and dots is read once. */
+const SCHEME_ANYWHERE = /(?<![a-z0-9+.-])[a-z][a-z0-9+.-]*:\/\//g;
 /**
  * A bare domain name with no scheme: labels of letters, digits and hyphens (at most 63 characters each) joined by dots, an alphabetic
- * last label of 2 to 24 letters, and an optional path. `evil.test`, `pay.evil.test/path`; not `3.5`, `10.30am` or `e.g.` (the last
- * label is letters, and at least two). It must start where a run of name characters starts (not after a letter, a digit, an `@`, a
- * `.`, a `/` or a `-`) and must not run on into more of a name or an address, so the labels of an address (`john.smith@acme.test`) and
- * the tail of a longer name are not read as a domain. Linear: a label is bounded (a run of letters cannot be re-read from every
- * position), and a match can only begin at the start of a run, so a pasted blob of dots, hyphens or letters is passed over once.
+ * last label of 2 to 24 letters (or a punycode one, `xn--p1ai`), and an optional path; or an IPv4 address. `evil.test`,
+ * `pay.evil.test/path`, `10.0.0.5/x`; not `3.5`, `10.30am` or `e.g.` (the last label is letters, and at least two), nor `1.2.3` (not
+ * four numbers). It must start where a run of name characters starts (not after a letter, a digit, an `@`, a `.`, a `/` or a `-`) and
+ * must not run on into more of a name or an address, so the labels of an address (`john.smith@acme.test`) and the tail of a longer
+ * name are not read as a domain. Linear: a label is bounded (a run of letters cannot be re-read from every position), and a match can
+ * only begin at the start of a run, so a pasted blob of dots, hyphens or letters is passed over once.
  */
-const BARE_DOMAIN = /(?<![\p{L}\p{N}_@./-])(?:[\p{L}\p{N}](?:[\p{L}\p{N}-]{0,61}[\p{L}\p{N}])?\.)+\p{L}{2,24}(?![\p{L}\p{N}@_-])(?:\/[^\s<>"')\]]*)?/giu;
+const OCTET = "(?:25[0-5]|2[0-4]\\d|1\\d\\d|[1-9]?\\d)";
+const BARE_DOMAIN = new RegExp(
+  `(?<![\\p{L}\\p{N}_@./-])(?:${OCTET}(?:\\.${OCTET}){3}(?![\\p{L}\\p{N}@_-]|\\.\\p{N})|(?:[\\p{L}\\p{N}](?:[\\p{L}\\p{N}-]{0,61}[\\p{L}\\p{N}])?\\.)+(?:\\p{L}{2,24}|xn--[a-z0-9-]{1,59})(?![\\p{L}\\p{N}@_-]))(?:\\/[^\\s<>"')\\]]*)?`,
+  "giu",
+);
 const ISO_DATE = /\b\d{4}[-/.]\d{1,2}[-/.]\d{1,2}\b/g;
 const SHORT_DATE = /\b\d{1,2}[-/.]\d{1,2}[-/.]\d{2,4}\b/g;
 const CLOCK_TIME = /\b\d{1,2}:\d{2}(?::\d{2})?\b/g;
-/** Digits joined by single spaces, dots, dashes or brackets, optionally after a plus: a number someone can ring. */
-const NUMBER_RUN = /\+?\d(?:[\d ().-]{5,}\d)/g;
+/**
+ * Digits joined by single spaces, dots, dashes or brackets, optionally after a plus: a number someone can ring. A slash or a comma joins
+ * digit groups only with a digit on both sides (`050/123/4567`, `050,123,4567`), so a list ("1, 2, 3") is not read as one number.
+ */
+const NUMBER_RUN = /\+?\d(?:(?:[\d ().-]|(?<=\d)[/,](?=\d)){5,}\d)/g;
+
+/**
+ * The full stops and at-signs of other scripts (the ideographic and fullwidth full stop, `pay@evil。test`), written as the ASCII ones, one
+ * character for one, so a position in the result is a position in the text. A detector that only knew the ASCII dot would let
+ * `evil。test` through, which a reader takes for `evil.test`.
+ */
+const fold = (text: string): string => text.replace(/[。．｡﹒]/g, ".").replace(/[＠﹫]/g, "@");
 /** The fewest digits a phone number has here: shorter runs are references and years. */
 const PHONE_DIGITS_MIN = 8;
 const PHONE_DIGITS_MAX = 15;
@@ -54,8 +79,8 @@ const trimEnd = (text: string): string => {
   while (end > 0 && ".,;:!?)".includes(text[end - 1]!)) end--;
   return text.slice(0, end);
 };
-/** A link as it is compared: lower case, no scheme, no "www.", no trailing slash or punctuation. */
-const linkKey = (link: string): string => trimEnd(link.toLowerCase()).replace(/^https?:\/\//, "").replace(/^www\./, "").replace(/\/+$/, "");
+/** A link as it is compared: lower case, no scheme (or leading `//`), no "www.", no trailing slash or punctuation. */
+const linkKey = (link: string): string => trimEnd(link.toLowerCase()).replace(SCHEME, "").replace(/^\/\//, "").replace(/^www\./, "").replace(/\/+$/, "");
 
 /**
  * The email addresses and links in a text (addresses in lower case, links normalised). With `bareDomains`, a domain name written with
@@ -63,7 +88,8 @@ const linkKey = (link: string): string => trimEnd(link.toLowerCase()).replace(/^
  * "send it to evil.test" must not pass as the owner's words. Not for a summary, which is prose: file names and abbreviations would be
  * taken out of it.
  */
-export function handlesIn(text: string, options: { bareDomains?: boolean } = {}): { emails: string[]; links: string[] } {
+export function handlesIn(raw: string, options: { bareDomains?: boolean } = {}): { emails: string[]; links: string[] } {
+  const text = fold(raw);
   const links = [...text.matchAll(LINK)].map((match) => linkKey(match[0])).filter(Boolean);
   if (options.bareDomains === true) {
     // What is an address or a link is set aside first, so that nothing is counted twice and the labels of an address are not a domain.
@@ -79,7 +105,7 @@ export function handlesIn(text: string, options: { bareDomains?: boolean } = {})
 export function phonesIn(text: string): string[] {
   // A "#" in place of each, not spaces: a run of digits must not carry on across what was taken out ("10.11.2026-20.11.2026" is two dates).
   const apart = () => "#";
-  const rest = asciiDigits(text).replace(EMAIL, apart).replace(LINK, apart).replace(SHORT_DATE, apart).replace(ISO_DATE, apart).replace(CLOCK_TIME, apart);
+  const rest = asciiDigits(fold(text)).replace(EMAIL, apart).replace(LINK, apart).replace(SHORT_DATE, apart).replace(ISO_DATE, apart).replace(CLOCK_TIME, apart);
   return [...rest.matchAll(NUMBER_RUN)].map((match) => match[0].replace(/\D/g, "")).filter((digits) => digits.length >= PHONE_DIGITS_MIN && digits.length <= PHONE_DIGITS_MAX);
 }
 
@@ -138,11 +164,12 @@ export type OwnWordsReference = {
 
 /** Builds the reference from the owner's words, what they were shown, and the handles that are theirs without their saying so. */
 export function buildReference(input: { ownWords: readonly string[]; shown?: string; phones?: readonly string[]; emails?: readonly string[] }): OwnWordsReference {
-  const own = input.ownWords.join("\n");
+  const own = fold(input.ownWords.join("\n"));
   const mine = handlesIn(own);
   return {
     ownLower: own.toLowerCase(),
-    ownLinks: own.toLowerCase().replace(/https?:\/\//g, "").replace(/www\./g, ""),
+    // The scheme (or a leading `//`) and "www." of every link they wrote, so that a link written without them is found in whole.
+    ownLinks: own.toLowerCase().replace(SCHEME_ANYWHERE, "").replace(/(?<![\p{L}\p{N}_:/.-])\/\/(?=[^\s<>"')\]/]*\.)/gu, "").replace(/www\./g, ""),
     phones: [...phonesIn(own), ...(input.phones ?? []).flatMap((phone) => phonesIn(phone))],
     emails: new Set([...mine.emails, ...(input.emails ?? []).map((email) => email.toLowerCase())]),
     links: new Set(mine.links),
@@ -240,24 +267,27 @@ const blank = (view: string, pattern: RegExp): string => view.replace(pattern, (
  */
 export function removeForeignHandles(reference: OwnWordsReference, text: string, options: { bareDomains?: boolean } = {}): string {
   const spans: [number, number][] = [];
-  for (const match of text.matchAll(EMAIL)) {
+  // Read through a view with the full stops of other scripts written as ".", character for character, so a span is a span of `text` too.
+  const view = fold(text);
+  for (const match of view.matchAll(EMAIL)) {
     const email = trimEnd(match[0].toLowerCase());
     if (!reference.emails.has(email) && !writtenWhole(reference.ownLower, email)) spans.push([match.index, match.index + match[0].length]);
   }
-  for (const match of text.matchAll(LINK)) {
+  for (const match of view.matchAll(LINK)) {
     const link = linkKey(match[0]);
-    if (link !== "" && !reference.links.has(link) && !writtenWhole(reference.ownLinks, link)) spans.push([match.index, match.index + match[0].length]);
+    // The sentence punctuation after a link is not part of it, and stays (as it does after a bare domain below).
+    if (link !== "" && !reference.links.has(link) && !writtenWhole(reference.ownLinks, link)) spans.push([match.index, match.index + trimEnd(match[0]).length]);
   }
   if (options.bareDomains === true) {
     // An address or a link is blanked out in place (positions are kept), so its labels are not read as a domain of their own.
-    for (const match of [EMAIL, LINK].reduce(blank, text).matchAll(BARE_DOMAIN)) {
+    for (const match of [EMAIL, LINK].reduce(blank, view).matchAll(BARE_DOMAIN)) {
       const link = linkKey(match[0]);
       // The sentence punctuation after a path is not part of the domain, and stays.
       if (link !== "" && !reference.links.has(link) && !writtenWhole(reference.ownLinks, link)) spans.push([match.index, match.index + trimEnd(match[0]).length]);
     }
   }
   // The same order as `phonesIn`: what is not a number (an address, a link, a date, a time) is set aside first.
-  const rest = [EMAIL, LINK, SHORT_DATE, ISO_DATE, CLOCK_TIME].reduce(blank, sameLengthAscii(text));
+  const rest = [EMAIL, LINK, SHORT_DATE, ISO_DATE, CLOCK_TIME].reduce(blank, sameLengthAscii(view));
   for (const match of rest.matchAll(NUMBER_RUN)) {
     const digits = match[0].replace(/\D/g, "");
     if (digits.length >= PHONE_DIGITS_MIN && digits.length <= PHONE_DIGITS_MAX && !reference.phones.some((phone) => samePhone(phone, digits))) {
