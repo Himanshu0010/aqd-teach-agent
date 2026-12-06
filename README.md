@@ -100,7 +100,7 @@ npm run platform:mail-sim -- --fixture invoice-vendor --fresh-id         # the n
 | `npm test` | Unit tests |
 | `npm run typecheck` / `npm run build` | Types / production build |
 
-Scripts keep Flue's state in memory (`FLUE_DB=:memory:`) so they never fight the server over `runs/flue.db`.
+The app's own Flue runtime (the WhatsApp chat selector, the compiler and the runner) keeps its state in memory by default (`FLUE_DB` unset means `:memory:`), because nothing in it is ever resumed and a chat turn carries the owner's context. Set `FLUE_DB` to a path only if you want the conversations kept in a file; nothing rotates or clears it, and an old `runs/flue.db` is deleted when the app starts without it. Scripts set `FLUE_DB=:memory:` themselves.
 
 ## Limits to know
 

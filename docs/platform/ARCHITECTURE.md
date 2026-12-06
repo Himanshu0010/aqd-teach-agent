@@ -32,6 +32,7 @@ Migrations run outside request handlers: `npm run platform:migrate`.
 | --- | --- | --- |
 | `AQD_PLATFORM_DATABASE_URL` | app, worker | PostgreSQL for all platform state. When unset, the dashboard shows the platform as not configured and legacy browser features keep working. |
 | `PLATFORM_FLUE_DB` | worker | Flue SQLite path. Default `$AQD_RUNS_DIR/platform-flue.db`. Tests use `:memory:`. |
+| `FLUE_DB` | app | Database of the app's own (legacy) Flue runtime: the WhatsApp chat selector, and the browser skills' compiler and runner. Default `:memory:`, so nothing of a chat turn (the owner context, the message, the history) is kept on disk where a forget cannot reach it. A path keeps conversations in that file, which nothing rotates; an old `runs/flue.db` is deleted at start when this is unset. |
 | `PLATFORM_MODEL` | worker | Default model for platform stages. Default `anthropic/claude-sonnet-5-5`. |
 | `PLATFORM_SYNTH_MODEL`, `PLATFORM_CLASSIFY_MODEL` | worker | Per-stage overrides. Fall back to `PLATFORM_MODEL`. |
 | `PLATFORM_MEMORY_MODEL`, `PLATFORM_SUMMARY_MODEL` | worker | Models of the personal layer's `memory_review` and `owner_summary` stages ([PERSONAL_LAYER.md](PERSONAL_LAYER.md)). Fall back to `PLATFORM_MODEL`. |
