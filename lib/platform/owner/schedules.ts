@@ -302,7 +302,7 @@ export async function sweepDueSchedules(db: pg.Pool, options: { now?: Date; limi
  * "nothing to say" rule (a quiet day is still a message, so the channel can be seen working) but not the daily cap, so it cannot be
  * used to flood the owner. Goes through the same ledger and destination as a scheduled digest. Returns what the notice did.
  */
-export async function sendDigestNow(db: Queryable, agentId: string, options: { now?: Date } = {}): Promise<QueueNoticeResult> {
+export async function sendDigestNow(db: Queryable, agentId: string, options: { now?: Date } = {}): Promise<Exclude<QueueNoticeResult, { status: "gone" }>> {
   const now = options.now ?? new Date();
   const [zone, destination] = await Promise.all([ownerZone(db, agentId), resolveDestination(db, agentId)]);
   const facts = await buildDigestFacts(db, agentId, { from: startOfLocalDay(now, zone), to: now });

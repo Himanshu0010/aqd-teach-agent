@@ -173,7 +173,9 @@ export type QueueNoticeInput = {
 
 export type QueueNoticeResult =
   | { status: "queued" | "suppressed" | "duplicate"; notice: OwnerNotice }
-  | { status: "capped"; sentToday: number; cap: number };
+  | { status: "capped"; sentToday: number; cap: number }
+  /** A reminder whose schedule was cancelled, or whose note was cleared, after the job read it (CANCEL REMINDERS, FORGET ALL): nothing is recorded. */
+  | { status: "gone" };
 
 /**
  * Records one notice of a schedule, or says why not. In one transaction under a lock on the agent (two occurrences recorded at
@@ -184,13 +186,31 @@ export type QueueNoticeResult =
  * - no destination, or a cap of zero (the owner turned the agent's own messages off), records it `suppressed` with channel
  *   `none`, so the dashboard shows what would have been said and why it was not;
  * - a cap that is reached returns `capped` and records nothing;
+ * - a reminder whose schedule is no longer there to say it (cancelled, or its note cleared) returns `gone` and records nothing: the job
+ *   read the schedule and its note some round trips ago, and CANCEL REMINDERS and FORGET ALL do not take the lock above, so what the job
+ *   holds can be stale. The check is made under the same lock a forget takes on the agent and a share lock on the schedule's row, so the
+ *   two either happen in this order (the check sees the cancel) or the other way (the cancel or forget then finds this notice, queued,
+ *   and stops it);
  * - otherwise it is `queued`, and for email the `notice.send` job is queued with it.
  */
+export async function queueOwnerNotice(db: Queryable, input: QueueNoticeInput & { kind: Exclude<ScheduledNoticeKind, "reminder"> }): Promise<Exclude<QueueNoticeResult, { status: "gone" }>>;
+export async function queueOwnerNotice(db: Queryable, input: QueueNoticeInput): Promise<QueueNoticeResult>;
 export async function queueOwnerNotice(db: Queryable, input: QueueNoticeInput): Promise<QueueNoticeResult> {
   return inTransaction(db, async (tx) => {
     await tx.query("select pg_advisory_xact_lock(hashtextextended($1, 0))", [`aqd.owner_notices:${input.agentId}`]);
     const existing = await tx.query<NoticeRow>(`select ${COLUMNS} from owner_notices where dedupe_key = $1`, [input.dedupeKey]);
     if (existing.rows[0]) return { status: "duplicate", notice: toNotice(existing.rows[0]) };
+    // A reminder carries the owner's own note: it is said only while its schedule still holds it. The note is also the one thing a forget clears.
+    if (input.kind === "reminder" && input.scheduleId !== undefined && input.scheduleId !== null) {
+      await tx.query("select 1 from personal_agents where id = $1 for no key update", [input.agentId]);
+      const schedule = await tx.query<{ status: string; note: string | null }>(
+        "select status, note from agent_schedules where id = $1 and agent_id = $2 for share",
+        [input.scheduleId, input.agentId],
+      );
+      const row = schedule.rows[0];
+      // A one-off is `done` from the moment its occurrence was queued, so `done` still says it; `cancelled` and `paused` do not.
+      if (row === undefined || (row.status !== "active" && row.status !== "done") || row.note === null) return { status: "gone" };
+    }
 
     const [settings, zone] = await Promise.all([getOwnerSettings(tx, input.agentId), ownerZone(tx, input.agentId)]);
     const subject = cutText(input.subject, MAX_SUBJECT_CHARS);
