@@ -10,11 +10,15 @@
 //    from the model;
 //  - the choice stays preselected only when the source supports it: it is worded exactly as an answer the owner gave in the cited earlier
 //    skill, or the cited memory entry says it in so many words. Otherwise the question keeps its note (the owner reads what they said
-//    before) and the owner picks for themselves.
+//    before) and the owner picks for themselves;
+//  - when this skill's own goal already says what the cited memory entry says (every address the entry names is in the goal, or the goal
+//    has the choice in so many words), the note points at the goal and does not quote the entry: the owner wrote the goal for this task,
+//    and an entry is the agent's own record, whose wording is not theirs.
 //
 // The sources are read back from the owner block the stage was shown (`renderOwnerContext`, purpose `synthesis`), the way the ids are
 // (`idsInOwnerContext`): every entry in it is one line, so no text of an entry can add a line that looks like another.
 import type { Question } from "../contracts";
+import { handlesIn } from "./own-words";
 
 const UUID = "[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}";
 const MEMORY_LINE = new RegExp(`^\\[(${UUID})\\] (.+)$`);
@@ -92,10 +96,19 @@ function entrySays(entry: string, label: string): boolean {
 /**
  * The questions with each `remembered` settled in code (see the top of this file). A `remembered` whose source is not in the block (which
  * the stage runner has already refused, so this does not happen to a validated proposal) is dropped. Questions without one are returned
- * as they are.
+ * as they are. `goal` is this skill's goal and narration as the owner wrote them (the synthesis input's `goal`).
  */
-export function settleRemembered(block: string | undefined, questions: readonly Question[]): Question[] {
+export function settleRemembered(block: string | undefined, questions: readonly Question[], goal?: { text: string; narration?: string }): Question[] {
   const sources = ownerSources(block);
+  const goalText = goal === undefined ? "" : `${goal.text}\n${goal.narration ?? ""}`;
+  const goalEmails = new Set(handlesIn(goalText).emails);
+  /** The note for a memory entry the goal already states, or undefined: the addresses it names are all in the goal, or the goal says the choice. */
+  const statedByGoal = (entry: string, label: string | undefined): string | undefined => {
+    const emails = [...new Set(handlesIn(entry).emails)];
+    if (emails.length > 0 && emails.every((email) => goalEmails.has(email))) return `In this skill's description you named ${emails.join(", ")}.`;
+    if (label !== undefined && goalText !== "" && entrySays(goalText, label)) return `In this skill's description you wrote: ${label}`;
+    return undefined;
+  };
   return questions.map((question) => {
     const remembered = question.remembered;
     if (remembered === undefined) return question;
@@ -126,7 +139,7 @@ export function settleRemembered(block: string | undefined, questions: readonly 
     }
     if (entry !== undefined && !preselect) {
       preselect = choice !== undefined && entrySays(entry, choice.label);
-      if (skill === undefined || preselect) note = `You told me: ${entry}`;
+      if (skill === undefined || preselect) note = statedByGoal(entry, choice?.label) ?? `You told me: ${entry}`;
     }
 
     return {

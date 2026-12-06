@@ -39,6 +39,7 @@ import {
   type StageAttachments,
   type StageResult,
 } from "./stage-io";
+import { handlesIn } from "./owner/own-words";
 import { isAttachmentCurrent } from "./subagents";
 
 export { setAttachmentChecker } from "./attachment-check";
@@ -162,6 +163,16 @@ const addressOf = (destination: string): string => {
 };
 
 /**
+ * The addresses the owner typed in this skill's goal or narration, in lower case: the only destinations a proposal may name as the
+ * owner's (`source: "owner"`) besides the recipients they approved. Read in code from the frozen text, never from the model, so an
+ * address the model invented, completed or took from memory or mail is not among them.
+ */
+export function goalAddresses(goal: SynthesisInput["goal"]): Set<string> {
+  if (goal === undefined) return new Set();
+  return new Set([goal.text, goal.narration ?? ""].flatMap((text) => handlesIn(text).emails));
+}
+
+/**
  * A proposal may cite only evidence of the index, use only the actions and recipients the owner allowed, ground every rule
  * that moves mail away from the owner (forward, skip) in at least one item, leave every unanswered question defaulting to
  * review, and ask 3 to 7 questions on the first pass. A review rule may cite nothing: it is the safe outcome, and the
@@ -194,15 +205,20 @@ export function manualProblem(input: SynthesisInput, proposal: ManualProposal): 
   const lifted = input.brief.forbiddenActions.filter((action) => !proposal.brief.forbiddenActions.includes(action));
   if (lifted.length > 0) problems.push(`forbidden actions were dropped: ${listOf(lifted)}`);
 
+  // A destination is one the owner approved, one the history shows mail going to (`historical`), or one the owner typed in this
+  // skill's goal (`owner`). Each is checked against what the attempt froze: the model can propose, never invent or complete one.
   const approved = new Map(input.recipients.map((recipient) => [recipient.id, recipient] as const));
   const observed = new Set(input.evidenceIndex.flatMap((item) => (item.observed.destination === null ? [] : [addressOf(item.observed.destination)])));
+  const named = goalAddresses(input.goal);
   for (const recipient of proposal.recipients) {
     const given = approved.get(recipient.id);
     if (given !== undefined) {
       if (given.address !== recipient.address || given.source !== recipient.source) {
         problems.push(`recipient "${recipient.id}" differs from the approved recipient`);
       }
-    } else if (recipient.source !== "historical" || !observed.has(recipient.address)) {
+    } else if (recipient.source === "owner") {
+      if (!named.has(recipient.address)) problems.push(`recipient "${recipient.id}" is neither an approved recipient nor an address the owner wrote in the goal`);
+    } else if (!observed.has(recipient.address)) {
       problems.push(`recipient "${recipient.id}" is neither an approved recipient nor a destination observed in the evidence`);
     }
   }
@@ -381,6 +397,8 @@ const synthesisSpec: StageSpec<SynthesisInput, ManualProposal> = {
     answered: answeredQuestions(input),
     previousRules: input.previousRules,
     recipients: input.recipients,
+    // The owner's own description of the task, and the addresses in it the code found: the only owner-named destinations allowed.
+    ...(input.goal === undefined ? {} : { goal: input.goal, goalAddresses: [...goalAddresses(input.goal)] }),
   }),
   problem: manualProblem,
   finalize: finalizeManual,

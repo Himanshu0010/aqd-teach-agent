@@ -9,11 +9,12 @@ import type { Question, SkillRecall } from "../lib/platform/contracts";
 import { renderOwnerContext, type OwnerContext } from "../lib/platform/owner/context";
 import { ownerSources, settleRemembered } from "../lib/platform/owner/remembered";
 import { confirmScope, createResearchHandlers, getResearchRun, startResearch } from "../lib/platform/research";
+import { createEmailSkill } from "../lib/platform/skills";
 import { importCsv } from "../lib/platform/sources/import";
 import { ACTOR, drainJobs, invoiceCsv, seedOwner } from "./fixtures/research-data";
 import { FakeStages, ok, proposalFor } from "./fixtures/research-stages";
 import { testDatabaseUrl, withTestSchema } from "./helpers/platform-db";
-import { seedApproved } from "./helpers/platform-fixtures";
+import { newAgent, seedApproved } from "./helpers/platform-fixtures";
 
 const skip = !testDatabaseUrl();
 
@@ -109,6 +110,34 @@ test("a memory entry preselects a choice only when it says it in so many words, 
   assert.deepEqual(settleRemembered(block, [{ ...sure, remembered: { memoryId: NOTE_ID, note: "x" } }])[0]!.remembered, { memoryId: NOTE_ID, note: "You told me: For every skill, always review any change to bank details before forwarding." });
 });
 
+test("when the skill's goal already says what a memory entry says, the note points at the goal and quotes nothing of the entry", () => {
+  // The live run: a memory entry in the agent's own wording, cited for the destination question of a skill whose goal names the address.
+  const DESTINATION_ID = randomUUID();
+  const entry = "Vendor invoice mail belongs with owner+finance@example.org (stated by owner; does not by itself authorise forwarding)";
+  const withEntry = renderOwnerContext({ ...context(), notes: [{ id: DESTINATION_ID, text: entry }], skills: [] }, "synthesis");
+  const destination = question({
+    id: "forward-destination",
+    prompt: "Where should ordinary vendor invoices go?",
+    choices: [
+      { id: "goal-address", label: "Forward to owner+finance@example.org (from your description)" },
+      { id: "keep-example", label: "Forward to finance@example.com as before" },
+      { id: "hold-review", label: "Hold for review until I choose" },
+    ],
+    remembered: { memoryId: DESTINATION_ID, choiceId: "goal-address", note: "MODEL NOTE" },
+  });
+  const goal = { text: "Triage vendor invoices: forward ordinary ones to owner+finance@example.org, and bring me anything about bank details." };
+  const [settled] = settleRemembered(withEntry, [destination], goal);
+  assert.deepEqual(settled!.remembered, { memoryId: DESTINATION_ID, note: "In this skill's description you named owner+finance@example.org." });
+  for (const internal of ["stated by owner", "authorise", "belongs with"]) assert.ok(!settled!.remembered!.note.includes(internal), internal);
+  // The narration counts as the goal; a goal that names another address does not state the entry, which is then shown as before.
+  assert.equal(settleRemembered(withEntry, [destination], { text: "Triage vendor invoices.", narration: "They go to owner+finance@example.org." })[0]!.remembered!.note, "In this skill's description you named owner+finance@example.org.");
+  assert.equal(settleRemembered(withEntry, [destination], { text: "Forward invoices to finance@example.com." })[0]!.remembered!.note, `You told me: ${entry}`);
+  assert.equal(settleRemembered(withEntry, [destination])[0]!.remembered!.note, `You told me: ${entry}`, "without the goal, as before");
+  // A goal that has the cited choice in so many words is the source too.
+  const [said] = settleRemembered(block, [question({ choices: [{ id: "review", label: "Review any change to bank details" }], remembered: { memoryId: NOTE_ID, note: "x", choiceId: "review" } })], { text: "Route invoices; review any change to bank details myself." });
+  assert.deepEqual(said!.remembered, { memoryId: NOTE_ID, choiceId: "review", note: "In this skill's description you wrote: Review any change to bank details" });
+});
+
 test("a source that is not in the block drops the claim, a note is cut to the schema's bound, and questions without one are left alone", () => {
   const plain = question();
   const ghost = question({ id: "q-ghost", remembered: { skillId: randomUUID(), choiceId: "always", note: "x" } });
@@ -184,5 +213,33 @@ test("research keeps the preselected choice that the earlier skill's own answer 
       const stored = (await getResearchRun(pool, agentId, skillId, run.id))!;
       assert.deepEqual(stored.proposal!.questions[0]!.remembered, { skillId: earlierId, choiceId: "always", note: "For Invoice triage you chose: Always send them to me" });
     });
+  });
+});
+
+test("research freezes the skill's goal into the synthesis input and writes a remembered note from it, not from the memory entry", { skip }, async () => {
+  await withTestSchema(async (pool) => {
+    const agent = await newAgent(pool);
+    const goal = "Triage vendor invoices: forward ordinary ones to owner+finance@example.org, and bring me anything about bank details.";
+    const skill = await createEmailSkill(pool, agent.id, { title: "Invoice triage", goal, narration: "History sent them to finance@example.com." }, ACTOR);
+    const entry = "Vendor invoice mail belongs with owner+finance@example.org (stated by owner; does not by itself authorise forwarding)";
+    const memoryId = (await pool.query<{ id: string }>("insert into agent_memories (agent_id, target, text, state, source) values ($1, 'notes', $2, 'active', 'dashboard') returning id", [agent.id, entry])).rows[0]!.id;
+    await importCsv(pool, { agentId: agent.id, skillId: skill.id, csv: invoiceCsv(40), actor: ACTOR });
+    const stages = new FakeStages({
+      synthesize: (input) => {
+        const proposal = proposalFor(input, { questions: true });
+        return ok({ ...proposal, questions: proposal.questions.map((q, index) => (index === 0 ? { ...q, remembered: { memoryId, note: `You told me: ${entry}` } } : q)) });
+      },
+    });
+    const handlers = createResearchHandlers({ stages, gmailFor: () => { throw new Error("no Gmail"); } });
+    const run = await startResearch(pool, { agentId: agent.id, skillId: skill.id, actor: ACTOR });
+    await drainJobs(pool, handlers);
+    await confirmScope(pool, { agentId: agent.id, skillId: skill.id, runId: run.id, scope: { source: { kind: "import" } }, actor: ACTOR });
+    await drainJobs(pool, handlers);
+
+    assert.deepEqual(stages.synthesisInputs[0]!.goal, { text: goal, narration: "History sent them to finance@example.com." }, "the goal as the owner typed it");
+    assert.ok(stages.synthesisInputs[0]!.memoryIds!.includes(memoryId));
+    const stored = (await getResearchRun(pool, agent.id, skill.id, run.id))!;
+    assert.deepEqual(stored.proposal!.questions[0]!.remembered, { memoryId, note: "In this skill's description you named owner+finance@example.org." });
+    assert.ok(!JSON.stringify(stored.proposal).includes("stated by owner"));
   });
 });

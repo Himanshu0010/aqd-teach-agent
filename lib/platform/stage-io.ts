@@ -154,6 +154,12 @@ export const SynthesisInput = v.object({
   answers: v.record(v.string(), text(2000)),
   /** Destinations the owner approved with their answers. Forward rules may only use these (or historical candidates on the first pass). */
   recipients: v.pipe(v.array(Recipient), v.maxLength(20)),
+  /**
+   * The skill's goal as the owner wrote it (`skills.goal`) and their reviewed narration, frozen with the attempt. An address that
+   * appears in it word for word may be proposed as a destination with source `owner` (`manualProblem`, `goalAddresses`): the owner
+   * typed it for this very task. Never memory and never mail, which cannot name a destination. Absent in inputs built before it existed.
+   */
+  goal: v.optional(v.object({ text: text(4000), narration: v.optional(text(20_000)) })),
   attachments: StageAttachments,
   /**
    * What the agent remembers about the owner (`renderOwnerContext(..., 'synthesis')`: memory entries and earlier skills, each
