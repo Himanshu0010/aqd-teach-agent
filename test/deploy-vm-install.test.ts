@@ -1,0 +1,794 @@
+// The VM deploy's scripts run for real (deploy/vm, docs/platform/DEPLOY.md): install.sh and remote-ops.sh against a temp
+// root that stands in for the VM's filesystem, with their absolute paths moved under it and stubs for systemd,
+// PostgreSQL, curl, runuser, Node and npm; ops.sh's hidden prompt on a pseudo-terminal. Nothing here touches anything
+// outside the temp root: a script that gained a new absolute path fails the rewrite check before it runs.
+import assert from "node:assert/strict";
+import { execFileSync, spawnSync } from "node:child_process";
+import {
+  chmodSync,
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  statSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { test } from "node:test";
+
+const repo = path.resolve(import.meta.dirname, "..");
+const deployDir = path.join(repo, "deploy/vm");
+const UNITS = ["aqd-teach-agent", "aqd-platform-worker", "aqd-teach-whatsapp", "aqd-teach-tunnel"];
+const has = (command: string, args: string[] = ["-c", "true"]) => spawnSync(command, args).status === 0;
+// The VM runs install.sh with Debian's sh, which is dash; the operator's Mac has bash as sh.
+const SHELLS = has("dash") ? ["dash", "sh"] : ["sh"];
+const which = (command: string) => execFileSync("sh", ["-c", `command -v ${command}`], { encoding: "utf8" }).trim();
+const REAL_MV = which("mv");
+const REAL_INSTALL = which("install");
+
+/** Paths a rewritten script may still name outside the temp root: none of them is reached with the stubs below. */
+const UNREACHED_PATHS: Record<string, string[]> = {
+  // ensure_swap writes /etc/fstab only after turning on a new swapfile, and the swapon stub says swap is on; the
+  // others are in messages.
+  "install.sh": ["/etc/fstab", "/opt/aqd-teach-agent.pre-", "free on /opt"],
+  "remote-ops.sh": ["/opt/aqd-teach-agent.pre-", "df -h /opt"], // cleanup, never run here
+};
+
+/** The script with each absolute-path constant (NAME=/...) moved under root, and the given constants replaced. */
+function rewrite(script: string, root: string, overrides: Record<string, string> = {}): string {
+  const lines = readFileSync(path.join(deployDir, script), "utf8").split("\n");
+  const moved: string[] = [];
+  const out = lines.map((line) => {
+    const match = /^([A-Z_]+)=(.*)$/.exec(line);
+    if (!match) return line;
+    const [, name, value] = match as unknown as [string, string, string];
+    if (name in overrides) return `${name}=${overrides[name]}`;
+    if (!value.startsWith("/")) return line;
+    moved.push(name);
+    return `${name}=${root}${value}`;
+  });
+  assert.ok(moved.length >= 8, `${script}: only ${moved.length} constants moved (the rewrite is broken)`);
+  // Any other absolute path into the system in a command line would reach the machine running the test.
+  const system = /(^|[\s"'=:(<>])\/(opt|etc|var\/lib|var\/log|usr\/local|run\/lock|swapfile)(\/|\s|$|")/;
+  for (const line of out) {
+    const code = line.trim();
+    if (code.startsWith("#") || !system.test(code.replaceAll(root, "ROOT"))) continue;
+    assert.ok(
+      (UNREACHED_PATHS[script] ?? []).some((allowed) => code.includes(allowed)),
+      `${script}: an absolute path the test does not move under its root: ${code}`,
+    );
+  }
+  return out.join("\n");
+}
+
+function writeExecutable(file: string, body: string) {
+  mkdirSync(path.dirname(file), { recursive: true });
+  writeFileSync(file, `#!/bin/sh\n${body}\n`);
+  chmodSync(file, 0o755);
+}
+
+type Run = { status: number | null; stdout: string; stderr: string; output: string };
+
+const GIT_ENV = { GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null", GIT_AUTHOR_NAME: "deploy-test", GIT_AUTHOR_EMAIL: "deploy-test", GIT_COMMITTER_NAME: "deploy-test", GIT_COMMITTER_EMAIL: "deploy-test" };
+
+/** A stand-in VM: the temp root, the stubs, and a git repository whose commits are the releases. */
+class Vm {
+  readonly root: string;
+  readonly shell: string;
+  private readonly src: string;
+  private releases = 0;
+
+  constructor(shell = SHELLS[0]!) {
+    this.shell = shell;
+    this.root = realpathSync(mkdtempSync(path.join(tmpdir(), "aqd-vm-")));
+    for (const dir of ["opt", "etc/systemd/system", "var/lib", "var/log", "run/lock", "usr/local/sbin", "tmp", "flags"]) {
+      mkdirSync(this.p(dir), { recursive: true });
+    }
+    const root = this.root;
+    // Node 22 and cloudflared where the VM has them. npm records what it is asked to do, where and as what; a build
+    // runs flags/build-hook first when there is one (code the app user controls, like npm's install scripts).
+    const npm = `printf '%s %s\\n' "$(pwd)" "$*" >> "${root}/npm.log"
+case "$1 $2" in
+  "run build") [ ! -f "${root}/flags/build-hook" ] || . "${root}/flags/build-hook" ;;
+  "ci "*) mkdir -p node_modules ;;
+esac
+exit 0`;
+    writeExecutable(this.p("opt/aqd-node/bin/npm"), npm);
+    writeExecutable(this.p("stub-bin/npm"), npm);
+    writeExecutable(
+      this.p("opt/aqd-node/bin/node"),
+      `case $1 in -e) exit 0 ;; --version) echo v22.20.0; exit 0 ;; esac
+printf 'node %s\\n' "$*" >> "${root}/node.log"
+[ ! -f "${root}/flags/fail-migrate" ] || exit 1`,
+    );
+    writeExecutable(this.p("usr/local/bin/cloudflared"), "exit 0");
+    writeFileSync(this.p("etc/aqd-teach-tunnel.env"), "TUNNEL_TOKEN=test-tunnel-token-value\n");
+    // systemd: records every call; daemon-reload fails when asked to.
+    this.stub("systemctl", `printf '%s\\n' "$*" >> "${root}/systemctl.log"
+case $1 in
+  is-active) echo active ;;
+  show) echo 0 ;;
+  daemon-reload) [ ! -f "${root}/flags/fail-daemon-reload" ] || exit 1 ;;
+esac
+exit 0`);
+    // /api/health answers for the release in /opt/aqd-teach-agent unless flags/unhealthy names it.
+    this.stub("curl", `quiet=""
+for a; do [ "$a" != -o ] || quiet=1; done
+[ -d "${root}/opt/aqd-teach-agent" ] || exit 7
+id=legacy
+[ ! -f "${root}/opt/aqd-teach-agent/.deployed-source" ] || id=$(head -n 1 "${root}/opt/aqd-teach-agent/.deployed-source")
+if [ -f "${root}/flags/unhealthy" ] && grep -qx "$id" "${root}/flags/unhealthy"; then exit 22; fi
+[ -n "$quiet" ] || printf '{"ok":true}\\n'`);
+    this.stub("runuser", `printf '%s\\n' "$*" >> "${root}/runuser.log"
+while [ $# -gt 0 ] && [ "$1" != -- ]; do shift; done
+shift
+exec "$@"`);
+    this.stub("psql", `case "$*" in *pg_roles*) echo 1 ;; *pg_database*) echo aqd-teach ;; *) echo 1 ;; esac`);
+    this.stub("chown", `printf '%s\\n' "$*" >> "${root}/chown.log"`);
+    // install(1) without -o/-g, which only root may pass.
+    this.stub("install", `skip=""
+for a; do
+  shift
+  if [ -n "$skip" ]; then skip=""; continue; fi
+  case $a in -o | -g) skip=1; continue ;; esac
+  set -- "$@" "$a"
+done
+exec ${REAL_INSTALL} "$@"`);
+    // mv: notes the mode of every env temp file it renames, and fails for the source named in flags/mv-fail.
+    this.stub("mv", `src=""
+for a; do case $a in -*) ;; *) src=$a; break ;; esac; done
+if [ -f "${root}/flags/mv-fail" ] && [ "$src" = "$(cat "${root}/flags/mv-fail")" ]; then echo "mv: refused by the test" >&2; exit 1; fi
+case $src in "${root}/etc/aqd-teach-agent.env."*) printf '%s %s\\n' "$(ls -ld "$src" | cut -c 1-10)" "$src" >> "${root}/env-temp-modes" ;; esac
+exec ${REAL_MV} "$@"`);
+    this.stub("journalctl", "echo '(journal)'");
+    this.stub("swapon", "echo '/swapfile file 2G 0B -2'");
+    this.stub("df", `printf 'Filesystem 1024-blocks Used Available Capacity Mounted on\\nfake 100000000 1000 99999000 1%% /\\n'`);
+    for (const name of ["sleep", "id", "useradd", "createdb", "flock", "setsid"]) this.stub(name, "exit 0");
+    writeFileSync(this.p("tmp/aqd-teach-install.sh"), rewrite("install.sh", root, { HEALTH_SECONDS: "9" }));
+    writeFileSync(this.p("remote-ops.sh"), rewrite("remote-ops.sh", root));
+    // The releases: the files install.sh checks for, and the shipped units, marked with the release's number.
+    this.src = this.p("src");
+    mkdirSync(path.join(this.src, "scripts"), { recursive: true });
+    mkdirSync(path.join(this.src, "deploy/vm"), { recursive: true });
+    for (const file of ["package.json", "package-lock.json", "scripts/platform-worker.ts", "scripts/whatsapp.ts"]) {
+      writeFileSync(path.join(this.src, file), "{}\n");
+    }
+    this.git("init", "-q");
+  }
+
+  p(relative: string): string {
+    return path.join(this.root, relative);
+  }
+
+  private stub(name: string, body: string) {
+    writeExecutable(this.p(`stub-bin/${name}`), body);
+  }
+
+  private git(...args: string[]): string {
+    return execFileSync("git", ["-C", this.src, ...args], { encoding: "utf8", env: { ...process.env, ...GIT_ENV } }).trim();
+  }
+
+  /** A new release (a commit) and its tarball where deploy.sh leaves it. */
+  release(): string {
+    this.releases += 1;
+    for (const unit of UNITS) {
+      const shipped = readFileSync(path.join(deployDir, `${unit}.service`), "utf8");
+      writeFileSync(path.join(this.src, `deploy/vm/${unit}.service`), `${shipped}# release ${this.releases}\n`);
+    }
+    this.git("add", "-A");
+    this.git("commit", "-q", "-m", `release ${this.releases}`);
+    const commit = this.git("rev-parse", "HEAD");
+    this.ship(commit);
+    return commit;
+  }
+
+  ship(commit: string) {
+    this.git("archive", "--format=tar.gz", "-o", this.p(`tmp/aqd-teach-agent-${commit}.tgz`), commit);
+  }
+
+  /** A small environment of its own (as sudo gives the VM's scripts), with the stubs first on PATH. */
+  private env(): NodeJS.ProcessEnv {
+    const env: Record<string, string> = { PATH: `${this.p("stub-bin")}:${process.env.PATH ?? "/usr/bin:/bin"}`, HOME: this.root, LANG: "C", AQD_INSTALL_DETACHED: "1", ...GIT_ENV };
+    return env as NodeJS.ProcessEnv;
+  }
+
+  private run(script: string, args: string[]): Run {
+    const result = spawnSync(this.shell, [script, ...args], { env: this.env(), encoding: "utf8", cwd: this.root });
+    return { status: result.status, stdout: result.stdout, stderr: result.stderr, output: result.stdout + result.stderr };
+  }
+
+  deploy(commit: string): Run {
+    return this.run(this.p("tmp/aqd-teach-install.sh"), [commit]);
+  }
+
+  rollback(): Run {
+    return this.run(this.p("usr/local/sbin/aqd-teach-install"), ["--rollback"]);
+  }
+
+  /** remote-ops.sh as ops.sh sends it: the file, then one line of shell (`main restart all`). */
+  remoteOps(line: string): Run {
+    const result = spawnSync(this.shell, ["-s"], { input: `${readFileSync(this.p("remote-ops.sh"), "utf8")}\n${line}\n`, env: this.env(), encoding: "utf8", cwd: this.root });
+    return { status: result.status, stdout: result.stdout, stderr: result.stderr, output: result.stdout + result.stderr };
+  }
+
+  flag(name: string, content = "") {
+    writeFileSync(this.p(`flags/${name}`), content);
+  }
+
+  unflag(name: string) {
+    rmSync(this.p(`flags/${name}`), { force: true });
+  }
+
+  /** The release a tree holds, as the test sees it. */
+  releaseIn(relative: string): string {
+    const dir = this.p(relative);
+    if (!existsSync(dir)) return "none";
+    const file = path.join(dir, ".deployed-source");
+    return existsSync(file) ? readFileSync(file, "utf8").trim() : "legacy";
+  }
+
+  /** Which of the staging and swap trees exist beside /opt/aqd-teach-agent. */
+  leftovers(): string[] {
+    return ["next", "swap", "replaced"].filter((suffix) => existsSync(this.p(`opt/aqd-teach-agent.${suffix}`)));
+  }
+
+  recordedReleases(): string[] {
+    return readdirSync(this.p("var/lib/aqd-teach-deploy/units")).sort();
+  }
+
+  /** The installed units are exactly the ones recorded for the release (none missing, none extra, same text). */
+  assertUnitsOf(release: string) {
+    for (const unit of UNITS) {
+      const recorded = this.p(`var/lib/aqd-teach-deploy/units/${release}/${unit}.service`);
+      const installed = this.p(`etc/systemd/system/${unit}.service`);
+      assert.equal(existsSync(installed), existsSync(recorded), `${unit}.service installed iff release ${release} has it`);
+      if (existsSync(recorded)) assert.equal(readFileSync(installed, "utf8"), readFileSync(recorded, "utf8"), `${unit}.service is release ${release}'s`);
+    }
+  }
+
+  history(): string[] {
+    return readFileSync(this.p("var/lib/aqd-teach-deploy/history"), "utf8")
+      .trim()
+      .split("\n")
+      .map((line) => line.split(" ").slice(1).join(" "));
+  }
+
+  /** The env file as name to value, each name once. */
+  envFile(): Map<string, string> {
+    const values = new Map<string, string>();
+    for (const line of readFileSync(this.p("etc/aqd-teach-agent.env"), "utf8").split("\n")) {
+      if (line === "" || line.startsWith("#")) continue;
+      const eq = line.indexOf("=");
+      const name = line.slice(0, eq);
+      assert.ok(!values.has(name), `${name} is in the env file twice`);
+      values.set(name, line.slice(eq + 1));
+    }
+    return values;
+  }
+
+  /**
+   * The hand-deployed platform the first deploy finds: the app's tree with its .env, the bot's env file, units that
+   * set variables every way systemd allows, and the quick tunnel.
+   */
+  handDeployed() {
+    const root = this.root;
+    mkdirSync(this.p("opt/aqd-teach-agent"), { recursive: true });
+    writeFileSync(this.p("opt/aqd-teach-agent/package.json"), "{}\n");
+    writeFileSync(
+      this.p("opt/aqd-teach-agent/.env"),
+      [
+        "# the hand deploy's .env",
+        "export DUP=dup-first-value",
+        "DUP=dup-second-value",
+        'QUOTED="a quoted value"',
+        "AQD_PUBLIC_URL=https://quick-tunnel-words.trycloudflare.com",
+        "NODE_ENV=development",
+        "SHARED=from-app",
+        "CRLF=yes\r",
+        "  INDENTED=ok",
+        "not an assignment",
+        "1BAD=x",
+        "",
+      ].join("\n"),
+    );
+    writeFileSync(this.p("etc/aqd-teach-whatsapp.env"), "SHARED=from-whatsapp\nAQD_WHATSAPP_RPC_TOKEN=test-rpc-token-value\n");
+    writeFileSync(this.p("etc/extra-a.env"), "LATER_FILE=from-a\nONLY_A=a\n");
+    writeFileSync(this.p("etc/extra-b.env"), "LATER_FILE=from-b\n");
+    const unitDir = this.p("etc/systemd/system");
+    writeFileSync(
+      path.join(unitDir, "aqd-teach-agent.service"),
+      [
+        "[Service]",
+        "WorkingDirectory=/opt/aqd-teach-agent",
+        'Environment="SPACED=one two" AFTER=three',
+        "Environment=NODE_ENV=production PORT=4310",
+        "Environment=OVERRIDDEN=main-value",
+        "Environment=ESCAPED=a\\x20b",
+        "Environment=SPECIFIER=%h/data",
+        'Environment="HASHED=x#y"',
+        "Environment='SINGLE=it is' MIXED=a\"b c\"d",
+        "ExecStart=/usr/bin/npm start",
+        "",
+      ].join("\n"),
+    );
+    mkdirSync(path.join(unitDir, "aqd-teach-agent.service.d"));
+    writeFileSync(path.join(unitDir, "aqd-teach-agent.service.d/override.conf"), "[Service]\nEnvironment=OVERRIDDEN=drop-in-value\n");
+    writeFileSync(
+      path.join(unitDir, "aqd-teach-whatsapp.service"),
+      [
+        "[Service]",
+        `EnvironmentFile=${root}/etc/aqd-teach-whatsapp.env`,
+        `EnvironmentFile=-${root}/etc/extra-a.env`,
+        `EnvironmentFile=-${root}/etc/extra-b.env`,
+        "ExecStart=/usr/bin/npm run whatsapp",
+        "",
+      ].join("\n"),
+    );
+    writeFileSync(path.join(unitDir, "aqd-teach-tunnel.service"), "[Service]\nExecStart=/usr/local/bin/cloudflared tunnel --url http://127.0.0.1:4310\n");
+  }
+
+  cleanup() {
+    rmSync(this.root, { recursive: true, force: true });
+  }
+}
+
+function withVm(body: (vm: Vm) => void, shell?: string) {
+  const vm = new Vm(shell);
+  try {
+    body(vm);
+  } finally {
+    vm.cleanup();
+  }
+}
+
+function assertOk(run: Run, what: string) {
+  assert.equal(run.status, 0, `${what} failed:\n${run.output}`);
+}
+
+/** A hand-deployed VM, deployed twice: c1 is the previous release, c2 the running one. */
+function deployedTwice(vm: Vm): { c1: string; c2: string } {
+  vm.handDeployed();
+  const c1 = vm.release();
+  assertOk(vm.deploy(c1), "deploy c1");
+  const c2 = vm.release();
+  assertOk(vm.deploy(c2), "deploy c2");
+  return { c1, c2 };
+}
+
+for (const shell of SHELLS) {
+  test(`install.sh (${shell}): the first deploy moves the hand-deployed release aside and carries its configuration over`, () => {
+    withVm((vm) => {
+      vm.handDeployed();
+      const c1 = vm.release();
+      const run = vm.deploy(c1);
+      assertOk(run, "deploy");
+
+      assert.equal(vm.releaseIn("opt/aqd-teach-agent"), c1);
+      assert.equal(vm.releaseIn("opt/aqd-teach-agent.prev"), "legacy");
+      assert.ok(existsSync(vm.p("opt/aqd-teach-agent.prev/.env")), "the hand deploy's tree is kept whole for a rollback");
+      assert.deepEqual(vm.leftovers(), []);
+      assert.deepEqual(vm.recordedReleases(), [c1, "legacy"].sort());
+      vm.assertUnitsOf(c1);
+      assert.deepEqual(readdirSync(vm.p("var/lib/aqd-teach-deploy/units/legacy")).sort(), ["aqd-teach-agent.service", "aqd-teach-tunnel.service", "aqd-teach-whatsapp.service"]);
+      assert.ok(existsSync(vm.p("etc/systemd/system/aqd-teach-agent.service.d/override.conf")), "a drop-in is left in place");
+      assert.deepEqual(vm.history(), [`deployed ${c1}`]);
+      assert.ok(existsSync(vm.p("usr/local/sbin/aqd-teach-install")), "the installer keeps a copy of itself");
+      assert.ok(!existsSync(vm.p(`tmp/aqd-teach-agent-${c1}.tgz`)), "the tarball is removed");
+      const npm = readFileSync(vm.p("npm.log"), "utf8");
+      assert.match(npm, new RegExp(`^${vm.p("opt/aqd-teach-agent.next")} ci `, "m"));
+      assert.match(npm, new RegExp(`^${vm.p("opt/aqd-teach-agent.next")} run build$`, "m"));
+      assert.match(readFileSync(vm.p("node.log"), "utf8"), /run platform:migrate/);
+
+      const env = vm.envFile();
+      // Within one file the last value counts (F5), as dotenv, node --env-file and systemd read it.
+      assert.equal(env.get("DUP"), "dup-second-value");
+      assert.equal(env.get("QUOTED"), '"a quoted value"');
+      assert.equal(env.get("CRLF"), "yes");
+      assert.equal(env.get("INDENTED"), "ok");
+      assert.equal(env.get("AQD_PUBLIC_URL"), "https://app.suomoto.law/");
+      // Across sources the earlier one wins: the app's .env before the bot's env file.
+      assert.equal(env.get("SHARED"), "from-app");
+      assert.equal(env.get("AQD_WHATSAPP_RPC_TOKEN"), "test-rpc-token-value");
+      // Environment= is split and unquoted as systemd does (F4); a drop-in overrides the unit; reserved names stay out.
+      assert.equal(env.get("SPACED"), "one two");
+      assert.equal(env.get("AFTER"), "three");
+      assert.equal(env.get("PORT"), "4310");
+      assert.equal(env.get("OVERRIDDEN"), "drop-in-value");
+      assert.equal(env.get("SINGLE"), "it is");
+      assert.equal(env.get("MIXED"), "ab cd");
+      // EnvironmentFile=: a later file wins over an earlier one.
+      assert.equal(env.get("LATER_FILE"), "from-b");
+      assert.equal(env.get("ONLY_A"), "a");
+      assert.equal(env.get("AQD_RUNS_DIR"), vm.p("var/lib/aqd-teach-agent/runs"));
+      assert.equal(env.get("AQD_PLATFORM_DATABASE_URL"), "postgresql://aqd-teach@/aqd_platform?host=/var/run/postgresql");
+      for (const name of ["NODE_ENV", "ESCAPED", "SPECIFIER", "HASHED", "1BAD"]) assert.ok(!env.has(name), `${name} is not carried over`);
+      // What it cannot carry over exactly it names, so the operator sets it by hand.
+      assert.match(run.output, /WARNING: not carried over from Environment= of aqd-teach-agent\.service[^\n]*: ESCAPED SPECIFIER HASHED \(set each/);
+      assert.match(run.output, /NOTE: [^\n]*\.env sets DUP more than once; the last value/);
+      assert.match(run.output, /NOTE: [^\n]*aqd-teach-whatsapp\.env has other values for SHARED;/);
+      assert.match(run.output, /NOTE: [^\n]*extra-a\.env has other values for LATER_FILE;/);
+      assert.doesNotMatch(run.output, /has other values for DUP/, "a name repeated within one file is no conflict between sources");
+      // Names only, never a value.
+      for (const value of ["dup-second-value", "from-app", "from-whatsapp", "test-rpc-token-value", "test-tunnel-token-value", "one two", "drop-in-value", "from-b", "a quoted value"]) {
+        assert.ok(!run.output.includes(value), `the install printed a value: ${value}`);
+      }
+
+      // The env file and every temp file on the way to it were never readable by anyone but root (F3).
+      assert.equal(statSync(vm.p("etc/aqd-teach-agent.env")).mode & 0o777, 0o640);
+      const modes = readFileSync(vm.p("env-temp-modes"), "utf8").trim().split("\n");
+      assert.ok(modes.length >= 2, "the merge and the AQD_PUBLIC_URL rewrite both rename a temp file");
+      for (const line of modes) assert.match(line, /^(-rw-------|-rw-r-----) /, `an env temp file was readable by others: ${line}`);
+      assert.ok(modes.some((line) => line.startsWith("-rw------- ")), "the AQD_PUBLIC_URL rewrite's temp file is 0600 until renamed");
+      assert.deepEqual(readdirSync(vm.p("etc")).filter((name) => name.startsWith("aqd-teach-agent.env.")), [], "no temp file is left in /etc");
+      assert.ok(existsSync(vm.p("var/lib/aqd-teach-deploy/env-migrated")));
+    }, shell);
+  });
+}
+
+test("install.sh: a second deploy keeps one previous release and prunes the units of older ones", () => {
+  withVm((vm) => {
+    const { c1, c2 } = deployedTwice(vm);
+    assert.equal(vm.releaseIn("opt/aqd-teach-agent"), c2);
+    assert.equal(vm.releaseIn("opt/aqd-teach-agent.prev"), c1);
+    assert.deepEqual(vm.leftovers(), []);
+    assert.deepEqual(vm.recordedReleases(), [c1, c2].sort());
+    vm.assertUnitsOf(c2);
+    assert.deepEqual(vm.history(), [`deployed ${c1}`, `deployed ${c2}`]);
+    // The carry-over ran once: the old .env is gone with the hand deploy's tree, and the env file kept its values.
+    assert.equal(vm.envFile().get("SPACED"), "one two");
+  });
+});
+
+test("install.sh: a release that fails its health check is swapped back, with its units", () => {
+  withVm((vm) => {
+    const { c2 } = deployedTwice(vm);
+    const c3 = vm.release();
+    vm.flag("unhealthy", `${c3}\n`);
+    const run = vm.deploy(c3);
+    assert.equal(run.status, 1, run.output);
+    assert.match(run.stderr, new RegExp(`FAILED: ${c3} was not healthy; release ${c2} is running again and ${c3} is kept in `));
+    assert.equal(vm.releaseIn("opt/aqd-teach-agent"), c2);
+    assert.equal(vm.releaseIn("opt/aqd-teach-agent.prev"), c3);
+    assert.deepEqual(vm.leftovers(), []);
+    vm.assertUnitsOf(c2);
+    assert.deepEqual(vm.history().slice(-2), [`failed ${c3}`, `rolled-back-to ${c2}`]);
+  });
+});
+
+test("install.sh: when the release swapped back does not answer either, the deploy says so instead of claiming it runs", () => {
+  withVm((vm) => {
+    const { c2 } = deployedTwice(vm);
+    const c3 = vm.release();
+    vm.flag("unhealthy", `${c3}\n${c2}\n`);
+    const run = vm.deploy(c3);
+    assert.equal(run.status, 1, run.output);
+    assert.doesNotMatch(run.stderr, /is running again/);
+    assert.match(run.stderr, new RegExp(`FAILED: ${c3} was not healthy, and release ${c2}, swapped back in, does not answer`));
+    assert.equal(vm.releaseIn("opt/aqd-teach-agent"), c2);
+    vm.assertUnitsOf(c2);
+    assert.deepEqual(vm.history().slice(-2), [`failed ${c3}`, `rolled-back-unhealthy ${c2}`]);
+  });
+});
+
+test("install.sh: a rename that fails in the swap back stops the install with the tree as it was (F6)", () => {
+  withVm((vm) => {
+    deployedTwice(vm);
+    const c3 = vm.release();
+    vm.flag("unhealthy", `${c3}\n`);
+    vm.flag("mv-fail", vm.p("opt/aqd-teach-agent.prev"));
+    const run = vm.deploy(c3);
+    assert.equal(run.status, 1, run.output);
+    assert.match(run.stderr, /FAILED: could not move \S+aqd-teach-agent\.prev to \S+aqd-teach-agent; \S+ is as it was/);
+    assert.doesNotMatch(run.output, /is running again|is back and healthy/);
+    // Before the fix the next rename still ran and /opt/aqd-teach-agent was gone.
+    assert.equal(vm.releaseIn("opt/aqd-teach-agent"), c3);
+    assert.deepEqual(vm.leftovers(), []);
+  });
+});
+
+test("install.sh: a failed daemon-reload during a rollback stops it instead of being ignored (F6)", () => {
+  withVm((vm) => {
+    const { c1, c2 } = deployedTwice(vm);
+    vm.flag("fail-daemon-reload");
+    const run = vm.rollback();
+    assert.equal(run.status, 1, run.output);
+    assert.match(run.stderr, new RegExp(`FAILED: systemctl daemon-reload failed after installing the units of release ${c1}`));
+    assert.doesNotMatch(run.output, /rolled back from|is back and healthy/);
+    assert.ok(!vm.history().some((line) => line.startsWith("rolled-back ")), "no rollback is recorded");
+    assert.equal(vm.releaseIn("opt/aqd-teach-agent"), c1);
+    assert.equal(vm.releaseIn("opt/aqd-teach-agent.prev"), c2);
+  });
+});
+
+test("install.sh --rollback swaps the trees and the units, and swaps back when run again", () => {
+  withVm((vm) => {
+    const { c1, c2 } = deployedTwice(vm);
+    const first = vm.rollback();
+    assertOk(first, "rollback");
+    assert.match(first.stdout, new RegExp(`rolled back from ${c2}`));
+    assert.equal(vm.releaseIn("opt/aqd-teach-agent"), c1);
+    assert.equal(vm.releaseIn("opt/aqd-teach-agent.prev"), c2);
+    vm.assertUnitsOf(c1);
+    assertOk(vm.rollback(), "rollback again");
+    assert.equal(vm.releaseIn("opt/aqd-teach-agent"), c2);
+    assert.equal(vm.releaseIn("opt/aqd-teach-agent.prev"), c1);
+    vm.assertUnitsOf(c2);
+    assert.deepEqual(vm.leftovers(), []);
+    assert.deepEqual(vm.history().slice(-2), [`rolled-back ${c2}->${c1}`, `rolled-back ${c1}->${c2}`]);
+  });
+});
+
+test("install.sh: a rollback to the hand-deployed release puts its own units back and removes the worker's", () => {
+  withVm((vm) => {
+    vm.handDeployed();
+    const legacyAgent = readFileSync(vm.p("etc/systemd/system/aqd-teach-agent.service"), "utf8");
+    const c1 = vm.release();
+    assertOk(vm.deploy(c1), "deploy");
+    assertOk(vm.rollback(), "rollback");
+    assert.equal(vm.releaseIn("opt/aqd-teach-agent"), "legacy");
+    vm.assertUnitsOf("legacy");
+    assert.equal(readFileSync(vm.p("etc/systemd/system/aqd-teach-agent.service"), "utf8"), legacyAgent);
+    assert.ok(!existsSync(vm.p("etc/systemd/system/aqd-platform-worker.service")));
+    assert.match(readFileSync(vm.p("systemctl.log"), "utf8"), /^disable --now aqd-platform-worker\.service$/m);
+  });
+});
+
+test("install.sh: the same commit again replaces the running tree and keeps the previous release", () => {
+  withVm((vm) => {
+    const { c1, c2 } = deployedTwice(vm);
+    writeFileSync(vm.p("opt/aqd-teach-agent/stale-file"), "from the tree being replaced\n");
+    vm.ship(c2);
+    assertOk(vm.deploy(c2), "redeploy");
+    assert.equal(vm.releaseIn("opt/aqd-teach-agent"), c2);
+    assert.ok(!existsSync(vm.p("opt/aqd-teach-agent/stale-file")), "a fresh tree");
+    assert.equal(vm.releaseIn("opt/aqd-teach-agent.prev"), c1);
+    assert.deepEqual(vm.leftovers(), []);
+    assert.deepEqual(vm.recordedReleases(), [c1, c2].sort());
+    vm.assertUnitsOf(c2);
+  });
+});
+
+test("install.sh: a rerun after an interrupted swap puts a runnable release back in place", () => {
+  const app = "opt/aqd-teach-agent";
+  const rename = (vm: Vm, from: string, to: string) => execFileSync(REAL_MV, [vm.p(from), vm.p(to)]);
+  /** One release in place with its own units, the other in .prev, and nothing else left over. */
+  const consistent = (vm: Vm, releases: string[]) => {
+    const running = vm.releaseIn(app);
+    assert.deepEqual([running, vm.releaseIn(`${app}.prev`)].sort(), [...releases].sort());
+    vm.assertUnitsOf(running);
+    assert.deepEqual(vm.leftovers(), []);
+  };
+
+  // A rollback cut off after moving the running tree aside: /opt/aqd-teach-agent is missing.
+  withVm((vm) => {
+    const { c1, c2 } = deployedTwice(vm);
+    rename(vm, app, `${app}.swap`);
+    const run = vm.rollback();
+    assertOk(run, "rollback rerun");
+    assert.match(run.stdout, /recovered an interrupted swap/);
+    consistent(vm, [c1, c2]);
+  });
+  // ... after moving the previous release in, before the old one became .prev.
+  withVm((vm) => {
+    const { c1, c2 } = deployedTwice(vm);
+    rename(vm, app, `${app}.swap`);
+    rename(vm, `${app}.prev`, app);
+    const run = vm.rollback();
+    assertOk(run, "rollback rerun");
+    assert.match(run.stdout, /\.swap is \S+\.prev again/);
+    consistent(vm, [c1, c2]);
+  });
+  // A redeploy of the same commit cut off after moving the running tree to .replaced.
+  withVm((vm) => {
+    const { c1, c2 } = deployedTwice(vm);
+    rename(vm, app, `${app}.replaced`);
+    vm.ship(c2);
+    const run = vm.deploy(c2);
+    assertOk(run, "redeploy rerun");
+    assert.match(run.stdout, /\.replaced is back in/);
+    assert.equal(vm.releaseIn(app), c2);
+    assert.equal(vm.releaseIn(`${app}.prev`), c1);
+    consistent(vm, [c1, c2]);
+  });
+  // A deploy cut off after moving the running tree to .prev: the next deploy starts from the previous release.
+  withVm((vm) => {
+    const { c2 } = deployedTwice(vm);
+    rmSync(vm.p(`${app}.prev`), { recursive: true });
+    rename(vm, app, `${app}.prev`);
+    const c3 = vm.release();
+    const run = vm.deploy(c3);
+    assertOk(run, "deploy rerun");
+    assert.equal(vm.releaseIn(app), c3);
+    assert.equal(vm.releaseIn(`${app}.prev`), c2);
+    consistent(vm, [c2, c3]);
+  });
+  // Every tree present: nothing it can decide alone, so it stops before touching any.
+  withVm((vm) => {
+    const { c1, c2 } = deployedTwice(vm);
+    execFileSync("cp", ["-R", vm.p(app), vm.p(`${app}.swap`)]);
+    const run = vm.rollback();
+    assert.equal(run.status, 1, run.output);
+    assert.match(run.stderr, /is left over from an interrupted swap and both/);
+    assert.equal(vm.releaseIn(app), c2);
+    assert.equal(vm.releaseIn(`${app}.prev`), c1);
+  });
+});
+
+test("install.sh: what npm or the build leave in the tree cannot make root write outside it (F1)", () => {
+  withVm((vm) => {
+    const { c2 } = deployedTwice(vm);
+    const victim = vm.p("etc/victim");
+    writeFileSync(victim, "root's file\n");
+    chmodSync(victim, 0o600);
+    // Code the app user controls swaps the release id for a symlink to a file of root's.
+    vm.flag("build-hook", `rm -f .deployed-source\nln -s "${victim}" .deployed-source\n`);
+    const c3 = vm.release();
+    const run = vm.deploy(c3);
+    assert.equal(run.status, 1, run.output);
+    assert.match(run.stderr, /\.deployed-source no longer names [0-9a-f]+ after npm ci and next build; refusing to install this release/);
+    assert.equal(readFileSync(victim, "utf8"), "root's file\n");
+    assert.equal(statSync(victim).mode & 0o777, 0o600);
+    // The running release was never touched.
+    assert.equal(vm.releaseIn("opt/aqd-teach-agent"), c2);
+    vm.assertUnitsOf(c2);
+    // The id was written before the tree became the app user's: a regular file, renamed into place.
+    vm.unflag("build-hook");
+    const c4 = vm.release();
+    assertOk(vm.deploy(c4), "deploy");
+    assert.ok(lstatSync(vm.p("opt/aqd-teach-agent/.deployed-source")).isFile());
+    // The running app planting a symlink in its own tree: root neither follows it nor takes it for a release.
+    rmSync(vm.p("opt/aqd-teach-agent/.deployed-source"));
+    symlinkSync(victim, vm.p("opt/aqd-teach-agent/.deployed-source"));
+    const status = vm.remoteOps(`release_of "${vm.p("opt/aqd-teach-agent")}"`);
+    assert.equal(status.stdout.trim(), "unknown (.deployed-source is a symlink)");
+    assert.equal(readFileSync(victim, "utf8"), "root's file\n");
+  });
+});
+
+test("remote-ops restart all restarts the units that are installed, and a named unit must be (F8)", () => {
+  withVm((vm) => {
+    vm.handDeployed();
+    const c1 = vm.release();
+    assertOk(vm.deploy(c1), "deploy");
+    assertOk(vm.rollback(), "rollback to the hand-deployed release");
+    assert.ok(!existsSync(vm.p("etc/systemd/system/aqd-platform-worker.service")));
+    rmSync(vm.p("systemctl.log"));
+
+    const all = vm.remoteOps("main restart all");
+    assertOk(all, "restart all");
+    assert.match(all.stdout, /NOTE: aqd-platform-worker\.service is not installed/);
+    const restarted = readFileSync(vm.p("systemctl.log"), "utf8").split("\n").filter((line) => line.startsWith("restart "));
+    assert.deepEqual(restarted, ["restart aqd-teach-agent.service", "restart aqd-teach-whatsapp.service", "restart aqd-teach-tunnel.service"]);
+    assertOk(vm.remoteOps("main restart"), "restart (all by default)");
+
+    const worker = vm.remoteOps("main restart worker");
+    assert.equal(worker.status, 2);
+    assert.match(worker.stderr, /aqd-platform-worker\.service is not installed/);
+    assertOk(vm.remoteOps("main restart app"), "restart app");
+  });
+});
+
+// --- the parsers, on their own -------------------------------------------------------------------------------------
+
+/** One shell function of install.sh, run on its own with the given stdin. */
+function runFunction(name: string, input: string, args: string[] = []): string {
+  const text = readFileSync(path.join(deployDir, "install.sh"), "utf8");
+  const match = new RegExp(`^${name}\\(\\) \\{\\n[\\s\\S]*?\\n\\}\\n`, "m").exec(text);
+  assert.ok(match, `install.sh has no ${name}()`);
+  return execFileSync(SHELLS[0]!, ["-c", `set -eu\n${match[0]}\n${name} "$@"`, "sh", ...args], { input, encoding: "utf8" });
+}
+
+test("install.sh splits Environment= as systemd does, and names what an env file cannot hold as written (F4)", () => {
+  const cases: [string, string[]][] = [
+    ['"H=one two" I=three', ["+H=one two", "+I=three"]],
+    ["A=1 B=2\nA=3", ["+B=2", "+A=3"]],
+    ["A='x y'z", ["+A=x yz"]],
+    ['A=a"b c"d', ["+A=ab cd"]],
+    ["  A=1\t B=2  ", ["+A=1", "+B=2"]],
+    ["E=a\\x20b F=ok", ["!E", "!F"]],
+    ["S=%h/x", ["!S"]],
+    ['"OPEN=never closed', ["!OPEN"]],
+    ['H="x#y"', ["!H"]],
+    ['L=" lead" T="trail "', ["!L", "!T"]],
+    ["A=1\n\nB=2", ["+B=2"]],
+    ["A=1\nA=a\\b", ["!A"]],
+    ["A=a\\b\nA=1", ["+A=1"]],
+    ['NOPE "=x" 9X=1 A-B=1', []],
+    ['"', ["!"]],
+    ["EMPTY=", ["+EMPTY="]],
+  ];
+  for (const [input, expected] of cases) {
+    const items = runFunction("environment_items", `${input}\n`).split("\n").filter(Boolean);
+    assert.deepEqual(items, expected, JSON.stringify(input));
+  }
+});
+
+test("install.sh reads an env file as dotenv, node --env-file and systemd do: the last value of a name counts (F5)", () => {
+  const dir = mkdtempSync(path.join(tmpdir(), "aqd-envfile-"));
+  try {
+    const file = path.join(dir, "env");
+    writeFileSync(file, "export A=1\nB=x\r\n# A=comment\n  A=2\n\nC\n=x\n1X=2\nA=3\nexport\tD=4\n");
+    const items = runFunction("env_file_items", "", [file]).split("\n").filter(Boolean);
+    assert.deepEqual(items, ["+B=x", "+A=3", "+D=4", "~A"]);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+// --- ops.sh set-env on a terminal ----------------------------------------------------------------------------------
+
+/** Types into ops.sh set-env on a pseudo-terminal: the keys, then Ctrl-C or Enter; reports what showed and what was sent. */
+const PTY_DRIVER = String.raw`
+import os, pty, select, sys, time
+shell, script, fakedir, typed, finish = sys.argv[1:6]
+env = dict(os.environ, PATH=fakedir + ":" + os.environ.get("PATH", ""))
+pid, fd = pty.fork()
+if pid == 0:
+    os.execvpe(shell, [shell, script, "set-env", "TEST_NAME"], env)
+out = b""
+def pump(until=None, timeout=5.0):
+    global out
+    end = time.time() + timeout
+    while time.time() < end:
+        r, _, _ = select.select([fd], [], [], 0.05)
+        if r:
+            try:
+                chunk = os.read(fd, 4096)
+            except OSError:
+                return
+            if not chunk:
+                return
+            out += chunk
+            if until is not None and until in out:
+                return
+pump(b"(not shown): ")
+os.write(fd, typed.encode())
+pump(timeout=0.3)
+os.write(fd, b"\x03" if finish == "ctrl-c" else b"\r")
+status = None
+end = time.time() + 5
+while time.time() < end and status is None:
+    pump(timeout=0.1)
+    wpid, st = os.waitpid(pid, os.WNOHANG)
+    if wpid:
+        status = st
+if status is None:
+    # Still reading: what an operator would type next, then give up on it.
+    os.write(fd, b"NEXTVALUE\r")
+    pump(timeout=1.0)
+    os.kill(pid, 9)
+    _, status = os.waitpid(pid, 0)
+    print("still-running")
+print("code=%d" % os.waitstatus_to_exitcode(status))
+sys.stdout.write(out.decode("utf8", "replace"))
+`;
+
+test("ops.sh set-env: Ctrl-C at the hidden prompt ends it and sends nothing; Enter sends the value unseen (F2)", { skip: !has("python3", ["-c", "import pty"]) && "python3 with pty is not available" }, () => {
+  const dir = mkdtempSync(path.join(tmpdir(), "aqd-pty-"));
+  try {
+    writeFileSync(path.join(dir, "driver.py"), PTY_DRIVER);
+    writeExecutable(path.join(dir, "gcloud"), `printf '%s\\n' "$*" >> "${dir}/argv"\ncat > "${dir}/sent"`);
+    const shells = ["sh", ...(has("bash") ? ["bash"] : []), ...(has("dash") ? ["dash"] : [])];
+    for (const shell of shells) {
+      rmSync(path.join(dir, "sent"), { force: true });
+      const interrupted = execFileSync("python3", [path.join(dir, "driver.py"), shell, path.join(deployDir, "ops.sh"), dir, "partialsecret", "ctrl-c"], { encoding: "utf8" });
+      assert.doesNotMatch(interrupted, /still-running/, `${shell}: set-env kept reading after Ctrl-C`);
+      assert.match(interrupted, /^code=130$/m, `${shell}: ${interrupted}`);
+      assert.ok(!existsSync(path.join(dir, "sent")), `${shell}: something was sent after Ctrl-C`);
+      for (const value of ["partialsecret", "NEXTVALUE"]) assert.ok(!interrupted.includes(value), `${shell}: ${value} was echoed`);
+
+      const entered = execFileSync("python3", [path.join(dir, "driver.py"), shell, path.join(deployDir, "ops.sh"), dir, "goodvalue1", "enter"], { encoding: "utf8" });
+      assert.match(entered, /^code=0$/m, `${shell}: ${entered}`);
+      assert.ok(!entered.includes("goodvalue1"), `${shell}: the value was echoed`);
+      assert.match(readFileSync(path.join(dir, "sent"), "utf8"), /\nmain set-env 'TEST_NAME' <<'AQD#END#OF#VALUE'\ngoodvalue1\nAQD#END#OF#VALUE\n$/);
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

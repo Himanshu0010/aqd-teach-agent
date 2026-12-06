@@ -159,6 +159,8 @@ test("install.sh removes only its own staging trees, recorded units and temp fil
       '"$SWAPFILE.new"',
       '"$UNIT_DIR/$unit.service"',
       '"$TARBALL"',
+      // The env temp files (mktemp beside the env file) an install that stops early leaves behind.
+      '"$env_temp"',
     ],
     "remote-ops.sh": ['"$pre_dir"'],
   };
