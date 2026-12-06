@@ -70,3 +70,47 @@ test("PostgreSQL migrates existing chat state once and keeps the full transcript
     await rm(directory, { recursive: true, force: true });
   }
 });
+
+test("PostgreSQL deletes the turns an owner's forget reached, drops a history that went quiet, and purges turns past their retention", { skip: !database }, async () => {
+  const directory = await mkdtemp(path.join(os.tmpdir(), "teach-agent-wa-pg-forget-"));
+  const schema = `wa_test_${randomUUID().replaceAll("-", "")}`;
+  const url = new URL(database!);
+  url.searchParams.set("options", `-c search_path=${schema}`);
+  const admin = new pg.Pool({ connectionString: database });
+  const inspect = new pg.Pool({ connectionString: url.href });
+  const store = chatStore(directory, url.href);
+  const mine = "+12025550100";
+  const theirs = "+12025550101";
+  const texts = async () => (await inspect.query("SELECT message_text AS text FROM teach_whatsapp_turns ORDER BY turn_id")).rows.map(({ text }) => text as string);
+
+  try {
+    await admin.query(`CREATE SCHEMA ${schema}`);
+    await store.ready();
+    const now = Date.now();
+    await store.save({ phone: mine, seen: [], history: { updatedAt: now, turns: [{ role: "user", text: "before the forget", at: now }] } }, [{ role: "user", text: "before the forget" }]);
+    await store.save({ phone: theirs, seen: [], history: { updatedAt: now, turns: [{ role: "user", text: "someone else's" }] } }, [{ role: "user", text: "someone else's" }]);
+    const forgotAt = Date.now() + 5;
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    await store.save({ phone: mine, seen: [], history: { updatedAt: Date.now(), turns: [{ role: "user", text: "after the forget", at: Date.now() }] } }, [{ role: "user", text: "after the forget" }]);
+    assert.deepEqual(await texts(), ["before the forget", "someone else's", "after the forget"]);
+
+    // Only this chat's turns recorded at or before the forget go, and the state the caller cut down is what is kept.
+    const cut: ChatState = { phone: mine, seen: [], forgotAppliedAt: forgotAt, history: { updatedAt: Date.now(), turns: [{ role: "user", text: "after the forget" }] } };
+    await store.erase(cut, forgotAt);
+    assert.deepEqual(await texts(), ["someone else's", "after the forget"]);
+    assert.deepEqual(await store.read(mine), cut);
+
+    // A history that was last written before the cut-off is reported; a newer one is not.
+    assert.deepEqual(await store.phonesWithHistoryBefore(now + 1), [theirs]);
+    assert.deepEqual((await store.phonesWithHistoryBefore(Date.now() + 60_000)).sort(), [mine, theirs]);
+
+    // Retention: the stored turns recorded before the cut-off are deleted.
+    assert.equal(await store.purgeTurns(Date.now() + 60_000), 2);
+    assert.deepEqual(await texts(), []);
+  } finally {
+    await Promise.all([store.close(), inspect.end()]);
+    await admin.query(`DROP SCHEMA IF EXISTS ${schema} CASCADE`);
+    await admin.end();
+    await rm(directory, { recursive: true, force: true });
+  }
+});

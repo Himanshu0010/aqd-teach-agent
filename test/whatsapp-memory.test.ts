@@ -110,15 +110,19 @@ test("MEMORY and FORGET answer from the sender's own agent, by code, before any 
     assert.ok(!list.text.includes("Someone else"));
     assert.equal((await respond(second, "MEMORY")).text.includes("1. Someone else's note."), true, "each owner has their own list");
 
-    assert.equal((await respond(first, "forget 2")).text, "Forgot: Finance is finance@acme.test.\n1 entry left.");
+    assert.equal((await respond(first, "forget 2")).text, "Forgot: Finance is finance@acme.test.\n1 entry left.\nEarlier messages and my summary of them may still mention it. Send FORGET ALL to clear everything.");
     assert.deepEqual((await listMemory(pool, mine.id)).map((entry) => entry.text), ["Ask me questions on WhatsApp."]);
     assert.deepEqual((await listMemory(pool, theirs.id)).map((entry) => entry.text), ["Someone else's note."], "the other owner's memory is untouched");
     assert.equal(modelCalls, 0, "no model was asked for any of them");
 
-    // Kept in the log with their replies, and none of them is for the review.
+    // Kept in the log as commands, none of them for the review, and with a marker in place of the reply: the list and the entry that was
+    // removed are views of what is stored, and a copy in the log would outlive the entry.
     const kept = await turnsOf(pool, mine.id);
-    assert.deepEqual(kept.map((turn) => [turn.kind, turn.channel, turn.owner_text]), [["message", "whatsapp", "memory"], ["message", "whatsapp", "forget 2"]]);
-    assert.equal(kept[1]!.reply_text, "Forgot: Finance is finance@acme.test.\n1 entry left.");
+    assert.deepEqual(kept.map((turn) => [turn.kind, turn.channel, turn.owner_text, turn.reply_text]), [
+      ["command", "whatsapp", "memory", "[memory list shown]"],
+      ["command", "whatsapp", "forget 2", "[forgot entry 2]"],
+    ]);
+    assert.ok(!JSON.stringify(kept).includes("finance@acme.test") && !JSON.stringify(kept).includes("Ask me questions"), "no entry's words are in the log");
     assert.equal(await reviews(pool), 0);
   });
 });

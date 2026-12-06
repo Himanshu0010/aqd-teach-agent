@@ -21,6 +21,7 @@ const wait = v.variant("kind", [
 const context = v.object({
   message,
   history: v.pipe(v.array(v.object({ role: v.picklist(["user", "assistant"]), text: message })), v.maxLength(12)),
+  historySince: v.optional(v.pipe(v.number(), v.integer(), v.minValue(0))),
   pending: v.optional(v.object({ skillId: v.optional(id), request: requestText, inputs })),
   run: v.optional(v.object({
     title: v.string(),
@@ -46,6 +47,9 @@ const body = v.variant("op", [
     v.object({ action: v.literal("revise"), checkpoint, text: message }),
     v.object({ action: v.literal("stop") }),
   ]) }),
+  // The agent's own messages to its owners (docs/platform/PERSONAL_LAYER.md, PR D). They are for the whole bot, so they name no phone.
+  v.object({ op: v.literal("claimNotices"), limit: v.pipe(v.number(), v.integer(), v.minValue(1), v.maxValue(20)) }),
+  v.object({ op: v.literal("ackNotice"), id: v.pipe(v.string(), v.uuid()), sent: v.boolean(), providerId: v.optional(v.pipe(v.string(), v.maxLength(200))) }),
 ]);
 
 function validWorker(req: Request) {
@@ -67,6 +71,8 @@ async function dispatch(request: v.InferOutput<typeof body>): Promise<unknown> {
     case "startRun": return whatsappServer.startRun(request.phone, request.skillId, request.inputs, request.requestId, request.intent);
     case "getRun": return whatsappServer.getRun(request.phone, request.runId);
     case "controlRun": return whatsappServer.controlRun(request.phone, request.runId, request.control);
+    case "claimNotices": return whatsappServer.claimNotices(request.limit);
+    case "ackNotice": return whatsappServer.ackNotice(request.id, { sent: request.sent, ...(request.providerId === undefined ? {} : { providerId: request.providerId }) });
   }
 }
 

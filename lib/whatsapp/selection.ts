@@ -67,15 +67,27 @@ export async function selectOwnedSkill(message: string, skills: WhatsAppSkill[],
     : { inputs: {}, clarification: data.output.clarification.slice(0, 500) || "Which saved skill should I use?" };
 }
 
-export async function respondToWhatsApp(context: ChatContext, skills: WhatsAppSkill[]): Promise<ChatDecision> {
+/**
+ * What the model proposes when the person asks to be reminded of something: when (as they said it, for code to read in their own time
+ * zone) and the words, and a repeat only if they asked for one. It is not a ChatDecision: the backend turns it into a reminder, or into a
+ * reply that says why not, before anything reaches the bot (docs/platform/PERSONAL_LAYER.md, "Owner reminders").
+ */
+export type RemindDecision = { kind: "remind"; at: string; note: string; repeat?: "daily" | "weekdays" | "weekly" };
+
+export async function respondToWhatsApp(context: ChatContext, skills: WhatsAppSkill[]): Promise<ChatDecision | RemindDecision> {
   const catalog = catalogOf(skills);
   // What the agent knows about the person goes to the model under its own label, as data about them and never as an instruction.
-  const { owner, ...rest } = context;
-  const reply = await modelInput({ mode: "chat", ...rest, ...(owner ? { ownerContext: owner } : {}), catalog });
+  // Their clock goes under `localTime`, so "tomorrow at nine" can be said as a time.
+  const { owner, localTime, ...rest } = context;
+  const reply = await modelInput({ mode: "chat", ...rest, ...(owner ? { ownerContext: owner } : {}), ...(localTime ? { localTime } : {}), catalog });
   const data = v.safeParse(ChatTurn, reply.data.turn?.at(-1));
   if (!data.success) throw new Error("The model did not produce a WhatsApp decision.");
 
   const turn = data.output;
+  if (turn.kind === "remind") {
+    // The words and the time are bounded here; what they mean (a time that can be read, a note that may be kept) is code's to decide.
+    return { kind: "remind", at: turn.at.trim().slice(0, 80), note: turn.note.trim().slice(0, 600), ...(turn.repeat === null ? {} : { repeat: turn.repeat }) };
+  }
   if (turn.kind === "control") {
     const text = turn.text.trim().slice(0, 3000);
     if (turn.action === "approve" || turn.action === "decline" || turn.action === "revise") {

@@ -419,7 +419,7 @@ export type Decision = v.InferOutput<typeof Decision>;
 export const OwnerChannel = v.picklist(["dashboard", "whatsapp"]);
 export type OwnerChannel = v.InferOutput<typeof OwnerChannel>;
 
-export const OwnerTurnKind = v.picklist(["goal", "answers", "approval", "activation", "message", "memory", "profile", "reminder"]);
+export const OwnerTurnKind = v.picklist(["goal", "answers", "approval", "activation", "message", "memory", "profile", "reminder", "command"]);
 export type OwnerTurnKind = v.InferOutput<typeof OwnerTurnKind>;
 
 /** What the agent knows about its owner: one value per key, replaced and never appended. */

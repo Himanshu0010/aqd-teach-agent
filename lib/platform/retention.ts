@@ -187,23 +187,40 @@ export const CLEARED_OWNER_STAGE_RESULTS = Object.freeze({
  * - `agentId`: only this agent's attempts (a forget). Without it, every agent's (the retention sweep).
  * - `finishedBefore`: only attempts last touched before this moment whose job is over (done, failed or cancelled), so a result a
  *   job may still read back is never cleared under it. Without it, every settled attempt (a forget does not wait).
+ * - `jobId`: only the attempts of this one job. A job that finds the owner forgot while its model was running uses it to clear its own
+ *   attempt: the forget cleared only what had settled by then, so this one landed after it and would keep the model's rewording of
+ *   the forgotten words until the sweep.
  *
  * Returns how many attempts it cleared; running it again clears nothing.
  */
-export async function clearOwnerStageResults(db: Queryable, options: { agentId?: string; finishedBefore?: Date } = {}): Promise<number> {
+export async function clearOwnerStageResults(db: Queryable, options: { agentId?: string; finishedBefore?: Date; jobId?: string } = {}): Promise<number> {
   const { rowCount } = await db.query(
     `update stage_attempts a
      set result = case a.stage when 'memory_review' then $1::jsonb else $2::jsonb end
      where a.stage in ('memory_review', 'owner_summary') and a.status = 'settled' and a.result is not null
        and a.result is distinct from (case a.stage when 'memory_review' then $1::jsonb else $2::jsonb end)
        and ($3::uuid is null or a.agent_id = $3::uuid)
+       and ($5::uuid is null or a.job_id = $5::uuid)
        and ($4::timestamptz is null or (
          a.updated_at <= $4::timestamptz
          and exists (select 1 from jobs j where j.id = a.job_id and j.agent_id = a.agent_id and j.status in ('done', 'failed', 'cancelled'))
        ))`,
-    [JSON.stringify(CLEARED_OWNER_STAGE_RESULTS.memory_review), JSON.stringify(CLEARED_OWNER_STAGE_RESULTS.owner_summary), options.agentId ?? null, options.finishedBefore ?? null],
+    [JSON.stringify(CLEARED_OWNER_STAGE_RESULTS.memory_review), JSON.stringify(CLEARED_OWNER_STAGE_RESULTS.owner_summary), options.agentId ?? null, options.finishedBefore ?? null, options.jobId ?? null],
   );
   return rowCount ?? 0;
+}
+
+/**
+ * Clears the settled owner-stage attempt of one job, for a job that finds the owner forgot while its model was running (the review
+ * and the summary both do). Best effort and never throws: nothing may fail the job over it, and when it fails the sweep clears the
+ * attempt once its job is over.
+ */
+export async function clearJobStageResult(db: Queryable, job: { id: string; agentId: string }): Promise<void> {
+  try {
+    await clearOwnerStageResults(db, { agentId: job.agentId, jobId: job.id });
+  } catch {
+    // The sweep's `clearOwnerStageResults` clears it later.
+  }
 }
 
 /**
@@ -224,13 +241,24 @@ export async function clearOwnerStageResults(db: Queryable, options: { agentId?:
  */
 export async function purgeExpiredOwnerData(db: Queryable, now: Date = new Date()): Promise<OwnerPurgeCounts> {
   if (!(now instanceof Date) || Number.isNaN(now.getTime())) throw new TypeError("purgeExpiredOwnerData needs a valid date.");
-  const turnDays = ownerTurnRetentionDays();
-  return inTransaction(db, async (tx) => {
-    const turns = await tx.query("delete from owner_turns where created_at <= $1::timestamptz - $2 * interval '1 day'", [now, turnDays]);
+  // A setting that cannot be used must not stop what does not depend on it: with a bad AQD_OWNER_TURN_RETENTION_DAYS the notices, the
+  // spent codes, the stage results that hold the owner's reworded words and the unconfirmed suggestions are still purged, and the
+  // error (which names the variable) is thrown once they are, for the sweep to log.
+  let turnDays: number | null = null;
+  let misconfigured: unknown;
+  try {
+    turnDays = ownerTurnRetentionDays();
+  } catch (error) {
+    misconfigured = error;
+  }
+  const counts = await inTransaction(db, async (tx) => {
+    const turns = turnDays === null ? null : await tx.query("delete from owner_turns where created_at <= $1::timestamptz - $2 * interval '1 day'", [now, turnDays]);
     const notices = await tx.query("delete from owner_notices where created_at <= $1::timestamptz - $2 * interval '1 day'", [now, OWNER_NOTICE_RETENTION_DAYS]);
     const challenges = await tx.query("delete from email_challenges where expires_at <= $1", [now]);
     const results = await clearOwnerStageResults(tx, { finishedBefore: new Date(now.getTime() - MAIL_RETENTION_DAYS * 86_400_000) });
     const pendingMemory = await expirePendingMemory(tx, now);
-    return { ownerTurns: turns.rowCount ?? 0, ownerNotices: notices.rowCount ?? 0, emailChallenges: challenges.rowCount ?? 0, ownerStageResults: results, pendingMemory };
+    return { ownerTurns: turns?.rowCount ?? 0, ownerNotices: notices.rowCount ?? 0, emailChallenges: challenges.rowCount ?? 0, ownerStageResults: results, pendingMemory };
   });
+  if (misconfigured !== undefined) throw misconfigured;
+  return counts;
 }

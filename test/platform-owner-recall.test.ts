@@ -10,6 +10,7 @@ import { setActivation } from "../lib/platform/activations";
 import { SkillRecall, type Rule } from "../lib/platform/contracts";
 import { ownerContext } from "../lib/platform/owner/context";
 import { forgetEverything } from "../lib/platform/owner/forget";
+import { recordAnswersTurn } from "../lib/platform/owner/record";
 import { buildSkillRecall, describeRule, refreshSkillRecall, refreshSkillRecallSafely } from "../lib/platform/owner/recall";
 import { createEmailSkill } from "../lib/platform/skills";
 import { testDatabaseUrl, withTestSchema } from "./helpers/platform-db";
@@ -173,6 +174,42 @@ test("a forget clears the recalls, and a rebuild after it does not bring back th
     assert.deepEqual(rebuilt.answered, []);
     assert.equal(rebuilt.title, "Invoice triage");
     assert.equal(rebuilt.rules.length, 3);
+  });
+});
+
+test("after a forget an answer comes back only when the owner gave it after the forget, not because they gave some other answer of the run", { skip }, async () => {
+  await withTestSchema(async (pool) => {
+    const { agent, skill, run } = await seedApproved(pool);
+    // The run's answers are one merged map: both questions were answered before the forget.
+    await pool.query("update research_runs set question_log = $2::jsonb, answers = $3::jsonb where id = $1", [run.runId, JSON.stringify(QUESTIONS), JSON.stringify({ "q-bank-changes": "always", "q-new-vendors": "review" })]);
+    await recordAnswersTurn(pool, { agentId: agent.id, skillId: skill.id, runId: run.runId, answers: { "q-bank-changes": "always", "q-new-vendors": "review" }, questions: QUESTIONS });
+    assert.equal((await refreshSkillRecall(pool, agent.id, skill.id))!.answered.length, 2, "before a forget both are the owner's");
+
+    await forgetEverything(pool, agent.id, "owner:test");
+    // They revise one answer on the same run (the merged map keeps the other), and approval or an activation rebuilds the recall.
+    await recordAnswersTurn(pool, { agentId: agent.id, skillId: skill.id, runId: run.runId, answers: { "q-bank-changes": "never" }, questions: QUESTIONS });
+    await pool.query("update research_runs set answers = $2::jsonb where id = $1", [run.runId, JSON.stringify({ "q-bank-changes": "never", "q-new-vendors": "review" })]);
+    const rebuilt = (await refreshSkillRecall(pool, agent.id, skill.id))!;
+    assert.deepEqual(rebuilt.answered, [{ prompt: "Should changes to bank details always come to you?", answer: "Never" }], "only what they said after the forget");
+    assert.ok(!JSON.stringify(rebuilt).includes("Review"), "the answer they gave before it stays forgotten");
+
+    // Answering the other question too brings back that one, and nothing is held back that they said after the forget.
+    await recordAnswersTurn(pool, { agentId: agent.id, skillId: skill.id, runId: run.runId, answers: { "q-new-vendors": "review" }, questions: QUESTIONS });
+    assert.deepEqual((await refreshSkillRecall(pool, agent.id, skill.id))!.answered.map((entry) => entry.answer), ["Never", "Review"]);
+  });
+});
+
+test("a prompt that was scrubbed when the turn was stored is still found, and an owner who never forgot keeps every answer with no turn at all", { skip }, async () => {
+  await withTestSchema(async (pool) => {
+    const { agent, skill, run } = await seedApproved(pool);
+    const questions = [{ ...QUESTIONS[0]!, prompt: "Should the card 4111 1111 1111 1111 be   accepted for changes?" }, QUESTIONS[1]!];
+    await pool.query("update research_runs set question_log = $2::jsonb, answers = $3::jsonb where id = $1", [run.runId, JSON.stringify(questions), JSON.stringify({ "q-bank-changes": "always", "q-new-vendors": "review" })]);
+    assert.equal((await refreshSkillRecall(pool, agent.id, skill.id))!.answered.length, 2, "never forgotten: no answers turn is needed");
+    await forgetEverything(pool, agent.id, "owner:test");
+    await recordAnswersTurn(pool, { agentId: agent.id, skillId: skill.id, runId: run.runId, answers: { "q-bank-changes": "always" }, questions });
+    const answered = (await refreshSkillRecall(pool, agent.id, skill.id))!.answered;
+    assert.equal(answered.length, 1);
+    assert.ok(!answered[0]!.prompt.includes("4111"));
   });
 });
 

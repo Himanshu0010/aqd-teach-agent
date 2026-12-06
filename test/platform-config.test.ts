@@ -78,6 +78,13 @@ test("defaultTimezone is Asia/Dubai unless AQD_DEFAULT_TIMEZONE names a zone, an
   }
 });
 
+test("defaultTimezone refuses an Etc/GMT offset with a message that names the variable and a city, and never the value", () => {
+  for (const bad of ["Etc/GMT-4", "Etc/GMT+4", "etc/gmt-12"]) {
+    assert.throws(() => withEnv({ AQD_DEFAULT_TIMEZONE: bad }, defaultTimezone), (error: Error) => /^AQD_DEFAULT_TIMEZONE must be a city zone such as Asia\/Dubai, not an Etc\/GMT offset/.test(error.message) && !error.message.includes(bad), bad);
+  }
+  assert.equal(withEnv({ AQD_DEFAULT_TIMEZONE: "Etc/UTC" }, defaultTimezone), "Etc/UTC");
+});
+
 test("ownerTurnRetentionDays defaults to 180 and takes a whole number of days", () => {
   assert.equal(withEnv({ AQD_OWNER_TURN_RETENTION_DAYS: undefined }, ownerTurnRetentionDays), 180);
   assert.equal(withEnv({ AQD_OWNER_TURN_RETENTION_DAYS: " 30 " }, ownerTurnRetentionDays), 30);

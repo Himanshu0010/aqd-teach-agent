@@ -10,10 +10,12 @@
 // | Activation mode changed                      | activation  | the mode, rendered                           | not used                    |
 //
 // `approval` and `activation` turns are rendered by the system: they are kept for the summary and the history, and they are
-// not the owner's own words (OWN_WORDS_KINDS leaves them out).
+// not the owner's own words (OWN_WORDS_KINDS leaves them out). A choice label in an `answers` turn was written by the synthesis model,
+// so an address, link, domain name or phone number in it is taken out before it is stored (see `answersTurnText`).
 import type { ActivationMode, OwnerChannel } from "../contracts";
 import type { Queryable } from "../db";
 import type { Skill, SkillVersion } from "../skills";
+import { withoutHandles } from "./own-words";
 import { recordOwnerTurnSafely, storedOwnerText, type OwnerTurn } from "./turns";
 
 const oneLine = (text: string): string => text.replace(/\s+/g, " ").trim();
@@ -34,6 +36,11 @@ type AskedQuestion = { id: string; prompt: string; choices: readonly { id: strin
 /**
  * The words of an `answers` turn: one line per answer, the label of the choice the owner picked or the text they wrote, and,
  * as context in the same order, the prompts they were answering. What they were asked is not their words, so it is context.
+ *
+ * A choice label is written by the synthesis model, from what the mail evidence held, and the owner only picked it: an address, link,
+ * domain name or phone number in it is not something they wrote, so it is taken out (`[removed]`) before the line is stored. The turn
+ * is read back as the owner's own words (memory, profile, reminders and summaries count a handle as theirs only when it is in them), and
+ * a label that echoed `pay@evil.test` must not make that address theirs. The text they typed in a free-text answer is theirs whole.
  */
 export function answersTurnText(answers: Readonly<Record<string, string>>, questions: readonly AskedQuestion[]): { ownerText: string; contextText: string } {
   const asked = new Map(questions.map((question) => [question.id, question] as const));
@@ -41,7 +48,8 @@ export function answersTurnText(answers: Readonly<Record<string, string>>, quest
   const contextLines: string[] = [];
   for (const [id, answer] of Object.entries(answers)) {
     const question = asked.get(id);
-    ownerLines.push(oneLine(question?.choices.find((choice) => choice.id === answer)?.label ?? answer));
+    const chosen = question?.choices.find((choice) => choice.id === answer);
+    ownerLines.push(oneLine(chosen === undefined ? answer : withoutHandles(chosen.label)));
     contextLines.push(oneLine(question?.prompt ?? id));
   }
   return { ownerText: ownerLines.join("\n"), contextText: contextLines.join("\n") };

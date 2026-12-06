@@ -15,8 +15,10 @@
 //        (the owner's memory is full: shorten or delete an entry first)
 //   400  invalid input (ValiError), ResearchScopeError, ResearchAnswerError, ActivationError, SubagentValidationError,
 //        ImportError, CsvFormatError, ProfileError (a profile value or a setting that is refused), MemoryError (a memory entry
-//        that is refused: a secret, a hidden character, too long)
+//        that is refused: a secret, a hidden character, too long), ScheduleError and ReminderError (except `not_found`, a 404),
+//        EmailVerificationError (a code that is wrong, expired or used up)
 //   413  an upload or body over its limit        415  an upload that is not multipart
+//   429  EmailVerificationError `rate_limited` (a fourth verification code in an hour)
 //   502  Composio failed                         503  platform or Gmail not configured, or the database is unreachable
 //   500  anything else; only the error's class and database code are logged, never its message, which can quote mail.
 import type pg from "pg";
@@ -32,8 +34,11 @@ import { composioApiKey, gmailOwnerPhones, platformOperatorPhones } from "./conf
 import { ConnectionNotFoundError, ConnectionStateError } from "./connections";
 import { getPlatformPool, isPlatformConfigured } from "./db";
 import { OutboxEffectNotFoundError, OutboxStateError } from "./outbox";
+import { EmailVerificationError } from "./owner/email-verification";
 import { MemoryError, MemoryLimitError, MemoryNotFoundError } from "./owner/memory";
 import { ProfileError } from "./owner/profile";
+import { ReminderError } from "./owner/reminders";
+import { ScheduleError } from "./owner/schedules";
 import { ResearchAnswerError, ResearchScopeError, ResearchStateError } from "./research";
 import {
   AuthoringTransitionError,
@@ -138,17 +143,28 @@ export function errorResponse(error: unknown): Response {
     console.error(`Owner API: Composio failed (${error.code}).`);
     return failure(502, "composio_unavailable", "Composio Connect is not answering right now. Try again in a moment, or import example messages instead.");
   }
+  // The schedules, reminders and email verification of the personal layer (docs/platform/PERSONAL_LAYER.md, PR D): their codes pick the status.
+  if (error instanceof ScheduleError || error instanceof ReminderError) return failure(error.code === "not_found" ? 404 : 400, error.code === "not_found" ? NOT_FOUND : INVALID, error.message);
+  if (error instanceof EmailVerificationError) return failure(error.status, error.status === 429 ? "rate_limited" : INVALID, error.message);
   for (const [type, status, code] of MAPPINGS) {
     if (error instanceof type) return failure(status, code, error.message);
   }
   console.error(`Owner API failed: ${describeFailure(error)}.`);
   if (isDatabaseUnreachable(error)) return failure(503, "platform_unavailable", "The platform database is not reachable right now. Try again in a moment.");
+  // A value the database cannot take (SQLSTATE class 22: a NUL in text, a date that does not exist, a malformed uuid) is the request's fault.
+  // Every route checks what it can first, so this is the net for what slipped past; it is logged above all the same.
+  if (isDataException(error)) return failure(400, INVALID, "One of the values in the request cannot be used.");
   return failure(500, "internal", "Something went wrong on our side. Try again.");
 }
 
 // Connection-level failures (refused, reset, timed out, server shutting down, too many connections), not a bad query.
 const UNREACHABLE_CODES: ReadonlySet<string> = new Set(["ECONNREFUSED", "ECONNRESET", "ETIMEDOUT", "ENOTFOUND", "EAI_AGAIN", "57P01", "57P02", "57P03", "08000", "08001", "08003", "08006", "53300"]);
 const UNREACHABLE_MESSAGE = /^(?:timeout exceeded when trying to connect|Connection terminated)/;
+
+function isDataException(error: unknown): boolean {
+  const code = (error as { code?: unknown } | null)?.code;
+  return typeof code === "string" && /^22[0-9A-Z]{3}$/.test(code);
+}
 
 function isDatabaseUnreachable(error: unknown): boolean {
   const code = (error as { code?: unknown } | null)?.code;

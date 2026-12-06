@@ -1,16 +1,20 @@
 import { createHash } from "node:crypto";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import path from "node:path";
-import { findUserByPhone } from "../auth";
+import { findUserByPhone, listWhatsAppPhones } from "../auth";
 import { BrowserProfileError } from "../browser-profile";
 import { isOwner } from "../ownership";
 import type { PersonalAgent } from "../platform/agents";
 import { getPlatformPool, isPlatformConfigured, type Queryable } from "../platform/db";
-import { findOwnerCommand } from "../platform/owner/commands";
+import { findOwnerCommand, loggedReply } from "../platform/owner/commands";
 import { ownerContext, renderOwnerContext } from "../platform/owner/context";
 // Registers MEMORY, FORGET <n> and FORGET ALL in the command registry (long-term memory, docs/platform/PERSONAL_LAYER.md).
 import "../platform/owner/memory-commands";
-import { describeError, recordOwnerTurnSafely, setTurnReply } from "../platform/owner/turns";
+import { ackWhatsAppNotice, claimWhatsAppNotices, type ServedPhones } from "../platform/owner/notices";
+import { ownerZone } from "../platform/owner/profile";
+import { createOwnerReminder, ReminderError, reminderReply, undeliverableNote } from "../platform/owner/reminders";
+import { formatLocal } from "../platform/owner/time";
+import { describeError, recordOwnerTurnSafely, setTurnReply, type OwnerTurn } from "../platform/owner/turns";
 import { dashboardUrl, emailSkillsForPhone, emailSkillStatus, personalAgentForPhone } from "../platform/whatsapp";
 import { getProcedure, listProcedures } from "../procedures";
 import { answer, approve, getRunView, reviseApproval, RunInputError, startRun, stopRun } from "../runs";
@@ -20,7 +24,7 @@ import { RUNS_DIR } from "../store";
 import type { ProcedureDetail, RunView } from "../types";
 import type { ChatContext, ChatDecision, WhatsAppBackend, WhatsAppIntent, WhatsAppRun, WhatsAppSkill } from "./contracts";
 import { WhatsAppBackendError } from "./contracts";
-import { respondToWhatsApp, selectOwnedSkill } from "./selection";
+import { respondToWhatsApp, selectOwnedSkill, type RemindDecision } from "./selection";
 
 async function userId(phone: string): Promise<string> {
   const user = await findUserByPhone(phone);
@@ -76,21 +80,49 @@ const COMMAND_FAILED = "I couldn't do that just now. Try again in a moment.";
 
 /**
  * A message that is exactly a registered owner command (HELP, PROFILE, ...) is answered here, by code, before any model is
- * asked: the reply is the command's own text, so it is the same every time and works while the model is down. The message and
- * its reply are kept in the owner's conversation log, but a command is nothing for the memory review to read.
+ * asked: the reply is the command's own text, so it is the same every time and works while the model is down. The message is kept in
+ * the owner's conversation log as a `command` turn (nothing for the memory review or the summary to read), with a short marker in place
+ * of the reply when the reply is a view of what the agent stored about them (`logAs`): a copy of it in the log would outlive the entry
+ * the owner forgets with FORGET <n>.
  */
 async function answerCommand(side: OwnerSide, phone: string, message: string): Promise<ChatDecision | undefined> {
   const command = findOwnerCommand(message);
   if (!command) return undefined;
   let text: string;
+  let logged: string;
   try {
     text = await command.run({ db: side.db, agent: side.agent, phone, text: message.trim(), now: new Date() });
+    logged = loggedReply(command, { text: message.trim(), reply: text });
   } catch (error) {
     console.warn(`The WhatsApp command ${command.name} failed: ${describeError(error)}.`);
-    text = COMMAND_FAILED;
+    text = logged = COMMAND_FAILED;
   }
-  await recordOwnerTurnSafely(side.db, { agentId: side.agent.id, channel: "whatsapp", kind: "message", ownerText: message, replyText: text }, { review: false });
-  return { kind: "reply", text };
+  await recordOwnerTurnSafely(side.db, { agentId: side.agent.id, channel: "whatsapp", kind: "command", ownerText: message, replyText: logged }, { review: false });
+  // The bot keeps the same marker in its own short history, for the same reason the log does.
+  return { kind: "reply", text, ...(logged === text ? {} : { logAs: logged }) };
+}
+
+/**
+ * When the owner last forgot, in epoch milliseconds: null when never, undefined when it cannot be read. The bot's short history of the
+ * chat and the turns it stored live in another process and database, which a forget here cannot reach, so every decision tells the bot
+ * when the owner forgot and it erases what it wrote up to then.
+ */
+async function lastForget(side: OwnerSide): Promise<number | null | undefined> {
+  try {
+    const { rows } = await side.db.query<{ forgot_at: Date | null }>("select forgot_at from personal_agents where id = $1", [side.agent.id]);
+    return rows[0]?.forgot_at?.getTime() ?? null;
+  } catch (error) {
+    console.warn(`WhatsApp could not read when the owner last forgot: ${describeError(error)}.`);
+    return undefined;
+  }
+}
+
+/** The bot's history as the model may see it: nothing of it once the owner forgot after its oldest turn, or when that cannot be told. */
+function historyAfterForget(context: ChatContext, forgotAt: number | null | undefined): ChatContext["history"] {
+  if (context.history.length === 0 || forgotAt === null) return context.history;
+  // An unreadable forget leaves no way to know what the owner has forgotten, and a bot that did not say when its history began is as unknown.
+  if (forgotAt === undefined || context.historySince === undefined || forgotAt >= context.historySince) return [];
+  return context.history;
 }
 
 /** What the agent knows about the owner, as the block the chat model reads; undefined when there is nothing or it cannot be read. */
@@ -102,6 +134,56 @@ async function ownerBlock(side: OwnerSide): Promise<string | undefined> {
     console.warn(`WhatsApp could not read what the agent knows about the owner: ${describeError(error)}.`);
     return undefined;
   }
+}
+
+/** The owner's own clock now ("Tue 10 Nov 2026, 14:05 (Asia/Dubai)"), for the model to turn "tomorrow at nine" into a reminder time; undefined when it cannot be read. */
+async function ownerClock(side: OwnerSide): Promise<string | undefined> {
+  try {
+    return formatLocal(new Date(), await ownerZone(side.db, side.agent.id));
+  } catch (error) {
+    console.warn(`WhatsApp could not read the owner's time zone: ${describeError(error)}.`);
+    return undefined;
+  }
+}
+
+/**
+ * Turns the model's `remind` decision into the owner's reminder and the reply they read. The model only proposed the words and the time;
+ * code reads the time in the owner's zone and keeps or refuses it (a time that is past, too soon, or beyond 90 days gets a reply that says so).
+ * It never fails the turn: whatever cannot be done is a plain reply.
+ */
+async function setReminder(side: OwnerSide | null, turn: OwnerTurn | null, decision: RemindDecision, ask: { phone: string; startedAt: Date; message: string }): Promise<ChatDecision> {
+  if (!side) return { kind: "reply", text: "I can't set reminders right now." };
+  try {
+    // `startedAt` and the owner's phone let the reminder be refused when the owner forgot while the model was answering, and when its note
+    // holds an address, link or number that the owner's message did not (the note is the model's wording of what they said).
+    const result = await createOwnerReminder(side.db, {
+      agentId: side.agent.id,
+      at: decision.at,
+      note: decision.note,
+      repeat: decision.repeat ?? null,
+      sourceTurnId: turn?.id ?? null,
+      phone: ask.phone,
+      startedAt: ask.startedAt,
+      // The message in hand, so that the own-words check runs against it even when the turn for it could not be recorded.
+      message: ask.message,
+    });
+    const channelNote = await undeliverableNote(side.db, side.agent.id);
+    return { kind: "reply", text: reminderReply(result, channelNote === undefined ? {} : { channelNote }) };
+  } catch (error) {
+    if (error instanceof ReminderError) return { kind: "reply", text: error.message };
+    console.warn(`The WhatsApp reminder could not be set: ${describeError(error)}.`);
+    return { kind: "reply", text: "I couldn't set that reminder just now. Try again in a moment." };
+  }
+}
+
+/** The phones this bot serves, each with the owner of the account it belongs to: who a notice may be delivered to. */
+async function servedPhones(): Promise<ServedPhones> {
+  const served = new Map<string, string>();
+  for (const phone of await listWhatsAppPhones()) {
+    const user = await findUserByPhone(phone);
+    if (user) served.set(user.phone, user.id);
+  }
+  return served;
 }
 
 const CONTROL_REPLY = { approve: "Approved.", decline: "Declined.", revise: "Sent your changes.", answer: "Passed on your answer.", stop: "Asked the run to stop." } as const;
@@ -192,29 +274,36 @@ export const whatsappServer: WhatsAppBackend = {
   },
 
   async respond(phone, context: ChatContext) {
+    // When this message arrived: a forget after it refuses a reminder the model proposes from it (see createOwnerReminder).
+    const startedAt = new Date();
     const owner = await userId(phone);
     // The catalog is read alongside the owner's agent, so a slow platform costs one wait and not two. A command never needs it.
     const catalogReads = Promise.all([skills(owner), emailSkills(phone)]);
     void catalogReads.catch(() => undefined);
     const side = await ownerSide(phone);
     // A registered command (HELP, PROFILE, ...) is answered by code, before any model call.
-    if (side) {
-      const answered = await answerCommand(side, phone, context.message);
-      if (answered) return answered;
-    }
+    const answered = side ? await answerCommand(side, phone, context.message) : undefined;
+    // Read after a command: FORGET ALL moves it, and the bot is told in this very reply.
+    const forgotAt = side ? await lastForget(side) : null;
+    const told = (decision: ChatDecision): ChatDecision => (typeof forgotAt === "number" ? { ...decision, forgotAt } : decision);
+    if (answered) return told(answered);
     // The owner's words go in their conversation log before the model is asked, and the reply is added once it is known.
-    const [[summaries, email], turn, known] = await Promise.all([
+    const [[summaries, email], turn, known, localTime] = await Promise.all([
       catalogReads,
       side ? recordOwnerTurnSafely(side.db, { agentId: side.agent.id, channel: "whatsapp", kind: "message", ownerText: context.message }) : null,
       side ? ownerBlock(side) : undefined,
+      side ? ownerClock(side) : undefined,
     ]);
     const owned = (await Promise.all(summaries.filter(({ error }) => !error).map(({ id }) => ownSkill(owner, id)))).filter((detail) => detail !== undefined).map(skillView);
     const catalog = [...owned, ...email];
-    // `owner` is filled here and only here: whatever the caller sent under that name is not what the agent knows about this person.
-    const { owner: _sent, ...asked } = context;
-    const decision = await respondToWhatsApp({ ...asked, ...(known === undefined ? {} : { owner: known }) }, catalog);
+    // `owner` and `localTime` are filled here and only here: whatever the caller sent under those names is not what the agent knows about this person.
+    // `historySince` is for this check alone, and is not part of what the model reads.
+    const { owner: _sent, localTime: _clock, historySince: _since, ...asked } = context;
+    const proposed = await respondToWhatsApp({ ...asked, history: historyAfterForget(context, forgotAt), ...(known === undefined ? {} : { owner: known }), ...(localTime === undefined ? {} : { localTime }) }, catalog);
+    // A reminder the model proposed is made (or refused) here, and the bot only ever sees the reply.
+    const decision = proposed.kind === "remind" ? await setReminder(side, turn, proposed, { phone, startedAt, message: context.message }) : proposed;
     if (side && turn) await setTurnReply(side.db, side.agent.id, turn.id, renderedReply(decision, catalog));
-    return decision;
+    return told(decision);
   },
 
   async startRun(phone, skillId, fields, requestId, intent) {
@@ -253,5 +342,25 @@ export const whatsappServer: WhatsAppBackend = {
     }
     if (control.action === "revise") return reviseApproval(runId, control.text, control.checkpoint);
     return approve(runId, control.action === "approve", control.checkpoint);
+  },
+
+  async claimNotices(limit) {
+    if (!isPlatformConfigured()) return [];
+    try {
+      return await claimWhatsAppNotices(getPlatformPool(), { limit, served: await servedPhones() });
+    } catch (error) {
+      console.warn(`WhatsApp could not claim notices: ${describeError(error)}.`);
+      throw error;
+    }
+  },
+
+  async ackNotice(id, result) {
+    if (!isPlatformConfigured()) return false;
+    try {
+      return await ackWhatsAppNotice(getPlatformPool(), id, result, { served: await servedPhones() });
+    } catch (error) {
+      console.warn(`WhatsApp could not record a notice: ${describeError(error)}.`);
+      throw error;
+    }
   },
 };

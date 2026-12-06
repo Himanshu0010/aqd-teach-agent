@@ -18,11 +18,19 @@ export type ActiveRun = RunRequest & (
   | { phase: "finishing"; text: string; reaction: "✅" | "⚠️"; replied?: true; runId?: string }
 );
 
+/**
+ * A turn of the short history with when the bot wrote it (epoch milliseconds). The owner's forget names a time, and what the bot wrote
+ * at or before it goes. A turn saved before this field existed has none, and counts as written when the history was last updated.
+ */
+export type HistoryTurn = ChatContext["history"][number] & { at?: number };
+
 export type ChatState = {
   phone: string;
   seen: string[];
   pending?: NonNullable<ChatContext["pending"]> & { expiresAt: number };
-  history?: { updatedAt: number; turns: ChatContext["history"] };
+  history?: { updatedAt: number; turns: HistoryTurn[] };
+  /** The newest forget (epoch milliseconds) this chat has already erased for, so a later message does not repeat it. */
+  forgotAppliedAt?: number;
   active?: ActiveRun;
 };
 
@@ -32,6 +40,15 @@ export type ChatStore = {
   ready(): Promise<void>;
   read(phone: string): Promise<ChatState>;
   save(state: ChatState, turns?: ChatContext["history"]): Promise<void>;
+  /**
+   * Saves `state`, which the caller has already cut down after the owner's forget, and deletes the turns kept for the chat that were
+   * recorded at or before `forgotAt` (epoch milliseconds): the bot's own copy of the conversation, which the app's forget cannot reach.
+   */
+  erase(state: ChatState, forgotAt: number): Promise<void>;
+  /** The phones whose short history was last written before `before` (epoch milliseconds): it is of no use to the model any more. */
+  phonesWithHistoryBefore(before: number): Promise<string[]>;
+  /** Deletes every kept turn recorded before `before` (epoch milliseconds). Nothing reads the kept turns back, so this is the whole of their retention. */
+  purgeTurns(before: number): Promise<number>;
   activePhones(): Promise<string[]>;
   close(): Promise<void>;
 };
@@ -67,6 +84,18 @@ export function chatStore(directory: string, databaseUrl = process.env.AQD_WHATS
     return path.join(directory, chatOwnerKey(phone) + ".json");
   }
 
+  async function save(state: ChatState): Promise<void> {
+    await mkdir(directory, { recursive: true, mode: 0o700 });
+    const destination = file(state.phone);
+    const temporary = path.join(directory, `.${randomUUID()}.tmp`);
+    try {
+      await writeFile(temporary, JSON.stringify(state), { flag: "wx", mode: 0o600 });
+      await rename(temporary, destination);
+    } finally {
+      await rm(temporary, { force: true });
+    }
+  }
+
   return {
     async ready() {},
     async read(phone: string): Promise<ChatState> {
@@ -79,16 +108,14 @@ export function chatStore(directory: string, databaseUrl = process.env.AQD_WHATS
         return { phone, seen: [] };
       }
     },
-    async save(state: ChatState): Promise<void> {
-      await mkdir(directory, { recursive: true, mode: 0o700 });
-      const destination = file(state.phone);
-      const temporary = path.join(directory, `.${randomUUID()}.tmp`);
-      try {
-        await writeFile(temporary, JSON.stringify(state), { flag: "wx", mode: 0o600 });
-        await rename(temporary, destination);
-      } finally {
-        await rm(temporary, { force: true });
-      }
+    save,
+    // The file keeps only the short history, which is part of the state itself, so there are no further turns to delete.
+    erase: (state: ChatState) => save(state),
+    async phonesWithHistoryBefore(before: number): Promise<string[]> {
+      return (await readLegacyChatStates(directory, true)).flatMap((state) => state.history && state.history.updatedAt < before ? [state.phone] : []);
+    },
+    async purgeTurns() {
+      return 0;
     },
     async activePhones(): Promise<string[]> {
       return (await readLegacyChatStates(directory, true)).flatMap((state) => state.active ? [state.phone] : []);
@@ -184,6 +211,30 @@ function postgresChatStore(directory: string, connectionString: string): ChatSto
         `, [owner, JSON.stringify(state)]);
         await appendTurns(client, owner, turns, new Date());
       });
+    },
+    async erase(state, forgotAt) {
+      await ready();
+      const owner = chatOwnerKey(state.phone);
+      await transaction(async (client) => {
+        await client.query(`
+          INSERT INTO teach_whatsapp_chats (owner_key, state) VALUES ($1, $2::jsonb)
+          ON CONFLICT (owner_key) DO UPDATE SET state = EXCLUDED.state
+        `, [owner, JSON.stringify(state)]);
+        await client.query("DELETE FROM teach_whatsapp_turns WHERE owner_key = $1 AND recorded_at <= to_timestamp($2::double precision / 1000)", [owner, forgotAt]);
+      });
+    },
+    async phonesWithHistoryBefore(before) {
+      await ready();
+      const { rows } = await pool.query<{ phone: string }>(
+        "SELECT state->>'phone' AS phone FROM teach_whatsapp_chats WHERE (state->'history'->>'updatedAt')::double precision < $1",
+        [before],
+      );
+      return rows.map(({ phone }) => phone).filter((phone) => validPhone.test(phone));
+    },
+    async purgeTurns(before) {
+      await ready();
+      const deleted = await pool.query("DELETE FROM teach_whatsapp_turns WHERE recorded_at < to_timestamp($1::double precision / 1000)", [before]);
+      return deleted.rowCount ?? 0;
     },
     async activePhones() {
       await ready();

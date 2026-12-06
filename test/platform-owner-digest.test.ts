@@ -16,6 +16,7 @@ import {
   type DigestFacts,
   type DigestSkill,
 } from "../lib/platform/owner/digest";
+import { heldHeading } from "../lib/platform/owner/held-heading";
 import { setProfileField } from "../lib/platform/owner/profile";
 import { transitionAuthoring } from "../lib/platform/skills";
 import { testDatabaseUrl, withTestSchema } from "./helpers/platform-db";
@@ -285,6 +286,24 @@ test("a shadow skill never reads as if it had acted: it says what it would have 
   assert.ok(!body.includes("Open your dashboard") && !body.includes("http"), "no link when none was given");
 });
 
+test("a period with live and shadow holds says how many are held for the owner and how many shadow mode would have held, never the sum as held", () => {
+  // The skill went live on Tuesday: four messages it would have held while in shadow, and one it held for real.
+  const mixed = skillFacts({
+    mode: "live", live: { forward: 3, review: 1, skip: 0 }, shadow: { forward: 0, review: 4, skip: 0 }, total: 8, noRule: 0, effects: { sent: 3, failed: 0, unknown: 0 }, reviewCount: 5,
+    review: [
+      { at: "2026-11-10T10:05:00.000Z", local: "Tue 14:05", mode: "live", subject: "Held for real", senderDomain: "vendor.test", reason: "no_rule" },
+      ...[1, 2, 3, 4].map((n) => ({ at: `2026-11-09T10:0${n}:00.000Z`, local: "Mon 14:0" + n, mode: "shadow" as const, subject: `Shadow ${n}`, senderDomain: "vendor.test", reason: "no_rule" })),
+    ],
+  });
+  const { body } = renderDigest(factsOf({ skills: [mixed] }), options);
+  assert.ok(body.includes("Held for you (1), and shadow mode would have held 4 more:"), body);
+  assert.ok(!body.includes("Held for you (5)") && !body.includes("(5):"), "five messages are not waiting for the owner");
+  assert.equal(body.split("\n").filter((line) => line.endsWith("(shadow)")).length, 4, "the four that were never held are tagged");
+  // The pure cases keep their words.
+  assert.equal(heldHeading({ live: 3, shadow: 0 }), "Held for you (3)");
+  assert.equal(heldHeading({ live: 0, shadow: 2 }), "Would have been held for you (2)");
+});
+
 test("a digest is quiet when nothing happened and nothing waits on the owner, and not when either is so", () => {
   const nothing = factsOf({ skills: [skillFacts({ live: { forward: 0, review: 0, skip: 0 }, total: 0, noRule: 0, effects: { sent: 0, failed: 0, unknown: 0 }, reviewCount: 0, review: [] })] });
   const quiet = renderDigest(nothing, options);
@@ -341,15 +360,48 @@ test("a digest fits its channel: 1,500 characters for WhatsApp and 4,000 for ema
   assert.ok(worst.length <= 1500);
 });
 
-test("when nothing but a cut is left, the cut never falls in the middle of an emoji", () => {
-  // Eighty skills waiting on the owner: no detail is left to drop, so the text itself is cut. Whatever the alignment, the cut
-  // must not leave half of an emoji (a lone surrogate, a broken character on the owner's phone).
+test("the lists of waiting and paused skills name at most eight each and count the rest, and the dashboard link is the last line however long they are", () => {
+  const named = (count: number, prefix: string) => Array.from({ length: count }, (_, i) => ({ id: randomUUID(), title: `${prefix} ${i} ${"t".repeat(70)}` }));
+  const waitingOf = (count: number) => named(count, "Waiting").map((skill) => ({ ...skill, state: "ready_for_review" as const }));
+  const link = "Open your dashboard: https://agent.acme.test/";
+
+  // Email has room for both lists in full: eight each, and "and 22 more" for the rest of thirty.
+  const email = renderDigest(factsOf({ skills: [], waiting: waitingOf(30), paused: named(30, "Paused") }), { ...options, channel: "email" }).body;
+  assert.ok(email.length <= DIGEST_LIMITS.email);
+  assert.equal([...email.matchAll(/^- Waiting \d+ /gm)].length, 8, "eight waiting skills are named");
+  assert.equal([...email.matchAll(/^- Paused \d+ /gm)].length, 8, "and eight paused");
+  assert.equal([...email.matchAll(/^- and 22 more in your dashboard\.$/gm)].length, 2, "the rest of each list is counted");
+  assert.ok(email.endsWith(link));
+  // Exactly eight is not "and 0 more", and nine is "and 1 more".
+  assert.ok(!renderDigest(factsOf({ skills: [], waiting: waitingOf(8), paused: named(8, "Paused") }), { ...options, channel: "email" }).body.includes(" more in your dashboard"));
+  assert.ok(renderDigest(factsOf({ skills: [], waiting: waitingOf(9) }), { ...options, channel: "email" }).body.includes("- and 1 more in your dashboard."));
+
+  // On WhatsApp the two lists together are over the limit: what is cut is the text before the link, never the link.
+  for (const waiting of [8, 30]) {
+    const { body } = renderDigest(factsOf({ skills: [], waiting: waitingOf(waiting), paused: named(30, "Paused") }), options);
+    assert.ok(body.length <= DIGEST_LIMITS.whatsapp, String(body.length));
+    assert.ok(body.endsWith(link), `with ${waiting} waiting the link is the last line`);
+    assert.ok(body.includes("Waiting on you:"));
+  }
+  // Skills with a lot to say, as well as the lists: still the link.
+  const crowded = renderDigest(factsOf({ skills: Array.from({ length: 30 }, (_, i) => skillFacts({ title: `Skill ${i} ${"t".repeat(70)}` })), waiting: waitingOf(30), paused: named(30, "Paused") }), options).body;
+  assert.ok(crowded.length <= DIGEST_LIMITS.whatsapp && crowded.endsWith(link));
+  // A digest with no link to keep is cut like any other text.
+  const bare = renderDigest(factsOf({ skills: [], waiting: waitingOf(30), paused: named(30, "Paused") }), { channel: "whatsapp", localDate: "Tue 10 Nov 2026" }).body;
+  assert.ok(bare.length <= DIGEST_LIMITS.whatsapp && !bare.includes("http"));
+});
+
+test("when nothing but a cut is left, the cut never falls in the middle of an emoji, and the link after it stays", () => {
+  // Eight skills waiting and eight paused with long titles: no detail is left to drop, so the text itself is cut. Whatever the alignment, the
+  // cut must not leave half of an emoji (a lone surrogate, a broken character on the owner's phone).
   for (let pad = 0; pad < 4; pad++) {
-    const waiting = Array.from({ length: 80 }, (_, i) => ({ id: randomUUID(), title: `${"x".repeat(pad)}${i % 10}😀😀😀`, state: "needs_answers" as const }));
+    const waiting = Array.from({ length: 8 }, (_, i) => ({ id: randomUUID(), title: `${"x".repeat(pad)}${i % 10}${"\u{1F600}".repeat(60)}`, state: "needs_answers" as const }));
+    const paused = Array.from({ length: 8 }, (_, i) => ({ id: randomUUID(), title: `${"y".repeat(pad)}${i % 10}${"\u{1F600}".repeat(60)}` }));
     for (const channel of ["whatsapp", "email"] as const) {
-      const { body } = renderDigest(factsOf({ skills: [], waiting }), { ...options, channel });
+      const { body } = renderDigest(factsOf({ skills: [], waiting, paused }), { ...options, channel });
       assert.ok(body.length <= DIGEST_LIMITS[channel], `${channel} ${pad}: ${body.length}`);
       assert.ok(body.isWellFormed(), `${channel} with ${pad} padding ends in half an emoji`);
+      assert.ok(body.endsWith("Open your dashboard: https://agent.acme.test/"), `${channel} ${pad}: the link survives`);
     }
   }
 });

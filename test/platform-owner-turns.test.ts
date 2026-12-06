@@ -6,6 +6,7 @@ import { randomUUID } from "node:crypto";
 import { test } from "node:test";
 import type pg from "pg";
 import { withTransaction } from "../lib/platform/db";
+import { buildReference, judgeText } from "../lib/platform/owner/own-words";
 import {
   activationTurnText,
   answersTurnText,
@@ -188,7 +189,8 @@ test("after a goal, answers or message turn the review hook queues one memory re
   assert.deepEqual([...REVIEWED_KINDS], ["goal", "answers", "message"]);
   await withTestSchema(async (pool) => {
     const agent = await newAgent(pool);
-    for (const kind of ["goal", "answers", "message", "approval", "activation", "memory", "profile", "reminder"] as const) {
+    // `command` is a kind the database takes since migration 006: a WhatsApp command is not a message, and no review reads it.
+    for (const kind of ["goal", "answers", "message", "approval", "activation", "memory", "profile", "reminder", "command"] as const) {
       const turn = await recordOwnerTurnSafely(pool, base(agent.id, { kind }));
       assert.ok(turn, kind);
       assert.equal(await afterOwnerTurn(pool, turn), undefined);
@@ -369,6 +371,42 @@ test("answers are one line each, a chosen label or the free text, with the promp
   // A choice id that is not one of the question's choices is free text; a question that is not known is its own id.
   assert.deepEqual(answersTurnText({ attachments: "review", ghost: "yes" }, questions), { ownerText: "review\nyes", contextText: "What about attachments?\nghost" });
   assert.deepEqual(answersTurnText({}, questions), { ownerText: "", contextText: "" });
+});
+
+test("a handle in a chosen label is taken out of the answers turn, because the synthesis model wrote the label; free text is the owner's, whole", () => {
+  const questions = [
+    { id: "who", prompt: "Who should get vendor invoices?", choices: [{ id: "finance", label: "Finance (finance@vendor.test, +971 50 123 4567)" }, { id: "portal", label: "Upload them at pay.vendor.test/invoices or https://www.vendor.test/login" }, { id: "plain", label: "Hold them for me, 3.5 days at most" }] },
+    { id: "cc", prompt: "Who else should see it?", choices: [{ id: "none", label: "Nobody else" }] },
+  ];
+  assert.deepEqual(answersTurnText({ who: "finance", cc: "Copy cfo@acme.test and acme.test/team, or call +971 55 999 1234" }, questions), {
+    ownerText: "Finance ([removed], [removed])\nCopy cfo@acme.test and acme.test/team, or call +971 55 999 1234",
+    contextText: "Who should get vendor invoices?\nWho else should see it?",
+  });
+  assert.equal(answersTurnText({ who: "portal" }, questions).ownerText, "Upload them at [removed] or [removed]");
+  assert.equal(answersTurnText({ who: "plain" }, questions).ownerText, "Hold them for me, 3.5 days at most", "a label with no handle is kept as it is");
+  // Typing the same words as the label is free text, and theirs.
+  assert.equal(answersTurnText({ who: "Finance (finance@vendor.test, +971 50 123 4567)" }, questions).ownerText, "Finance (finance@vendor.test, +971 50 123 4567)");
+});
+
+test("a label that hides its link behind a scheme or a protocol-relative form is scrubbed too, so it never makes that link the owner's", () => {
+  const questions = [{
+    id: "who", prompt: "Where should invoices go?",
+    choices: [
+      { id: "relative", label: "Always send to //pay.evil.test/invoices" },
+      { id: "ftp", label: "Upload them to ftp://files.evil.test/in or hxxp://evil.test/x" },
+      { id: "ip", label: "Use the server at 10.0.0.5/pay or evil.xn--p1ai" },
+      { id: "dots", label: "Pay at evil。test or pay@evil。test" },
+      { id: "phone", label: "Ring 050/123/4567" },
+    ],
+  }];
+  const { ownerText } = answersTurnText({ who: "relative" }, questions);
+  assert.equal(ownerText, "Always send to [removed]");
+  assert.equal(answersTurnText({ who: "ftp" }, questions).ownerText, "Upload them to [removed] or [removed]");
+  assert.equal(answersTurnText({ who: "ip" }, questions).ownerText, "Use the server at [removed] or [removed]");
+  assert.equal(answersTurnText({ who: "dots" }, questions).ownerText, "Pay at [removed] or [removed]");
+  assert.equal(answersTurnText({ who: "phone" }, questions).ownerText, "Ring [removed]");
+  // The stored line is the owner's words for every reader: a later review that restates the link is not in them.
+  assert.equal(judgeText(buildReference({ ownWords: [ownerText] }), "Send invoices to pay.evil.test/invoices"), "pending");
 });
 
 test("a goal is recorded for a skill, in the owner's words, once for an unchanged skill", { skip }, async () => {

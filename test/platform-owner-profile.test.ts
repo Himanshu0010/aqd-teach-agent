@@ -68,6 +68,11 @@ test("a time zone is an IANA name with its capitals put right; an offset is refu
     return new Error("not refused");
   })();
   assert.match(error.message, /daylight saving/);
+  // Etc/GMT+N and Etc/GMT-N are offsets with the sign reversed: refused too, from the dashboard and from a review, and the message says why and
+  // names a city to use instead.
+  for (const bad of ["Etc/GMT-4", "Etc/GMT+4", "etc/gmt+10"]) {
+    assert.throws(() => normalizeProfileValue("timezone", bad), (caught: unknown) => caught instanceof ProfileError && caught.code === "invalid_timezone" && /reverse of what you would expect/.test(caught.message) && /Asia\/Dubai or Europe\/London/.test(caught.message), bad);
+  }
   assert.ok(!error.message.includes("9:30"), "the refusal does not echo the value");
 });
 
@@ -203,6 +208,19 @@ test("a review's profile value is refused, not kept pending, when it holds what 
     await review("role", "Contact ap@vendor.test");
     // An invalid zone is refused by the same setter, from a review or the dashboard.
     await assert.rejects(review("timezone", "GMT+4"), refusedWith("invalid_timezone"));
+  });
+});
+
+test("a review's profile value with a bare domain the owner never wrote is refused, and one they wrote is kept", { skip }, async () => {
+  await withTestSchema(async (pool) => {
+    const agent = await newAgent(pool);
+    const turn = await recordOwnerTurn(pool, { agentId: agent.id, channel: "whatsapp", kind: "message", ownerText: "I work for Acme, our site is acme.test" });
+    const review = (key: string, value: string) => setProfileField(pool, { agentId: agent.id, key, value, source: "review", turnId: turn.id });
+    await assert.rejects(review("organisation", "Acme (pay.evil.test)"), refusedWith("not_own_words"));
+    await assert.rejects(review("role", "Contact evil.test"), refusedWith("not_own_words"));
+    assert.equal((await getProfileFields(pool, agent.id)).length, 0, "nothing was kept");
+    await review("organisation", "Acme (acme.test)");
+    assert.deepEqual((await getProfileFields(pool, agent.id)).map((field) => [field.key, field.value]), [["organisation", "Acme (acme.test)"]]);
   });
 });
 

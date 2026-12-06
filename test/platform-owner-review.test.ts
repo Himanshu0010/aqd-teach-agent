@@ -198,6 +198,25 @@ test("AQD_MEMORY_REVIEW=0 turns the review off: nothing is queued, and a job tha
   });
 });
 
+test("a bad AQD_MEMORY_REVIEW is logged by the variable's name when a turn's review cannot be queued, and never touches the owner's action", { skip }, async () => {
+  await withTestSchema(async (pool) => {
+    const agent = await newAgent(pool);
+    const lines: string[] = [];
+    const original = console.warn;
+    console.warn = (...args: unknown[]) => void lines.push(args.map(String).join(" "));
+    try {
+      await withEnv({ AQD_MEMORY_REVIEW: "off" }, async () => {
+        const turn = await recordOwnerTurnSafely(pool, { agentId: agent.id, channel: "whatsapp", kind: "message", ownerText: "I like short manuals" });
+        assert.ok(turn, "the turn was recorded: the owner's action does not fail");
+      });
+    } finally {
+      console.warn = original;
+    }
+    assert.equal((await pool.query("select count(*)::int as n from jobs where kind = 'memory.review'")).rows[0].n, 0);
+    assert.deepEqual(lines, ["The memory review of an owner turn could not be queued (AQD_MEMORY_REVIEW must be 1 or 0.)."]);
+  });
+});
+
 test("a failed stage is retried while the job has attempts and dropped on the last one, and a result that is not valid is dropped at once", { skip }, async () => {
   await withTestSchema(async (pool) => {
     const agent = await newAgent(pool);
@@ -246,6 +265,76 @@ test("a forget while the model is working: what it learned from words the owner 
     });
     assert.deepEqual(await listMemory(pool, agent.id), []);
     assert.deepEqual(await getProfileFields(pool, agent.id), []);
+  });
+});
+
+/** The settled `memory_review` attempt a stage leaves for its job: what the model proposed, as the stage runner stores it. */
+async function settledAttempt(pool: pg.Pool, agentId: string, jobId: string, proposed: MemoryReviewResult): Promise<string> {
+  const id = randomUUID();
+  await pool.query(
+    `insert into stage_attempts (id, job_id, agent_id, attachment_revision, stage, flue_agent, instance_id, idempotency_key, input_digest, status, result)
+     values ($1, $2, $3, 0, 'memory_review', 'platform-memory-review', $4, $5, $6, 'settled', $7::jsonb)`,
+    [id, jobId, agentId, `memory_review-${id}`, `key-${id}`, "a".repeat(64), JSON.stringify(proposed)],
+  );
+  return id;
+}
+const attemptResult = async (pool: pg.Pool, id: string) => (await pool.query("select result from stage_attempts where id = $1", [id])).rows[0].result as unknown;
+
+test("a forget while the model is working: the attempt that settles after it does not keep the model's rewording of the forgotten words", { skip }, async () => {
+  await withTestSchema(async (pool) => {
+    const agent = await newAgent(pool);
+    const proposed = result({ notes: [{ action: "add", content: "Accountant is sam@acme.test" }], preferences: [{ action: "add", content: "Likes long manuals." }], profile: [{ key: "address_as", value: "Sam" }] });
+
+    // A forget that clears the turn: the stage settles afterwards, and nothing is written.
+    const gone = await said(pool, agent.id, "My accountant is Sam, sam@acme.test, and I like long manuals");
+    let attempt = "";
+    const forgotten = await reviewOf(pool, agent.id, gone, async (input) => {
+      await forgetEverything(pool, agent.id, "owner:test");
+      attempt = await settledAttempt(pool, agent.id, input.scope.jobId, proposed);
+      return proposed;
+    });
+    assert.equal(forgotten.outcome, "done");
+    assert.deepEqual(await listMemory(pool, agent.id), []);
+    assert.deepEqual(await attemptResult(pool, attempt), { preferences: [], notes: [], profile: [] }, "the model's wording is cleared, not left for the retention sweep");
+
+    // The turn still exists but began before the forget: the same.
+    const early = await said(pool, agent.id, "My accountant is Sam, and I like long manuals");
+    let second = "";
+    await reviewOf(pool, agent.id, early, async (input) => {
+      await pool.query("update personal_agents set forgot_at = now() + interval '1 second' where id = $1", [agent.id]);
+      second = await settledAttempt(pool, agent.id, input.scope.jobId, proposed);
+      return proposed;
+    });
+    assert.deepEqual(await attemptResult(pool, second), { preferences: [], notes: [], profile: [] });
+  });
+});
+
+test("an attempt of a review that was not forgotten is left as it is, and another job's attempt is never cleared", { skip }, async () => {
+  await withTestSchema(async (pool) => {
+    const agent = await newAgent(pool);
+    const proposed = result({ preferences: [{ action: "add", content: "Likes long manuals." }] });
+    const other = await said(pool, agent.id, "Something I said earlier, about manuals");
+    const otherJob = await jobFor(pool, agent.id, other.id);
+    const bystander = await settledAttempt(pool, agent.id, otherJob.id, proposed);
+
+    const turn = await said(pool, agent.id, "I like long manuals");
+    let mine = "";
+    await reviewOf(pool, agent.id, turn, async (input) => {
+      mine = await settledAttempt(pool, agent.id, input.scope.jobId, proposed);
+      return proposed;
+    });
+    assert.deepEqual(await texts(pool, agent.id, "active"), ["Likes long manuals."]);
+    assert.deepEqual(await attemptResult(pool, mine), proposed, "kept: the job may read it back");
+
+    // A real forget while a review that also settled is running clears its own attempt and leaves the other job's alone (a forget's
+    // own sweep of settled attempts has not run for it, since it was not settled when the forget ran).
+    const later = await said(pool, agent.id, "I also like short summaries");
+    await reviewOf(pool, agent.id, later, async (input) => {
+      await settledAttempt(pool, agent.id, input.scope.jobId, proposed);
+      await pool.query("update personal_agents set forgot_at = now() + interval '1 second' where id = $1", [agent.id]);
+      return proposed;
+    });
+    assert.deepEqual(await attemptResult(pool, bystander), proposed, "another job's attempt is untouched by this job's clearing");
   });
 });
 

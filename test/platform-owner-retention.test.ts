@@ -6,6 +6,7 @@ import { randomUUID } from "node:crypto";
 import { test } from "node:test";
 import type pg from "pg";
 import * as v from "valibot";
+import { ConfigError } from "../lib/platform/config";
 import { MemoryReviewResult, OwnerSummaryResult } from "../lib/platform/contracts";
 import { enqueueJob } from "../lib/platform/jobs";
 import { clearOwnerStageResults, OWNER_NOTICE_RETENTION_DAYS, purgeExpiredOwnerData } from "../lib/platform/retention";
@@ -66,6 +67,29 @@ test("the retention window follows AQD_OWNER_TURN_RETENTION_DAYS", { skip }, asy
     await withRetentionEnv("1", async () => assert.equal((await purgeExpiredOwnerData(pool, NOW)).ownerTurns, 1));
     assert.equal(await count(pool, "owner_turns"), 0);
     await withRetentionEnv("0", async () => assert.rejects(purgeExpiredOwnerData(pool, NOW), /AQD_OWNER_TURN_RETENTION_DAYS must be a whole number of days/));
+  });
+});
+
+test("a bad AQD_OWNER_TURN_RETENTION_DAYS stops only the purge of turns: the notices, spent codes and stage results that hold the owner's words are still purged, and the error names the variable", { skip }, async () => {
+  await withTestSchema(async (pool) => {
+    const agent = await newAgent(pool);
+    const proposal = { preferences: [{ action: "add", content: "Keep manuals short." }], notes: [], profile: [{ key: "role", value: "CFO" }] };
+    const stale = await ownerStageAttempt(pool, agent.id, "memory_review", 8, "done", proposal);
+    await notice(pool, agent.id, daysAgo(100));
+    await notice(pool, agent.id, daysAgo(1));
+    await pool.query("insert into email_challenges (agent_id, address, code_hash, expires_at) values ($1, 'owner@acme.test', $2, $3)", [agent.id, "a".repeat(64), daysAgo(1)]);
+    await turn(pool, agent.id, daysAgo(400));
+    for (const bad of ["0", "6 months", "1e3", "-5", "3651"]) {
+      await withRetentionEnv(bad, async () =>
+        assert.rejects(purgeExpiredOwnerData(pool, NOW), (error: unknown) => error instanceof ConfigError && /^AQD_OWNER_TURN_RETENTION_DAYS must be a whole number of days from 1 to 3650\.$/.test(error.message) && !error.message.includes(bad === "0" ? "zzz" : bad)),
+      );
+    }
+    assert.equal(await count(pool, "owner_notices"), 1, "the notice past its 90 days went");
+    assert.equal(await count(pool, "email_challenges"), 0, "the spent code went");
+    assert.deepEqual(await resultOf(pool, stale), { preferences: [], notes: [], profile: [] }, "the model's reworded copy of the owner's words was cleared");
+    assert.equal(await count(pool, "owner_turns"), 1, "what the window decides is not guessed: no turn was deleted");
+    // With the setting fixed the turn goes on the next sweep.
+    await withRetentionEnv("180", async () => assert.equal((await purgeExpiredOwnerData(pool, NOW)).ownerTurns, 1));
   });
 });
 
@@ -205,7 +229,8 @@ test("the worker runs it in its retention sweep, logs the counts, and a failure 
         await worker.tickOnce();
         const failed = log.named("sweep.owner_retention_failed");
         assert.equal(failed.length, 1);
-        assert.match(String(failed[0]!.fields.error), /^Error$/);
+        // The variable is named (a setting carries nothing of the owner's), not only the class: "Error" left the operator guessing.
+        assert.equal(failed[0]!.fields.error, "AQD_OWNER_TURN_RETENTION_DAYS must be a whole number of days from 1 to 3650.");
         assert.equal(log.named("sweep.retention_failed").length, 0, "the evidence purge is not the one that failed");
       });
     });

@@ -11,9 +11,10 @@ import { enqueueJob } from "../lib/platform/jobs";
 import { commandText, findOwnerCommand, helpCommand, ownerCommands, type OwnerCommandContext } from "../lib/platform/owner/commands";
 import { ownerContext } from "../lib/platform/owner/context";
 import { forgetEverything } from "../lib/platform/owner/forget";
+import { claimWhatsAppNotices, CODE_REMOVED } from "../lib/platform/owner/notices";
 import { addMemoryFromDashboard, applyMemory, listMemory } from "../lib/platform/owner/memory";
 import { FORGET_ALL_WINDOW_MS, forgetAllCommand, forgetOneCommand, forgetReply, LISTING_TTL_MS, memoryCommand } from "../lib/platform/owner/memory-commands";
-import { getProfileFields, setProfileField } from "../lib/platform/owner/profile";
+import { getProfileFields, setProfileField, updateOwnerSettings } from "../lib/platform/owner/profile";
 import { refreshSkillRecall } from "../lib/platform/owner/recall";
 import { listOwnerTurns, recordOwnerTurn } from "../lib/platform/owner/turns";
 import { CLEARED_OWNER_STAGE_RESULTS } from "../lib/platform/retention";
@@ -28,6 +29,8 @@ const run = (pool: pg.Pool, agent: PersonalAgent, text: string, now = new Date()
   return command.run({ db: pool, agent, phone: "+12025550100", text, now });
 };
 const pause = (ms = 5) => new Promise<void>((resolve) => setTimeout(resolve, ms));
+/** What every FORGET <n> that went ahead ends with: the conversation is left as it is, and the owner is told where the rest is cleared. */
+const FORGET_NOTE = "Earlier messages and my summary of them may still mention it. Send FORGET ALL to clear everything.";
 
 const turnFor = (pool: pg.Pool, agentId: string, ownerText: string) => recordOwnerTurn(pool, { agentId, channel: "whatsapp", kind: "message", ownerText });
 const count = async (pool: pg.Pool, sql: string, params: unknown[]) => (await pool.query<{ n: number }>(sql, params)).rows[0]!.n;
@@ -74,7 +77,7 @@ test("forgetting clears memory, profile, summaries, recalls, the conversation, t
     await reminder(bystander.agent.id, "owner", "reminder", "Their own reminder");
 
     const cleared = await forgetEverything(pool, agent.id, `owner:${agent.ownerId}`);
-    assert.deepEqual(cleared, { memories: 3, profileFields: 1, summaries: 1, recalls: 1, turns: 1, stageResults: 1, reminders: 1, jobs: 2 });
+    assert.deepEqual(cleared, { memories: 3, profileFields: 1, summaries: 1, recalls: 1, turns: 1, stageResults: 1, reminders: 1, notices: 0, jobs: 2 });
 
     // Gone for this agent.
     for (const table of ["agent_memories", "owner_profile_fields", "owner_summaries", "skill_recalls", "owner_turns"]) assert.equal(await count(pool, `select count(*)::int as n from ${table} where agent_id = $1`, [agent.id]), 0, table);
@@ -103,10 +106,72 @@ test("forgetting clears memory, profile, summaries, recalls, the conversation, t
     assert.equal((await pool.query("select forgot_at from personal_agents where id = $1", [bystander.agent.id])).rows[0].forgot_at, null);
 
     // Running it again clears nothing more, and the agent knows nothing about the owner.
-    assert.deepEqual(await forgetEverything(pool, agent.id, "owner:x"), { memories: 0, profileFields: 0, summaries: 0, recalls: 0, turns: 0, stageResults: 0, reminders: 0, jobs: 0 });
+    assert.deepEqual(await forgetEverything(pool, agent.id, "owner:x"), { memories: 0, profileFields: 0, summaries: 0, recalls: 0, turns: 0, stageResults: 0, reminders: 0, notices: 0, jobs: 0 });
     assert.deepEqual(await getProfileFields(pool, agent.id), []);
     const known = await ownerContext(pool, agent.id, { purpose: "whatsapp" });
     assert.deepEqual([known.preferences, known.notes, known.skills, known.summary], [[], [], [], null]);
+  });
+});
+
+test("forgetting stops the notices that have not gone, keeps none of the owner's words in a reminder notice, and cancels reminders through cancelOwnerReminders", { skip }, async () => {
+  await withTestSchema(async (pool) => {
+    const agent = await newAgent(pool);
+    const bystander = await newAgent(pool);
+    const notice = async (agentId: string, kind: string, status: string, body: string, options: { channel?: string; scheduleId?: string | null } = {}) =>
+      (
+        await pool.query<{ id: string }>(
+          `insert into owner_notices (agent_id, schedule_id, kind, channel, destination, dedupe_key, subject, body, status, lease_until)
+           values ($1, $2, $3, $4, $5, $6, 'Subject', $7, $8, case when $8 = 'sending' then now() + interval '2 minutes' end) returning id`,
+          [agentId, options.scheduleId ?? null, kind, options.channel ?? "whatsapp", (options.channel ?? "whatsapp") === "email" ? "owner@acme.test" : "+12025550100", `k:${randomUUID()}`, body, status],
+        )
+      ).rows[0]!.id;
+    const of = async (id: string) => (await pool.query("select status, last_error, body, lease_until from owner_notices where id = $1", [id])).rows[0];
+
+    // A one-off reminder that was already queued for its only occurrence is `done`, not waiting: only cancelOwnerReminders stops it.
+    const oneOff = (await pool.query<{ id: string }>("insert into agent_schedules (agent_id, kind, status, exact, note, next_run_at, created_by) values ($1, 'reminder', 'done', true, 'Call the bank', null, 'owner') returning id", [agent.id])).rows[0]!.id;
+    const occurrence = new Date().toISOString();
+    await enqueueJob(pool, { kind: "schedule.run", agentId: agent.id, refId: `${oneOff}:${occurrence}`, payload: { scheduleId: oneOff, occurrence } });
+
+    const queuedReminder = await notice(agent.id, "reminder", "queued", "Reminder: Call the bank about the invoice", { scheduleId: oneOff });
+    const sendingReminder = await notice(agent.id, "reminder", "sending", "Reminder: Tell Sam the password is hunter2", { channel: "email" });
+    const sentReminder = await notice(agent.id, "reminder", "sent", "Reminder: Call Sam on Tuesday");
+    const unknownReminder = await notice(agent.id, "reminder", "unknown", "Reminder: Buy flowers");
+    const queuedDigest = await notice(agent.id, "daily_digest", "queued", "Your agent's update");
+    const sendingDigest = await notice(agent.id, "weekly_review", "sending", "Your agent's week");
+    const queuedCode = await notice(agent.id, "email_code", "queued", "Your code is 123456", { channel: "email" });
+    const sentDigest = await notice(agent.id, "daily_digest", "sent", "Yesterday's update");
+    const failedDigest = await notice(agent.id, "shadow_check", "failed", "A nudge");
+    const theirs = await notice(bystander.id, "reminder", "queued", "Reminder: Their own words");
+    const theirsSent = await notice(bystander.id, "reminder", "sent", "Reminder: Said already");
+
+    const cleared = await forgetEverything(pool, agent.id, `owner:${agent.ownerId}`);
+    assert.equal(cleared.notices, 5, "the two reminders, the two digests and the code that had not gone");
+
+    // Everything that had not gone is stopped, whatever it was, and says why.
+    for (const id of [queuedReminder, sendingReminder, queuedDigest, sendingDigest, queuedCode]) {
+      const row = await of(id);
+      assert.deepEqual([row.status, row.last_error, row.lease_until], ["suppressed", "forgotten", null], id);
+    }
+    // A reminder notice keeps none of the owner's words, whatever its status; the other kinds are not the owner's words and stay.
+    for (const id of [queuedReminder, sendingReminder, sentReminder, unknownReminder]) assert.equal((await of(id)).body, "(forgotten)", id);
+    assert.deepEqual([(await of(sentReminder)).status, (await of(unknownReminder)).status], ["sent", "unknown"], "what already went is history: its status stays");
+    assert.equal((await of(queuedDigest)).body, "Your agent's update");
+    assert.equal((await of(queuedCode)).body, CODE_REMOVED, "a code is not kept once its message is not waiting");
+    assert.deepEqual([(await of(sentDigest)).status, (await of(sentDigest)).body, (await of(failedDigest)).status], ["sent", "Yesterday's update", "failed"]);
+
+    // Reminders go through cancelOwnerReminders: the occurrence already queued for a one-off is stopped, and its words are gone.
+    assert.equal((await pool.query("select status from jobs where agent_id = $1 and kind = 'schedule.run'", [agent.id])).rows[0].status, "cancelled");
+    assert.equal((await pool.query("select note from agent_schedules where id = $1", [oneOff])).rows[0].note, null);
+
+    // Another agent's notices are untouched.
+    assert.deepEqual(await of(theirs).then((row) => [row.status, row.body]), ["queued", "Reminder: Their own words"]);
+    assert.deepEqual(await of(theirsSent).then((row) => [row.status, row.body]), ["sent", "Reminder: Said already"]);
+
+    // The bot no longer claims a stopped notice (quiet hours off, so that the time of day cannot be why it did not).
+    await updateOwnerSettings(pool, agent.id, { quietStart: 0, quietEnd: 0 });
+    assert.deepEqual(await claimWhatsAppNotices(pool, { limit: 10, served: new Map([["+12025550100", agent.ownerId]]) }), []);
+    // And the owner is told what was stopped.
+    assert.match(forgetReply({ ...cleared, memories: 0, profileFields: 0, summaries: 0, turns: 0, reminders: 0, notices: 2 }), /2 messages I had ready to send you \(stopped\)/);
   });
 });
 
@@ -209,9 +274,9 @@ test("FORGET <n> removes the entry MEMORY numbered n, by what it showed, and say
     for (const [index, text] of texts.entries()) await addMemoryFromDashboard(pool, agent.id, index < 2 ? "preferences" : "notes", text);
     assert.match(await run(pool, agent, "FORGET 1"), /^Send MEMORY first/, "no list was shown");
     await run(pool, agent, "MEMORY");
-    assert.equal(await run(pool, agent, "FORGET 3"), "Forgot: Finance is finance@acme.test.\n3 entries left.");
+    assert.equal(await run(pool, agent, "FORGET 3"), `Forgot: Finance is finance@acme.test.\n3 entries left.\n${FORGET_NOTE}`);
     // The numbering is the one that was shown, not the one there is now: 4 is still payroll.
-    assert.equal(await run(pool, agent, "forget 4"), "Forgot: Payroll is HR-only.\n2 entries left.");
+    assert.equal(await run(pool, agent, "forget 4"), `Forgot: Payroll is HR-only.\n2 entries left.\n${FORGET_NOTE}`);
     assert.match(await run(pool, agent, "FORGET 3"), /changed since I showed you the list, so I did not remove anything/, "that one is gone");
     assert.match(await run(pool, agent, "FORGET 9"), /There is no entry 9 in the list I showed you/);
     assert.match(await run(pool, agent, "FORGET 0"), /There is no entry 0/);
@@ -220,7 +285,7 @@ test("FORGET <n> removes the entry MEMORY numbered n, by what it showed, and say
     // An entry added since it was shown: the owner is told the numbers may be off.
     await run(pool, agent, "MEMORY");
     await addMemoryFromDashboard(pool, agent.id, "notes", "Added after the list.");
-    assert.equal(await run(pool, agent, "FORGET 2"), "Forgot: Keep manuals short.\nThe list has changed since I showed it, so send MEMORY again before you forget another.");
+    assert.equal(await run(pool, agent, "FORGET 2"), `Forgot: Keep manuals short.\nThe list has changed since I showed it, so send MEMORY again before you forget another.\n${FORGET_NOTE}`);
     // An entry rewritten since it was shown is not removed under its old number.
     await run(pool, agent, "MEMORY");
     const [first] = await listMemory(pool, agent.id, { state: "active" });
@@ -232,7 +297,7 @@ test("FORGET <n> removes the entry MEMORY numbered n, by what it showed, and say
     await run(pool, agent, "MEMORY");
     await pool.query("delete from agent_memories where agent_id = $1 and text = 'Added after the list.'", [agent.id]);
     await run(pool, agent, "MEMORY");
-    assert.equal(await run(pool, agent, "FORGET 1"), "Forgot: Something else now.\nI have nothing saved about you now.");
+    assert.equal(await run(pool, agent, "FORGET 1"), `Forgot: Something else now.\nI have nothing saved about you now.\n${FORGET_NOTE}`);
   });
 });
 
@@ -317,6 +382,6 @@ test("two second messages cannot both go ahead, and a forget of nothing says so"
     assert.equal((await listMemory(pool, other.id)).length, 1);
     await run(pool, other, "FORGET ALL", now);
     assert.equal((await listMemory(pool, other.id)).length, 1, "only a second message from the same owner clears theirs");
-    assert.equal(forgetReply({ memories: 1, profileFields: 0, summaries: 0, recalls: 0, turns: 0, stageResults: 0, reminders: 0, jobs: 0 }), "Done. I cleared 1 thing I had saved. From here I remember only what you tell me next. Your skills, approvals and activity record are untouched.");
+    assert.equal(forgetReply({ memories: 1, profileFields: 0, summaries: 0, recalls: 0, turns: 0, stageResults: 0, reminders: 0, notices: 0, jobs: 0 }), "Done. I cleared 1 thing I had saved. From here I remember only what you tell me next. Your skills, approvals and activity record are untouched.");
   });
 });

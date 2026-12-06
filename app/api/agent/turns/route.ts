@@ -13,7 +13,8 @@ export const runtime = "nodejs";
 const DEFAULT_LIMIT = 30;
 
 const Query = v.strictObject({
-  q: v.optional(v.pipe(v.string(), v.maxLength(200))),
+  // A NUL cannot be in a PostgreSQL text value at all: it would reach the search and fail there (22021) as a 500.
+  q: v.optional(v.pipe(v.string(), v.maxLength(200), v.check((text) => !text.includes("\u0000"), "The search cannot contain a NUL character."))),
   kind: v.optional(OwnerTurnKind),
   before: v.optional(v.pipe(v.string(), v.check(isTurnCursor, "Not a cursor from a previous page."))),
   limit: v.optional(v.pipe(v.string(), v.regex(/^\d{1,3}$/), v.transform(Number), v.minValue(1), v.maxValue(100))),
