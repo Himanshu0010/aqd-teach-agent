@@ -2,14 +2,23 @@
 
 import { useEffect, useState, type FormEvent } from "react";
 import { useAgentRequest } from "./api-context";
-import { NOTIFY_CHANNELS, QUIET_HOURS_NOTE, quietHoursText, settingsChanges, settingsDraftOf, settingsProblem, timeToMinutes, WEEKDAY_CHOICES, type SettingsDraft } from "./format";
+import { notifyChannelChoices, notifyEmailNote, QUIET_HOURS_NOTE, quietHoursText, settingsChanges, settingsDraftOf, settingsProblem, timeToMinutes, WEEKDAY_CHOICES, type SettingsDraft } from "./format";
 import { useAction } from "./hooks";
 import type { Weekday } from "@/lib/platform/contracts";
 import type { ProfileView } from "@/lib/platform/views";
 import styles from "./agent.module.css";
 
 /** How and when the agent may reach the owner on its own: the channel, quiet hours, which days are the weekend, and a daily limit. */
-export default function NotificationSettings({ profile, onSaved }: { profile: ProfileView; onSaved: (profile: ProfileView) => void }) {
+export default function NotificationSettings({
+  profile,
+  onSaved,
+  onOpenUpdates,
+}: {
+  profile: ProfileView;
+  onSaved: (profile: ProfileView) => void;
+  /** Opens the Updates tab, where an email address is verified. */
+  onOpenUpdates?: () => void;
+}) {
   const api = useAgentRequest();
   const action = useAction();
   const { settings } = profile;
@@ -54,12 +63,16 @@ export default function NotificationSettings({ profile, onSaved }: { profile: Pr
         <div className={styles.fieldGroup}>
           <label htmlFor="notify-channel">Where the agent may message you</label>
           <select id="notify-channel" className="input" value={draft.notifyChannel} onChange={(event) => change({ notifyChannel: event.target.value as SettingsDraft["notifyChannel"] })}>
-            {NOTIFY_CHANNELS.map((channel) => (
-              <option key={channel.value} value={channel.value} disabled={channel.value === "email" && !settings.notifyEmailVerified}>
-                {channel.label}{channel.value === "email" && !settings.notifyEmailVerified ? " (verify an address in the Updates tab first)" : ""}
+            {notifyChannelChoices(settings).map((channel) => (
+              <option key={channel.value} value={channel.value} disabled={channel.disabled}>
+                {channel.label}
               </option>
             ))}
           </select>
+          <p className={styles.hint}>
+            {notifyEmailNote(settings)}
+            {onOpenUpdates && <> <button type="button" className="text-button" onClick={onOpenUpdates}>Open the Updates tab</button></>}
+          </p>
           <p className={styles.hint}>Updates only ever go to you, never to anyone who sends you mail. They link to this dashboard and never ask you to approve or forward anything.</p>
         </div>
         <div className={styles.fieldGroup}>

@@ -10,6 +10,8 @@ import {
   importResultText,
   missingDestinations,
   missingDestinationsText,
+  notifyChannelChoices,
+  notifyEmailNote,
   toRecipientInput,
   undecidedText,
   validateRecipients,
@@ -101,4 +103,20 @@ test("a CSV import counts the rows it left out, an .eml import the files", () =>
   const many = importResultText({ kind: "csv", accepted: 0, excluded: Array.from({ length: 11 }, (_, index) => ({ name: `row ${index + 2}`, reason: "duplicate" as const })) });
   assert.equal(many.lines.length, 8);
   assert.equal(many.more, 3);
+});
+
+// ---------------------------------------------------------------------------------------------------------------
+// D11: the email channel names its address
+
+test("the email channel choice names the verified address, and without one says where to verify it", () => {
+  // Live run: the You tab's choices were "WhatsApp / Email / Nowhere" with himanshu@aqd.law verified on the Updates tab.
+  const verified = notifyChannelChoices({ notifyEmail: "himanshu@aqd.law", notifyEmailVerified: true });
+  assert.deepEqual(verified.find((choice) => choice.value === "email"), { value: "email", label: "Email (himanshu@aqd.law, verified)", disabled: false });
+  assert.match(notifyEmailNote({ notifyEmail: "himanshu@aqd.law", notifyEmailVerified: true }), /^Email goes to himanshu@aqd\.law, which you verified\. To use another address, verify it on the Updates tab\.$/);
+  for (const settings of [{ notifyEmail: null, notifyEmailVerified: false }, { notifyEmail: "new@aqd.law", notifyEmailVerified: false }]) {
+    assert.deepEqual(notifyChannelChoices(settings).find((choice) => choice.value === "email"), { value: "email", label: "Email (verify an address in the Updates tab first)", disabled: true });
+    assert.match(notifyEmailNote(settings), /verify your address on the Updates tab first/);
+  }
+  assert.deepEqual(verified.map((choice) => choice.value), ["whatsapp", "email", "none"]);
+  assert.ok(verified.filter((choice) => choice.value !== "email").every((choice) => !choice.disabled));
 });

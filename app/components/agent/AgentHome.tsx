@@ -112,7 +112,7 @@ export default function AgentHome({
         {tab === "subagents" && (unconfigured ? <PlatformNotice what="Subagents" /> : <SubagentsTab skills={skillChoices} onChanged={onReloadCatalog} />)}
         {tab === "connections" && (unconfigured ? <PlatformNotice what="Connections" /> : <ConnectionsTab onChanged={onReloadCatalog} />)}
         {tab === "activity" && (unconfigured ? <PlatformNotice what="Activity" /> : <ActivityTab key={activity.key} skills={skillChoices} initialFilters={activity.filters} onChanged={onReloadCatalog} />)}
-        {tab === "you" && (unconfigured ? <PlatformNotice what="Your profile" /> : <YouTab />)}
+        {tab === "you" && (unconfigured ? <PlatformNotice what="Your profile" /> : <YouTab onOpenUpdates={() => setTab("updates")} />)}
         {tab === "memory" && (unconfigured ? <PlatformNotice what="Memory" /> : <MemoryTab />)}
         {tab === "updates" && (unconfigured ? <PlatformNotice what="Updates" /> : <UpdatesTab />)}
       </div>

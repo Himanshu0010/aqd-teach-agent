@@ -1153,6 +1153,26 @@ export const NOTIFY_CHANNELS: readonly { value: NotifyChannel; label: string }[]
   { value: "none", label: "Nowhere: only tell me when I ask" },
 ];
 
+/**
+ * The channel choices of the You tab. The email choice names the address it would use and says it is verified, or, with no
+ * verified address, says where to verify one and cannot be chosen: the address is proven on the Updates tab, and a bare
+ * "Email" told the owner neither which address nor whether it works.
+ */
+export function notifyChannelChoices(settings: Pick<OwnerSettingsView, "notifyEmail" | "notifyEmailVerified">): { value: NotifyChannel; label: string; disabled: boolean }[] {
+  return NOTIFY_CHANNELS.map(({ value, label }) => {
+    if (value !== "email") return { value, label, disabled: false };
+    if (settings.notifyEmailVerified && settings.notifyEmail) return { value, label: `${label} (${settings.notifyEmail}, verified)`, disabled: false };
+    return { value, label: `${label} (verify an address in the Updates tab first)`, disabled: true };
+  });
+}
+
+/** The line under the channel choice about email: where it goes, or that an address is verified on the Updates tab. */
+export function notifyEmailNote(settings: Pick<OwnerSettingsView, "notifyEmail" | "notifyEmailVerified">): string {
+  return settings.notifyEmailVerified && settings.notifyEmail
+    ? `Email goes to ${settings.notifyEmail}, which you verified. To use another address, verify it on the Updates tab.`
+    : "To get updates by email, verify your address on the Updates tab first, then choose Email here.";
+}
+
 export const WEEKDAY_CHOICES: readonly { value: Weekday; label: string }[] = [
   { value: "mon", label: "Mon" },
   { value: "tue", label: "Tue" },
