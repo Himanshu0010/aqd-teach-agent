@@ -5,7 +5,7 @@ import assert from "node:assert/strict";
 import { createRequire } from "node:module";
 import test from "node:test";
 import { captureLogs } from "../lib/log";
-import { installSignalConsoleFilter, SIGNAL_SESSION_PREFIXES, signalSessionPrefix } from "../lib/whatsapp/console-filter";
+import { installSignalConsoleFilter, SIGNAL_DECRYPT_FAILURE_PREFIXES, SIGNAL_SESSION_PREFIXES, signalSessionPrefix } from "../lib/whatsapp/console-filter";
 import { baileysLogger } from "../lib/whatsapp/transport";
 
 /** A console whose every call is recorded, as the real one would print it. */
@@ -74,7 +74,7 @@ test("every other console line passes through unchanged, the bot's own and other
   ]);
 });
 
-test("each dropped line is counted in a debug event that names the message only, never what followed it", () => {
+test("each dropped line is counted in an event that names the message only, never what followed it", () => {
   const { target } = recordingConsole();
   const capture = captureLogs({ level: "debug" });
   capture.run(() => {
@@ -86,14 +86,11 @@ test("each dropped line is counted in a debug event that names the message only,
       uninstall();
     }
   });
-  const dropped = capture.named("whatsapp.signal_console_dropped");
-  assert.deepEqual(
-    dropped.map(({ severity, signalEvent, method, dropped: count }) => ({ severity, signalEvent, method, count })),
-    [
-      { severity: "DEBUG", signalEvent: "closing_session", method: "info", count: 1 },
-      { severity: "DEBUG", signalEvent: "session_error", method: "error", count: 2 },
-    ],
-  );
+  const shape = ({ severity, event, signalEvent, method, dropped: count }: Record<string, unknown>) => ({ severity, event, signalEvent, method, count });
+  assert.deepEqual(capture.records.map(shape), [
+    { severity: "DEBUG", event: "whatsapp.signal_console_dropped", signalEvent: "closing_session", method: "info", count: 1 },
+    { severity: "WARNING", event: "whatsapp.signal_decrypt_failed", signalEvent: "session_error", method: "error", count: 2 },
+  ]);
   assert.ok(!capture.lines.join("\n").includes(KEY), "no key reaches the log");
   // At the default level the count is not written at all.
   const quiet = captureLogs({ level: "info" });
@@ -106,6 +103,41 @@ test("each dropped line is counted in a debug event that names the message only,
     }
   });
   assert.deepEqual(quiet.lines, []);
+});
+
+test("a decrypt failure is a warning at the default level, its text dropped; session bookkeeping stays at debug", () => {
+  // Baileys' own "failed to decrypt message" goes to its silent logger and the transport ignores the undecryptable stub at debug, so
+  // libsignal's decrypt-failure lines are the only sign that an owner's message could not be read. Their text is still dropped.
+  const { printed, target } = recordingConsole();
+  const capture = captureLogs({ level: "info" });
+  capture.run(() => {
+    const uninstall = installSignalConsoleFilter(target);
+    try {
+      target.info("Closing session:", sessionEntry);
+      target.warn("Decrypted message with closed session.");
+      target.error("Failed to decrypt message with any known session...");
+      target.error(`Session error:Error: Bad MAC ${KEY}`, `Error: Bad MAC\n    at ${KEY}`);
+      target.error(`Session error:MessageCounterError: Key used already or never filled ${KEY}`, `stack ${KEY}`);
+      target.info("Opening session:", sessionEntry);
+    } finally {
+      uninstall();
+    }
+  });
+  assert.deepEqual(printed, [], "nothing of a session reaches the console");
+  assert.deepEqual(
+    capture.records.map(({ severity, event, signalEvent, method, dropped }) => ({ severity, event, signalEvent, method, dropped })),
+    [
+      { severity: "WARNING", event: "whatsapp.signal_decrypt_failed", signalEvent: "failed_to_decrypt_message_with_any_known_session", method: "error", dropped: 3 },
+      { severity: "WARNING", event: "whatsapp.signal_decrypt_failed", signalEvent: "session_error", method: "error", dropped: 4 },
+      { severity: "WARNING", event: "whatsapp.signal_decrypt_failed", signalEvent: "session_error", method: "error", dropped: 5 },
+    ],
+    "only the decrypt failures are written at the default level",
+  );
+  for (const record of capture.records) assert.deepEqual(Object.keys(record).filter((key) => !["ts", "severity", "service", "event"].includes(key)).sort(), ["dropped", "method", "signalEvent"]);
+  const written = capture.lines.join("\n");
+  for (const secret of [KEY, "Bad MAC", "Key used already", "stack"]) assert.ok(!written.includes(secret), secret);
+  assert.deepEqual([...SIGNAL_DECRYPT_FAILURE_PREFIXES], ["Failed to decrypt message with any known session", "Session error"]);
+  for (const prefix of SIGNAL_DECRYPT_FAILURE_PREFIXES) assert.ok((SIGNAL_SESSION_PREFIXES as readonly string[]).includes(prefix), prefix);
 });
 
 test("installing twice keeps one filter, and uninstalling gives the console back as it was", () => {
@@ -151,6 +183,47 @@ test("the real libsignal's session lines never reach the console once the filter
       uninstall();
     }
     assert.deepEqual(printed, [["the bot's own warning"]]);
+  } finally {
+    Object.assign(console, saved);
+  }
+});
+
+test("the real libsignal's failure to decrypt a message leaves a warning at the default level, and none of its text", async () => {
+  const baileys = createRequire(import.meta.url).resolve("@whiskeysockets/baileys");
+  const { SessionCipher, ProtocolAddress, SessionRecord } = createRequire(baileys)("libsignal") as {
+    SessionCipher: new (storage: unknown, address: unknown) => { decryptWithSessions(data: Buffer, sessions: unknown[]): Promise<unknown> };
+    ProtocolAddress: new (id: string, deviceId: number) => unknown;
+    SessionRecord: { createEntry(): unknown };
+  };
+  const cipher = new SessionCipher({}, new ProtocolAddress("12025550100", 1));
+  // A WhisperMessage that no known session decrypts, as on a Bad MAC.
+  const undecryptable = () => cipher.decryptWithSessions(Buffer.from([0x33, 0x0a, 0x01, 0x00, 1, 2, 3, 4, 5, 6, 7, 8]), [SessionRecord.createEntry()]);
+  const printed: unknown[][] = [];
+  const saved = { log: console.log, info: console.info, warn: console.warn, error: console.error, debug: console.debug };
+  for (const method of Object.keys(saved) as (keyof typeof saved)[]) console[method] = (...args: unknown[]) => void printed.push(args);
+  try {
+    // Without the filter libsignal prints the failure, with the error and its stack.
+    await assert.rejects(undecryptable(), /No matching sessions found for message/);
+    assert.ok(printed.some(([first]) => typeof first === "string" && first.startsWith("Failed to decrypt message with any known session")), JSON.stringify(printed));
+    printed.length = 0;
+    const capture = captureLogs({ level: "info" });
+    await capture.run(async () => {
+      const uninstall = installSignalConsoleFilter(console);
+      try {
+        await assert.rejects(undecryptable(), /No matching sessions found for message/);
+      } finally {
+        uninstall();
+      }
+    });
+    assert.deepEqual(printed, [], "none of libsignal's text is printed");
+    assert.deepEqual(
+      capture.named("whatsapp.signal_decrypt_failed").map(({ severity, signalEvent }) => ({ severity, signalEvent })),
+      [
+        { severity: "WARNING", signalEvent: "failed_to_decrypt_message_with_any_known_session" },
+        { severity: "WARNING", signalEvent: "session_error" },
+      ],
+    );
+    assert.ok(!capture.lines.join("\n").includes("session_cipher.js"), "no stack reaches the log");
   } finally {
     Object.assign(console, saved);
   }

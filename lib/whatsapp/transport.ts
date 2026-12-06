@@ -28,7 +28,8 @@ import type { IncomingMessage, MessageTarget, WhatsAppMessenger } from "./contra
 // `whatsapp.connected`, `whatsapp.disconnected` (with Baileys' status code and what happens next), `whatsapp.reconnect_scheduled`
 // (attempt n, delay), `whatsapp.logged_out` and `whatsapp.rejected` (both stop the process), and `whatsapp.message_ignored` (at debug:
 // a message that is not a private text, by its content type only). libsignal, under Baileys, writes to the console itself; the process
-// drops its session lines before they print (lib/whatsapp/console-filter.ts, installed by scripts/whatsapp.ts).
+// drops its session lines before they print (lib/whatsapp/console-filter.ts, installed by scripts/whatsapp.ts), and logs its decrypt
+// failures there as the `whatsapp.signal_decrypt_failed` warning, since a message that could not be decrypted is ignored here at debug.
 export const baileysLogger = pino({ level: "silent" });
 const logger = baileysLogger;
 const MAX_MESSAGE_LENGTH = 4_096;
