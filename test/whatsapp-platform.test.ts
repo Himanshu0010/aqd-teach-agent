@@ -54,7 +54,7 @@ await provisionTestUsers([first, second]);
 await assignOwner("teaching", browserSkill, (await findUserByPhone(first))!.id);
 await saveTask(browserSkill, task);
 
-const INVOICE_STATUS = "Shadow mode (it logs what it would do and sends nothing), version 1. Last 24 hours: 1 forward, 0 review, 2 skip.";
+const INVOICE_STATUS = "Shadow mode (it logs what it would do and sends nothing), version 1. Last 24 hours: would have forwarded 1, flagged 0 for review and skipped 2 (shadow mode, nothing sent).";
 
 // ---------------------------------------------------------------------------------------------------------------
 // Helpers
@@ -242,7 +242,7 @@ test("a phone with email skills sees them in listSkills beside its browser skill
 
     const others = (await rpc({ op: "listSkills", phone: second })).result;
     assert.deepEqual(others, [
-      { id: theirSkill.skill.id, title: "Second person skill", goal: "Route invoices to Finance.", kind: "email", status: "Live, version 1. Last 24 hours: no mail decided." },
+      { id: theirSkill.skill.id, title: "Second person skill", goal: "Route invoices to Finance.", kind: "email", status: "Live (it handles mail on its own), version 1. Last 24 hours: no mail decided." },
     ]);
     assert.ok(!JSON.stringify(others).includes(invoices.skill.id));
     assert.ok(!JSON.stringify(list).includes(theirSkill.skill.id));
@@ -296,7 +296,7 @@ test("choosing an email skill replies with its status and dashboard link and sta
       text: [
         "*Invoice triage* is an email skill.",
         INVOICE_STATUS,
-        "It handles mail on its own. Setup, approval, starting and pausing happen in the dashboard, not over WhatsApp.",
+        "Setup, approval, starting and pausing happen in the dashboard, not over WhatsApp.",
         `Open it here: ${url}`,
       ].join("\n"),
     });
@@ -313,7 +313,32 @@ test("an email skill status without a secure public URL still points at the dash
       assert.match(result.text, /Paused \(it is not handling mail\), version 1\. Last 24 hours: no mail decided\./);
       assert.match(result.text, /Open the Teach Agent dashboard to manage it\.$/);
       assert.doesNotMatch(result.text, /https?:/);
+      assert.doesNotMatch(result.text, /handles mail on its own/, "a paused skill is never said to handle mail");
     });
+  });
+});
+
+test("an email skill's status reply words its mode and its day for paused, shadow and live alike, and a shadow count never reads as done", { skip }, async () => {
+  await withPlatform(async (pool, { mine }) => {
+    // The live finding: "What did my invoice skill do today?" about a skill paused after a day in shadow mode.
+    const shadowDay = [{ action: "forward" as const, ago: "3 hours" }, { action: "forward" as const, ago: "2 hours" }, { action: "review" as const, ago: "1 hour" }];
+    const paused = await seedEmailSkill(pool, mine, { title: "Invoice triage", mode: "paused", decisions: shadowDay });
+    const shadow = await seedEmailSkill(pool, mine, { title: "Shadow triage", mode: "shadow", decisions: shadowDay });
+    const live = await seedEmailSkill(pool, mine, { title: "Live triage", mode: "live", decisions: [{ action: "forward", mode: "live" }, { action: "review", mode: "live" }] });
+    const would = "would have forwarded 2, flagged 1 for review and skipped 0 (shadow mode, nothing sent)";
+    const cases = [
+      [paused, `*Invoice triage* is an email skill.\nPaused (it is not handling mail), version 1. Last 24 hours, before it was paused: ${would}.`],
+      [shadow, `*Shadow triage* is an email skill.\nShadow mode (it logs what it would do and sends nothing), version 1. Last 24 hours: ${would}.`],
+      [live, "*Live triage* is an email skill.\nLive (it handles mail on its own), version 1. Last 24 hours: 1 forwarded, 1 flagged for review, 0 skipped."],
+    ] as const;
+    for (const [seed, status] of cases) {
+      startsSkill(seed.skill.id);
+      const { result } = await respond(first, "What did my invoice skill do today?");
+      assert.deepEqual(result, {
+        kind: "reply",
+        text: `${status}\nSetup, approval, starting and pausing happen in the dashboard, not over WhatsApp.\nOpen it here: https://example.com/?skill=${seed.skill.id}`,
+      });
+    }
   });
 });
 
@@ -331,7 +356,7 @@ test("selectSkill returns an email skill's status as the reply and never its id"
     const url = `https://example.com/?skill=${invoices.skill.id}`;
     const expected = {
       inputs: {},
-      clarification: ["*Invoice triage* is an email skill.", INVOICE_STATUS, "It handles mail on its own. Setup, approval, starting and pausing happen in the dashboard, not over WhatsApp.", `Open it here: ${url}`].join("\n"),
+      clarification: ["*Invoice triage* is an email skill.", INVOICE_STATUS, "Setup, approval, starting and pausing happen in the dashboard, not over WhatsApp.", `Open it here: ${url}`].join("\n"),
     };
 
     modelAnswers("select_saved_skill", () => ({ skillId: invoices.skill.id, values: [{ name: "subject", value: "ignored" }], clarification: "" }));
@@ -391,7 +416,7 @@ test("an email skill can never be started, approved, answered, revised, or stopp
     // Starting it is refused with an explanation, not a browser run, and not as "not found".
     const start = await rpc({ op: "startRun", phone: first, skillId: id, inputs: {}, requestId: "email-start" });
     assert.equal(start.status, 400);
-    assert.equal(start.error, "That is an email skill. It handles mail on its own, and I can only report its status. Open the Teach Agent dashboard to change it.");
+    assert.equal(start.error, "That is an email skill. It is started and paused in the Teach Agent dashboard, never over WhatsApp, and I can only report its status here.");
 
     // Its id is not a run: no control reaches anything.
     for (const control of [

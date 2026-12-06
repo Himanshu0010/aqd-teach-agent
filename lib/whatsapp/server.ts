@@ -364,7 +364,7 @@ export const whatsappServer: WhatsAppBackend = {
     if (!detail) {
       // Only the sender's own email skills are recognised, so another account's id is "not found" like any unknown id.
       if ((await emailSkills(phone)).some(({ id }) => id === skillId)) {
-        throw new WhatsAppBackendError(400, "That is an email skill. It handles mail on its own, and I can only report its status. Open the Teach Agent dashboard to change it.");
+        throw new WhatsAppBackendError(400, "That is an email skill. It is started and paused in the Teach Agent dashboard, never over WhatsApp, and I can only report its status here.");
       }
       throw new WhatsAppBackendError(404, "I could not find that skill in your account.");
     }

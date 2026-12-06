@@ -20,8 +20,11 @@ export type EmailSkillSummary = {
   mode: ActivationMode | null;
   /** The approved version the activation runs, or null when the skill has never been activated. */
   versionNumber: number | null;
-  /** Decisions made for this skill in the last 24 hours, in any mode. */
-  last24h: DecisionCounts;
+  /**
+   * Decisions made for this skill in the last 24 hours, split by the mode each was made in: what it did while live, and what it only
+   * logged that it would have done while in shadow mode. A skill moved between the two within the day has both.
+   */
+  last24h: { live: DecisionCounts; shadow: DecisionCounts };
   /** Where the owner opens this skill, or undefined when no secure public URL is configured. */
   dashboardUrl: string | undefined;
 };
@@ -75,23 +78,31 @@ type SummaryRow = {
   authoring_state: AuthoringState;
   mode: ActivationMode | null;
   version_number: number | null;
-  forward: number;
-  review: number;
-  skip: number;
+  live_forward: number;
+  live_review: number;
+  live_skip: number;
+  shadow_forward: number;
+  shadow_review: number;
+  shadow_skip: number;
 };
 
 // One statement for the whole catalog. The counts come from a lateral subquery per skill, so a skill with no activation
-// or no decisions still appears (with zeros), and every table is joined on agent_id as well as its own key.
+// or no decisions still appears (with zeros), and every table is joined on agent_id as well as its own key. A decision counts
+// by the mode it was made in, not the skill's mode now: anything not made live only logged what it would have done.
 const SUMMARIES_SQL = `
 select s.id, s.title, s.goal, s.authoring_state, a.mode, v.version as version_number,
-       coalesce(c.forward, 0) as forward, coalesce(c.review, 0) as review, coalesce(c.skip, 0) as skip
+       coalesce(c.live_forward, 0) as live_forward, coalesce(c.live_review, 0) as live_review, coalesce(c.live_skip, 0) as live_skip,
+       coalesce(c.shadow_forward, 0) as shadow_forward, coalesce(c.shadow_review, 0) as shadow_review, coalesce(c.shadow_skip, 0) as shadow_skip
 from skills s
 left join activations a on a.skill_id = s.id and a.agent_id = s.agent_id
 left join skill_versions v on v.id = a.version_id and v.skill_id = s.id and v.agent_id = s.agent_id
 left join lateral (
-  select count(*) filter (where d.action = 'forward')::int as forward,
-         count(*) filter (where d.action = 'review')::int as review,
-         count(*) filter (where d.action = 'skip')::int as skip
+  select count(*) filter (where d.mode = 'live' and d.action = 'forward')::int as live_forward,
+         count(*) filter (where d.mode = 'live' and d.action = 'review')::int as live_review,
+         count(*) filter (where d.mode = 'live' and d.action = 'skip')::int as live_skip,
+         count(*) filter (where d.mode <> 'live' and d.action = 'forward')::int as shadow_forward,
+         count(*) filter (where d.mode <> 'live' and d.action = 'review')::int as shadow_review,
+         count(*) filter (where d.mode <> 'live' and d.action = 'skip')::int as shadow_skip
   from decisions d
   where d.agent_id = s.agent_id and d.skill_id = s.id and d.created_at >= now() - interval '24 hours'
 ) c on true
@@ -113,7 +124,10 @@ export async function emailSkillSummaries(agentId: string, db?: Queryable): Prom
     authoringState: row.authoring_state,
     mode: row.mode,
     versionNumber: row.version_number,
-    last24h: { forward: row.forward, review: row.review, skip: row.skip },
+    last24h: {
+      live: { forward: row.live_forward, review: row.live_review, skip: row.live_skip },
+      shadow: { forward: row.shadow_forward, review: row.shadow_review, skip: row.shadow_skip },
+    },
     dashboardUrl: dashboardUrl(row.id),
   }));
 }
@@ -127,10 +141,11 @@ export async function emailSkillsForPhone(phone: string, db?: Queryable): Promis
   return agent ? emailSkillSummaries(agent.id, db) : [];
 }
 
+// Each mode says in its own words whether the skill handles mail, so the reply around the status never has to (and never contradicts it).
 const MODE_TEXT: Record<ActivationMode, string> = {
   paused: "Paused (it is not handling mail)",
   shadow: "Shadow mode (it logs what it would do and sends nothing)",
-  live: "Live",
+  live: "Live (it handles mail on its own)",
 };
 
 const SETUP_TEXT: Record<AuthoringState, string> = {
@@ -141,18 +156,27 @@ const SETUP_TEXT: Record<AuthoringState, string> = {
   approved: "Approved, not started",
 };
 
-function counts({ forward, review, skip }: DecisionCounts): string {
-  if (forward + review + skip === 0) return "no mail decided";
-  return `${forward} forward, ${review} review, ${skip} skip`;
+const decided = ({ forward, review, skip }: DecisionCounts) => forward + review + skip > 0;
+
+/**
+ * The day's decisions: what was done live, and what shadow mode only logged that it would have done, worded so that a shadow
+ * decision never reads as done. A paused skill decides nothing, so whatever it decided in the day was before the pause.
+ */
+function lastDay({ live, shadow }: EmailSkillSummary["last24h"], mode: ActivationMode): string {
+  const parts: string[] = [];
+  if (decided(live)) parts.push(`${live.forward} forwarded, ${live.review} flagged for review, ${live.skip} skipped`);
+  if (decided(shadow)) parts.push(`would have forwarded ${shadow.forward}, flagged ${shadow.review} for review and skipped ${shadow.skip} (shadow mode, nothing sent)`);
+  if (parts.length === 0) return "Last 24 hours: no mail decided.";
+  return `Last 24 hours${mode === "paused" ? ", before it was paused" : ""}: ${parts.join("; ")}.`;
 }
 
 /**
- * The one-line status WhatsApp shows for an email skill, for example
- * "Live, version 2. Last 24 hours: 3 forward, 1 review, 8 skip." Built from the stored state only, never from model text.
+ * The one-line status WhatsApp shows for an email skill, for example "Live (it handles mail on its own), version 2. Last 24 hours:
+ * 3 forwarded, 1 flagged for review, 8 skipped." Built from the stored state only, never from model text.
  */
 export function emailSkillStatus(skill: Pick<EmailSkillSummary, "authoringState" | "mode" | "versionNumber" | "last24h">): string {
   if (skill.mode === null) return `${SETUP_TEXT[skill.authoringState]}.`;
   const version = skill.versionNumber === null ? "" : `, version ${skill.versionNumber}`;
   const revision = skill.authoringState === "approved" ? "" : " A newer revision is waiting in the dashboard.";
-  return `${MODE_TEXT[skill.mode]}${version}. Last 24 hours: ${counts(skill.last24h)}.${revision}`;
+  return `${MODE_TEXT[skill.mode]}${version}. ${lastDay(skill.last24h, skill.mode)}${revision}`;
 }
