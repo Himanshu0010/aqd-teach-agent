@@ -83,6 +83,21 @@ test("a quiet route's success is debug, its failure is not; a 5xx is an error; a
   assert.ok(!logs.lines.join("\n").includes("CANARY-ROW"), "a thrown error's message is not logged");
 });
 
+test("a route may name its own pattern (the path is then left out) and set its line's level, but never below error for a 5xx", async () => {
+  const logs = captureLogs({ level: "debug" });
+  const looked = "lookup-CANARY-1234";
+  await logs.run(async () => {
+    await withRequestLog(new Request(`http://localhost:4310/api/ops/trace/${looked}`), (note) => (note.level("warn"), new Response(null, { status: 401 })), { route: "/api/ops/trace/[id]" });
+    await withRequestLog(new Request("http://localhost:4310/api/ops/status"), (note) => (note.level("debug"), new Response(null, { status: 404 })), { route: "/api/ops/status" });
+    await withRequestLog(new Request("http://localhost:4310/api/ops/status"), (note) => (note.level("debug"), new Response(null, { status: 503 })), { route: "/api/ops/status" });
+  });
+  assert.deepEqual(
+    logs.records.map((record) => [record.severity, record.route, record.path, record.status]),
+    [["WARNING", "/api/ops/trace/[id]", undefined, 401], ["DEBUG", "/api/ops/status", undefined, 404], ["ERROR", "/api/ops/status", undefined, 503]],
+  );
+  assert.ok(!logs.lines.join("\n").includes(looked), "the id in the path is never logged");
+});
+
 test("a response whose headers cannot change still names the trace, and a request inside a logged request adds notes, not a line", async () => {
   const logs = captureLogs();
   const redirect = await logs.run(() =>

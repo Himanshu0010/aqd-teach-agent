@@ -21,6 +21,9 @@ const ORIGIN = "https://agent.example.com";
 
 type Reply = { status: number; headers: Headers; body: any; text: string };
 
+/** The `x-aqd-trace-id` of every answer, in order. */
+const traces: (string | null)[] = [];
+
 async function call(route: "status" | "trace" | "agent", options: { id?: string; authorization?: string | null } = {}): Promise<Reply> {
   const headers = new Headers();
   const authorization = options.authorization === undefined ? `Bearer ${TOKEN}` : options.authorization;
@@ -31,22 +34,29 @@ async function call(route: "status" | "trace" | "agent", options: { id?: string;
   const context = { params: Promise.resolve({ id }) };
   const response = route === "status" ? await status.GET(request) : route === "trace" ? await trace.GET(request, context as never) : await agents.GET(request, context as never);
   const text = await response.text();
+  traces.push(response.headers.get("x-aqd-trace-id"));
   return { status: response.status, headers: response.headers, body: JSON.parse(text), text };
 }
 
 test("the ops routes are off (404) without AQD_OPS_TOKEN or with one shorter than 32 characters, whatever the request carries", { skip }, async () => {
   await withTestSchema(async (pool) => {
+    const capture = captureLogs({ level: "debug" });
     for (const token of [undefined, "", "x".repeat(31)]) {
-      await withAppEnv(pool, { AQD_OPS_TOKEN: token }, async () => {
-        for (const route of ["status", "trace", "agent"] as const) {
-          for (const authorization of [null, `Bearer ${token ?? ""}`, `Bearer ${TOKEN}`]) {
-            const reply = await call(route, { authorization });
-            assert.equal(reply.status, 404, `${route} with token ${JSON.stringify(token)}`);
-            assert.deepEqual(reply.body, { error: "not_found" });
+      await withAppEnv(pool, { AQD_OPS_TOKEN: token }, () =>
+        capture.run(async () => {
+          for (const route of ["status", "trace", "agent"] as const) {
+            for (const authorization of [null, `Bearer ${token ?? ""}`, `Bearer ${TOKEN}`]) {
+              const reply = await call(route, { authorization });
+              assert.equal(reply.status, 404, `${route} with token ${JSON.stringify(token)}`);
+              assert.deepEqual(reply.body, { error: "not_found" });
+            }
           }
-        }
-      });
+        }),
+      );
     }
+    const requests = capture.named("http.request");
+    assert.equal(requests.length, 27);
+    assert.ok(requests.every((record) => record.severity === "DEBUG" && record.enabled === false), "a scanner probing a disabled route is never more than a debug line");
   });
 });
 
@@ -55,6 +65,7 @@ test("with AQD_OPS_TOKEN set, a missing or wrong bearer token is 401, the right 
     const seed = await seedLiveSkill(pool);
     const story = await seedMailStory(pool, seed, { traceId: newTraceId(), base: new Date(Date.now() - 60_000) });
     await withAppEnv(pool, { AQD_OPS_TOKEN: TOKEN }, async () => {
+      traces.length = 0;
       const capture = captureLogs({ level: "debug" });
       await capture.run(async () => {
         for (const authorization of [null, "", "Bearer", `Bearer ${TOKEN}x`, `Bearer ${TOKEN.slice(0, -1)}`, `bearer ${TOKEN}`, TOKEN, `Basic ${TOKEN}`]) {
@@ -83,14 +94,19 @@ test("with AQD_OPS_TOKEN set, a missing or wrong bearer token is 401, the right 
         assert.equal((await call("agent", { id: seed.agent.ownerId })).body.id, seed.agent.id);
         assert.deepEqual(await call("agent", { id: randomUUID() }).then((reply) => [reply.status, reply.body]), [404, { error: "nothing_found" }]);
       });
-      const requests = capture.named("ops.request");
+      // Logged like every other app route (lib/http-log.ts), by the route pattern and never the path.
+      const requests = capture.named("http.request");
       assert.equal(requests.length, 15);
       assert.deepEqual(requests.slice(0, 8).map((record) => [record.severity, record.route, record.status]), Array.from({ length: 8 }, () => ["WARNING", "/api/ops/status", 401]));
-      assert.deepEqual(requests.slice(8, 10).map((record) => [record.route, record.status]), [["/api/ops/status", 200], ["/api/ops/trace/[id]", 200]]);
+      assert.deepEqual(requests.slice(8, 10).map((record) => [record.severity, record.route, record.status]), [["INFO", "/api/ops/status", 200], ["INFO", "/api/ops/trace/[id]", 200]]);
       for (const record of requests) {
+        assert.equal(record.method, "GET");
         assert.equal(typeof record.durationMs, "number");
+        assert.equal(record.path, undefined, "the path holds the id that was looked up");
         assert.match(String(record.traceId), /^[0-9a-f]{32}$/, "each call runs under a trace of its own");
       }
+      assert.equal(new Set(requests.map((record) => record.traceId)).size, 15);
+      assert.deepEqual(traces, requests.map((record) => record.traceId), "each answer names its trace in x-aqd-trace-id");
       const everything = capture.lines.join("\n");
       assert.ok(!everything.includes(TOKEN.slice(4, 20)), "the token is never logged");
       assert.ok(!/authorization/i.test(everything), "nor the Authorization header");

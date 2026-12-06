@@ -9,20 +9,30 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { errorFields, log, newTraceId, TRACE_HEADER, traceIdFromHeaders, withLogContext, type LogFields } from "./log";
 
+/** The levels a route may ask for its line; a 5xx is always an error. */
+export type RequestLogLevel = "debug" | "info" | "warn";
+
 /**
  * Adds fields to the request's `http.request` line (an agent id once the session is resolved, an outcome code). `note.quiet()` logs a
  * successful answer at debug: for a poll that found nothing (the WhatsApp bot's notice poll every 30 s), which is not worth a line.
+ * `note.level(level)` sets the line's level whatever the status below 500: debug for an answer only a scanner gets (an ops route that
+ * is switched off), warn for one an operator should see (a wrong ops token).
  */
-export type RequestNote = ((fields: LogFields) => void) & { quiet(): void };
+export type RequestNote = ((fields: LogFields) => void) & { quiet(): void; level(level: RequestLogLevel): void };
 
 export type RequestLogOptions = {
   /** `new` (the default) always starts a new trace; `header` adopts a valid `x-aqd-trace-id`, for calls from our own processes. */
   trace?: "new" | "header";
   /** A route a monitor polls (health): a successful answer is logged at debug, so an idle deployment does not log every poll. */
   quiet?: boolean;
+  /**
+   * The route's own pattern (`/api/ops/trace/[id]`). The line then carries it as `route` and leaves the path out: for a route whose
+   * path is what the caller looked up (the ops routes promise never to log the id they were asked about).
+   */
+  route?: string;
 };
 
-type RequestState = { fields: LogFields; quiet: boolean };
+type RequestState = { fields: LogFields; quiet: boolean; level?: RequestLogLevel };
 
 function noteFor(state: RequestState): RequestNote {
   const note = (fields: LogFields) => {
@@ -31,6 +41,9 @@ function noteFor(state: RequestState): RequestNote {
   return Object.assign(note, {
     quiet: () => {
       state.quiet = true;
+    },
+    level: (level: RequestLogLevel) => {
+      state.level = level;
     },
   });
 }
@@ -84,8 +97,9 @@ export async function withRequestLog(req: Request, handler: (note: RequestNote) 
   const state: RequestState = { fields: {}, quiet: options.quiet === true };
   const note = noteFor(state);
   const started = performance.now();
-  const path = pathOf(req);
-  const base = () => ({ method: req.method, route: routeTemplate(path), path, ...state.fields, durationMs: Math.round(performance.now() - started) });
+  const path = options.route === undefined ? pathOf(req) : null;
+  const where = path === null ? { route: options.route!.slice(0, 200) } : { route: routeTemplate(path), path };
+  const base = () => ({ method: req.method, ...where, ...state.fields, durationMs: Math.round(performance.now() - started) });
 
   return withLogContext({ traceId }, () =>
     requests.run(state, async () => {
@@ -98,6 +112,7 @@ export async function withRequestLog(req: Request, handler: (note: RequestNote) 
       }
       const fields = { ...base(), status: response.status };
       if (response.status >= 500) log.error("http.request", fields);
+      else if (state.level !== undefined) log[state.level]("http.request", fields);
       else if (state.quiet && response.status < 400) log.debug("http.request", fields);
       else log.info("http.request", fields);
       return withTraceHeader(response, traceId);

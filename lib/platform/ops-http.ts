@@ -5,11 +5,14 @@
 // - `Authorization: Bearer <token>`, compared in constant time after hashing both sides (so neither the length nor a prefix of the token can
 //   be learned from timing). A missing or wrong token is 401.
 // - Read-only, metadata only: the bodies are lib/platform/ops.ts results passed through `redactOpsOutput`, the log redaction.
-// - Each call is logged as `ops.request` (route, status, durationMs; never the token or the Authorization header) under a new trace. A call
-//   while the routes are off is logged at debug level only, so a scanner probing a disabled endpoint does not fill the log.
+// - Each call is logged like every other app route, as one `http.request` line from `withRequestLog` (lib/http-log.ts) under a new trace
+//   that the answer names in `x-aqd-trace-id`, but by its route pattern only: the path, which holds the id that was looked up, is left
+//   out, and so are the token and the Authorization header. A call while the routes are off is logged at debug level only, so a scanner
+//   probing a disabled endpoint does not fill the log; a wrong token is a warning.
 import { createHash, timingSafeEqual } from "node:crypto";
 import type pg from "pg";
-import { log, newTraceId, withLogContext } from "../log";
+import { withRequestLog } from "../http-log";
+import { errorFields, log } from "../log";
 import { opsToken } from "./config";
 import { getPlatformPool, isPlatformConfigured } from "./db";
 import { redactOpsOutput } from "./ops";
@@ -32,23 +35,30 @@ export type OpsRead = (db: pg.Pool) => Promise<unknown | null>;
 
 /** Runs one ops route: 404 while off, 401 without the token, 503 without a platform database, then the reader's view (or 404 for null). */
 export function opsRoute(req: Request, route: string, read: OpsRead): Promise<Response> {
-  return withLogContext({ traceId: newTraceId() }, async () => {
-    const started = Date.now();
-    const done = (response: Response, level: "debug" | "info" | "warn" | "error" = "info", fields: Record<string, unknown> = {}): Response => {
-      log[level]("ops.request", { route, method: req.method, status: response.status, durationMs: Date.now() - started, ...fields });
-      return response;
-    };
-    const token = opsToken();
-    if (token === undefined) return done(reply(404, { error: "not_found" }), "debug", { enabled: false });
-    if (!opsAuthorized(req, token)) return done(reply(401, { error: "unauthorized" }, { "www-authenticate": "Bearer" }), "warn");
-    if (!isPlatformConfigured()) return done(reply(503, { error: "not_configured" }), "warn");
-    try {
-      const view = await read(getPlatformPool());
-      if (view === null) return done(reply(404, { error: "nothing_found" }));
-      return done(reply(200, redactOpsOutput(view)));
-    } catch (error) {
-      log.error("ops.request_failed", { route, error });
-      return done(reply(500, { error: "failed" }), "error");
-    }
-  });
+  return withRequestLog(
+    req,
+    async (note) => {
+      const token = opsToken();
+      if (token === undefined) {
+        note({ enabled: false });
+        note.level("debug");
+        return reply(404, { error: "not_found" });
+      }
+      if (!opsAuthorized(req, token)) {
+        note.level("warn");
+        return reply(401, { error: "unauthorized" }, { "www-authenticate": "Bearer" });
+      }
+      if (!isPlatformConfigured()) return reply(503, { error: "not_configured" });
+      try {
+        const view = await read(getPlatformPool());
+        if (view === null) return reply(404, { error: "nothing_found" });
+        return reply(200, redactOpsOutput(view));
+      } catch (error) {
+        // The class and code only: a database error can quote the id it was given, and the id is never logged.
+        log.error("ops.request_failed", { route, ...errorFields(error) });
+        return reply(500, { error: "failed" });
+      }
+    },
+    { route },
+  );
 }
