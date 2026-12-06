@@ -77,7 +77,12 @@ status() {
   done
   for file in "$STATE_DIR/legacy-dropins"/*.conf; do
     [ -f "$file" ] || continue
-    echo "NOTE: the hand-deployed release's drop-ins are set aside in $STATE_DIR/legacy-dropins (a rollback to it puts them back)"
+    # A rollback reaches the hand-deployed release only while it is the previous release with its units recorded.
+    if [ -d "$STATE_DIR/units/legacy" ] && [ -d "$PREV_DIR" ] && [ ! -e "$PREV_DIR/.deployed-source" ] && [ ! -L "$PREV_DIR/.deployed-source" ]; then
+      echo "NOTE: the hand-deployed release's drop-ins are set aside in $STATE_DIR/legacy-dropins (a rollback to it puts them back)"
+    else
+      echo "NOTE: the hand-deployed release's drop-ins in $STATE_DIR/legacy-dropins are kept for reference only: that release can no longer be rolled back to, so nothing puts them back (the next deploy moves them to legacy-dropins.retired-<time>)"
+    fi
     break
   done
   missing=""

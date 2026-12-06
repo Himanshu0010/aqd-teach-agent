@@ -139,8 +139,11 @@ test("install.sh never removes, moves or chowns the data dir, the runs dir or th
   for (const script of ["install.sh", "remote-ops.sh"]) {
     for (const line of commandLines(`deploy/vm/${script}`)) {
       if (!destructive.test(line)) continue;
+      // $LEGACY_DROPINS is install.sh's own directory under $STATE_DIR (the drop-ins it set aside, which it moves to a
+      // dated one once the hand-deployed release is gone), not one of the hand deploy's env files that $LEGACY_ guards.
+      const checked = line.replaceAll(/\$LEGACY_DROPINS\b/g, "$STATE_DIR/legacy-dropins");
       for (const guarded of protectedPaths) {
-        assert.ok(!line.includes(guarded), `${script}: a destructive command touches ${guarded}: ${line}`);
+        assert.ok(!checked.includes(guarded), `${script}: a destructive command touches ${guarded}: ${line}`);
       }
     }
   }

@@ -300,13 +300,14 @@ exec ${REAL_MV} "$@"`);
     return files;
   }
 
-  /** Every drop-in installed or set aside, as path to text and mode. */
+  /** Every drop-in installed, set aside, or kept for reference once the hand-deployed release is gone, as path to text and mode. */
   dropIns(): Record<string, { text: string; mode: number }> {
     const found: Record<string, { text: string; mode: number }> = {};
     const unitDir = "etc/systemd/system";
     const dirs = [
       ...readdirSync(this.p(unitDir)).filter((name) => name.endsWith(".service.d")).map((name) => `${unitDir}/${name}`),
       ...(existsSync(this.p(LEGACY_DROPINS)) ? [LEGACY_DROPINS] : []),
+      ...this.retiredDropInDirs(),
     ];
     for (const dir of dirs) {
       for (const name of readdirSync(this.p(dir))) {
@@ -315,6 +316,22 @@ exec ${REAL_MV} "$@"`);
       }
     }
     return found;
+  }
+
+  /** The dated directories the set-aside drop-ins move to once the hand-deployed release cannot be rolled back to (F1). */
+  retiredDropInDirs(): string[] {
+    const state = "var/lib/aqd-teach-deploy";
+    if (!existsSync(this.p(state))) return [];
+    return readdirSync(this.p(state))
+      .filter((name) => /^legacy-dropins\.retired-\d{8}T\d{6}Z$/.test(name))
+      .map((name) => `${state}/${name}`);
+  }
+
+  /** The one directory of retired drop-ins. */
+  retiredDropIns(): string {
+    const dirs = this.retiredDropInDirs();
+    assert.equal(dirs.length, 1, `one dated directory of retired drop-ins: ${dirs.join(" ")}`);
+    return dirs[0]!;
   }
 
   /** What the last daemon-reload saw: each drop-in with its number of EnvironmentFile= lines. */
@@ -640,7 +657,7 @@ test("install.sh: a rollback to the hand-deployed release puts its drop-ins back
     const status = vm.remoteOps("main status");
     assert.match(status.output, /NOTE: \S+aqd-teach-whatsapp\.service\.d\/postgres\.conf overrides parts of aqd-teach-whatsapp\n/);
     assert.doesNotMatch(status.output, /whatsapp\.conf overrides/);
-    assert.match(status.output, /NOTE: the hand-deployed release's drop-ins are set aside in \S+legacy-dropins/);
+    assert.match(status.output, /NOTE: the hand-deployed release's drop-ins are set aside in \S+legacy-dropins \(a rollback to it puts them back\)/);
 
     const back = vm.rollback();
     assertOk(back, "rollback to the hand-deployed release");
@@ -665,11 +682,13 @@ test("install.sh: a rollback to the hand-deployed release puts its drop-ins back
     assert.deepEqual(vm.dropIns(), aside);
     for (const unit of ENV_UNITS) assert.deepEqual(vm.environmentFiles(unit), [UNIT_ENV_FILE], unit);
 
-    // Once they are aside, a deploy has nothing to do with them.
+    // Once they are aside, a deploy has nothing to do with them, except that this one removes the hand-deployed
+    // release for good, so the originals kept for a rollback to it move to a dated directory, for reference (F1).
     const c2 = vm.release();
     const run = vm.deploy(c2);
     assertOk(run, "deploy c2");
-    assert.deepEqual(vm.dropIns(), aside);
+    const kept = vm.retiredDropIns();
+    assert.deepEqual(vm.dropIns(), Object.fromEntries(Object.entries(aside).map(([relative, file]) => [relative.replace(`${LEGACY_DROPINS}/`, `${kept}/`), file])));
     assert.doesNotMatch(run.output, /moved \S+\.conf|rewrote \S+\.conf|WARNING: \S+\.conf/);
   });
 });
@@ -697,9 +716,11 @@ test("install.sh: drop-ins an earlier install left in place on a migrated VM are
     assert.equal(readFileSync(vm.p("etc/aqd-teach-agent.env"), "utf8"), envBefore);
     assert.equal(vm.envFile().get("AQD_PUBLIC_URL"), "https://app.example.test/");
     for (const unit of ENV_UNITS) assert.deepEqual(vm.environmentFiles(unit), [UNIT_ENV_FILE], unit);
+    // c2 also replaced the hand-deployed tree, so the originals are kept for reference rather than for a rollback (F1).
     const saved = vm.dropIns();
-    assert.deepEqual(saved[`${LEGACY_DROPINS}/aqd-teach-agent.whatsapp.conf`], originals[AGENT_DROPIN]);
-    assert.deepEqual(saved[`${LEGACY_DROPINS}/aqd-teach-whatsapp.postgres.conf`], originals[WHATSAPP_DROPIN]);
+    const kept = vm.retiredDropIns();
+    assert.deepEqual(saved[`${kept}/aqd-teach-agent.whatsapp.conf`], originals[AGENT_DROPIN]);
+    assert.deepEqual(saved[`${kept}/aqd-teach-whatsapp.postgres.conf`], originals[WHATSAPP_DROPIN]);
   });
 });
 
@@ -728,6 +749,8 @@ test("install.sh: a drop-in it cannot safely rewrite, or whose kept copy differs
     for (const [relative, text] of Object.entries(kept)) assert.equal(readFileSync(vm.p(relative), "utf8"), text, `${relative} is untouched`);
     assert.equal(readFileSync(vm.p(AGENT_DROPIN), "utf8"), originals[AGENT_DROPIN]!.text, "whatsapp.conf is left in place");
     assert.match(run.output, /WARNING: \S+reset\.conf names an env file of the hand deploy[^\n]*line continuation or an empty EnvironmentFile=[^\n]*left in place/);
+    // The hand-deployed release is the previous one here, so a rollback to it can still put a drop-in back.
+    assert.match(run.output, /WARNING: \S+reset\.conf [^\n]*Move it to \S+aqd-teach-whatsapp\.reset\.conf by hand \(a rollback to the hand-deployed release puts it back from there\)/);
     assert.match(run.output, /WARNING: \S+continued\.conf names an env file of the hand deploy[^\n]*left in place/);
     assert.match(run.output, /WARNING: \S+aqd-teach-agent\.service\.d\/whatsapp\.conf [^\n]*left in place because \S+aqd-teach-agent\.whatsapp\.conf, kept from before, differs/);
     assert.match(run.output, /NOTE: \S+operator\.conf overrides parts of aqd-teach-agent\.service/);
@@ -769,6 +792,78 @@ test("install.sh: a hand deploy's drop-in with Windows line endings or a byte or
     // A rollback to the hand-deployed release puts them back byte for byte, line endings and mark included.
     assertOk(vm.rollback(), "rollback");
     assert.deepEqual(vm.dropIns(), before);
+  });
+});
+
+test("install.sh: once a second deploy removes the hand-deployed release, the drop-ins set aside for it are kept for reference and nothing offers a rollback to it (F1)", () => {
+  withVm((vm) => {
+    const originals = vm.handDeployed();
+    const c1 = vm.release();
+    assertOk(vm.deploy(c1), "deploy c1");
+    // The live VM: deployed once by the install from before drop-ins were set aside, which left them in place.
+    for (const [relative, { text, mode }] of Object.entries(originals)) {
+      writeFileSync(vm.p(relative), text);
+      chmodSync(vm.p(relative), mode);
+    }
+    rmSync(vm.p(LEGACY_DROPINS), { recursive: true });
+
+    const c2 = vm.release();
+    const run = vm.deploy(c2);
+    assertOk(run, "deploy c2");
+    // This deploy removed the hand-deployed tree, and the prune its units: no rollback reaches that release any more.
+    assert.equal(vm.releaseIn("opt/aqd-teach-agent.prev"), c1);
+    assert.deepEqual(vm.recordedReleases(), [c1, c2].sort());
+    for (const unit of ENV_UNITS) assert.deepEqual(vm.environmentFiles(unit), [UNIT_ENV_FILE], unit);
+    // So what it set aside on the way is kept for reference, out of where a rollback to that release would look.
+    // Before the fix it stayed in legacy-dropins for good, and ops.sh status kept saying a rollback puts it back.
+    assert.ok(!existsSync(vm.p(LEGACY_DROPINS)), "nothing is left waiting for a rollback that cannot happen");
+    const kept = vm.retiredDropIns();
+    assert.deepEqual(readdirSync(vm.p(kept)).sort(), ["aqd-teach-agent.whatsapp.conf", "aqd-teach-whatsapp.postgres.conf"]);
+    const saved = vm.dropIns();
+    assert.deepEqual(saved[`${kept}/aqd-teach-agent.whatsapp.conf`], originals[AGENT_DROPIN]);
+    assert.deepEqual(saved[`${kept}/aqd-teach-whatsapp.postgres.conf`], originals[WHATSAPP_DROPIN]);
+    assert.match(run.output, /the hand-deployed release can no longer be rolled back to, so its drop-ins set aside in \S+legacy-dropins are kept for reference only, in \S+legacy-dropins\.retired-/);
+
+    // ops.sh status says nothing of a rollback to it, and two rollbacks only swap c1 and c2, leaving the kept copies be.
+    for (const step of ["status", "rollback to c1", "rollback to c2"]) {
+      if (step !== "status") assertOk(vm.rollback(), step);
+      assert.doesNotMatch(vm.remoteOps("main status").output, /legacy-dropins|rollback to it/, `status after ${step}`);
+    }
+    assert.equal(vm.releaseIn("opt/aqd-teach-agent"), c2);
+    assert.equal(vm.releaseIn("opt/aqd-teach-agent.prev"), c1);
+    assert.ok(!existsSync(vm.p(LEGACY_DROPINS)));
+    assert.equal(readdirSync(vm.p(kept)).length, 2);
+  });
+});
+
+test("install.sh: after a deploy that removed the hand-deployed release fails, neither ops.sh status nor a warning offers a rollback to it (F1)", () => {
+  withVm((vm) => {
+    vm.handDeployed();
+    const c1 = vm.release();
+    assertOk(vm.deploy(c1), "deploy c1");
+    const c2 = vm.release();
+    vm.flag("unhealthy", `${c2}\n`);
+    assert.equal(vm.deploy(c2).status, 1, "c2 is rolled back");
+    // c1 runs again with c2 in .prev: the hand-deployed tree went before the swap, though its units are still recorded
+    // (only a healthy deploy prunes) and its drop-ins still wait in legacy-dropins.
+    assert.equal(vm.releaseIn("opt/aqd-teach-agent"), c1);
+    assert.equal(vm.releaseIn("opt/aqd-teach-agent.prev"), c2);
+    assert.ok(existsSync(vm.p("var/lib/aqd-teach-deploy/units/legacy")));
+    const status = vm.remoteOps("main status").output;
+    assert.match(status, /NOTE: the hand-deployed release's drop-ins in \S+legacy-dropins are kept for reference only: that release can no longer be rolled back to/);
+    assert.doesNotMatch(status, /a rollback to it puts them back/);
+
+    // A drop-in it will not rewrite gets its warning without that rollback.
+    writeFileSync(vm.p("etc/systemd/system/aqd-teach-whatsapp.service.d/reset.conf"), `[Service]\nEnvironmentFile=\nEnvironmentFile=${vm.root}/etc/aqd-teach-whatsapp.env\n`);
+    vm.unflag("unhealthy");
+    const run = vm.deploy(vm.release());
+    assertOk(run, "deploy c3");
+    assert.match(run.output, /WARNING: \S+reset\.conf names an env file of the hand deploy[^\n]*Move it to \S+aqd-teach-whatsapp\.reset\.conf by hand, or take those lines out/);
+    assert.doesNotMatch(run.output, /puts it back from there/);
+    // That healthy deploy pruned the hand-deployed release's units and retired its drop-ins.
+    assert.ok(!existsSync(vm.p("var/lib/aqd-teach-deploy/units/legacy")));
+    assert.ok(!existsSync(vm.p(LEGACY_DROPINS)));
+    assert.doesNotMatch(vm.remoteOps("main status").output, /legacy-dropins/);
   });
 });
 

@@ -35,7 +35,8 @@ LEGACY_ENV_FILES="$LEGACY_APP_ENV $LEGACY_WHATSAPP_ENV $LEGACY_WHATSAPP_DB_ENV"
 STATE_DIR=/var/lib/aqd-teach-deploy
 ENV_MIGRATED=$STATE_DIR/env-migrated
 # The hand deploy's drop-ins that point a unit at those files, set aside while a release whose units read $ENV_FILE
-# runs, as <unit>.<drop-in name> (retire_legacy_dropins); a rollback to the hand-deployed release puts them back.
+# runs, as <unit>.<drop-in name> (retire_legacy_dropins); a rollback to the hand-deployed release puts them back. Once
+# that release is gone for good, prune_units moves them to $LEGACY_DROPINS.retired-<time>, kept for reference only.
 LEGACY_DROPINS=$STATE_DIR/legacy-dropins
 UNIT_DIR=/etc/systemd/system
 LOG=/var/log/aqd-teach-install.log
@@ -633,7 +634,9 @@ retire_legacy_dropins() {
       case $plan in move | rewrite | unsafe) ;; *) continue ;; esac
       saved=$LEGACY_DROPINS/$unit.${file##*/}
       if [ "$plan" = unsafe ]; then
-        warn "$file names an env file of the hand deploy, whose values then override $ENV_FILE, but it has a line continuation or an empty EnvironmentFile=, which this does not rewrite: it is left in place. Move it to $saved by hand (a rollback to the hand-deployed release puts it back from there), or take those lines out; then systemctl daemon-reload and ops.sh restart all"
+        put_back=""
+        if hand_deploy_reachable; then put_back=" (a rollback to the hand-deployed release puts it back from there)"; fi
+        warn "$file names an env file of the hand deploy, whose values then override $ENV_FILE, but it has a line continuation or an empty EnvironmentFile=, which this does not rewrite: it is left in place. Move it to $saved by hand$put_back, or take those lines out; then systemctl daemon-reload and ops.sh restart all"
         continue
       fi
       # A copy kept from before: the same file (a run cut off after saving it) is fine, another one is not replaced.
@@ -691,6 +694,26 @@ restore_legacy_dropins() {
       warn "could not put $saved back as $dropin; the hand-deployed $unit.service reads its env files through it: move it back by hand, then systemctl daemon-reload and ops.sh restart all"
     fi
   done
+}
+
+# Whether a rollback can still bring the hand-deployed release back: its tree is the previous release and its units are
+# recorded. The deploy after the first one removes that tree (and, once healthy, its units) for good.
+hand_deploy_reachable() {
+  [ "$(release_id "$PREV_DIR")" = legacy ] && [ -d "$STATE_DIR/units/legacy" ]
+}
+
+# The drop-ins in $LEGACY_DROPINS wait there for a rollback to the hand-deployed release. Once that release is gone,
+# nothing will put them back, so they move to a dated directory beside it, kept for reference only (and ops.sh status
+# stops pointing at a rollback that cannot happen). Never fails: it runs after a deploy is already healthy.
+archive_legacy_dropins() {
+  [ -d "$LEGACY_DROPINS" ] || return 0
+  if rmdir "$LEGACY_DROPINS" 2>/dev/null; then return 0; fi
+  retired=$LEGACY_DROPINS.retired-$(date -u +%Y%m%dT%H%M%SZ)
+  if mv "$LEGACY_DROPINS" "$retired"; then
+    say "the hand-deployed release can no longer be rolled back to, so its drop-ins set aside in $LEGACY_DROPINS are kept for reference only, in $retired"
+  else
+    warn "could not move $LEGACY_DROPINS to $retired; the hand-deployed release, whose drop-ins they are, can no longer be rolled back to, so nothing will put them back"
+  fi
 }
 
 # Installs the recorded units of a release: each unit it has is installed, enabled and started; a unit it does not have
@@ -773,6 +796,7 @@ prune_units() {
     id=${unit_dir##*/}
     [ "$id" = "$keep_current" ] || [ "$id" = "$keep_prev" ] || rm -rf "$unit_dir"
   done
+  hand_deploy_reachable || archive_legacy_dropins
 }
 
 record_history() { printf '%s %s %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$1" "$2" >>"$STATE_DIR/history"; }
