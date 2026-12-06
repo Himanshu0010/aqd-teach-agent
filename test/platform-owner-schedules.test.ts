@@ -611,6 +611,39 @@ test("the shadow check agrees with the digest's shadow facts: the clock starts a
   });
 });
 
+test("a daily digest that was made late is not counted again in the next one: the next period starts where the last ended", { skip }, async () => {
+  await withTestSchema(async (pool) => {
+    const agent = await ownerOf(pool, alice);
+    const seed = await seedEmailSkill(pool, agent, { mode: "live" });
+    const decided = async (at: string) => {
+      const id = await seedDecision(pool, seed, { mode: "live", action: "skip" });
+      await pool.query("update decisions set created_at = $2 where id = $1", [id, new Date(at)]);
+    };
+    // Due at 08:00 in Dubai on working days (04:00Z) and made at 09:00 (05:00Z): a worker that was down, or quiet hours that end at nine.
+    const schedule = await insertSchedule(pool, agent.id, { kind: "daily_digest", next: iso("2026-11-10T04:00:00Z"), repeat: "weekdays", localTime: 480 });
+    await decided("2026-11-09T01:00:00Z"); // Monday, before the first digest's due time
+    await decided("2026-11-09T04:30:00Z"); // Monday between the digest's due time and the moment it was made: in the first digest
+    await runOccurrence(pool, schedule, iso("2026-11-09T04:00:00Z"), iso("2026-11-09T05:00:00Z"));
+    await decided("2026-11-09T10:00:00Z"); // Monday afternoon: for the second digest
+    const second = await runOccurrence(pool, schedule, iso("2026-11-10T04:00:00Z"), iso("2026-11-10T05:00:00Z"));
+
+    const digests = (await noticesOf(pool, agent.id)).filter((notice) => notice.kind === "daily_digest");
+    assert.equal(digests.length, 2);
+    const messages = (body: string) => Number(/Live: (\d+) skipped/.exec(body)?.[1] ?? 0);
+    assert.equal(messages(digests[0]!.body), 2, "the first covers what came before it was made, including the stretch between due and made");
+    assert.equal(messages(digests[1]!.body), 1, "the second starts where the first ended, so the half hour that the first covered is not counted twice");
+    // The same occurrence run again records nothing more, and does not count its own notice as "the digest before".
+    await handleScheduleRun(pool, second.job, { now: () => iso("2026-11-10T05:01:00Z") });
+    assert.equal((await noticesOf(pool, agent.id)).filter((notice) => notice.kind === "daily_digest").length, 2);
+    // A digest the owner asked for now is not a period that was reported.
+    await insertNotice(pool, { agentId: agent.id, kind: "daily_digest", dedupeKey: `digest_now:${agent.id}:x`, subject: "s", body: "b", channel: "whatsapp", destination: ALICE, status: "sent", lastError: null, now: iso("2026-11-11T03:00:00Z") });
+    await decided("2026-11-10T20:00:00Z");
+    await runOccurrence(pool, schedule, iso("2026-11-11T04:00:00Z"), iso("2026-11-11T05:00:00Z"));
+    const third = (await noticesOf(pool, agent.id)).filter((notice) => notice.kind === "daily_digest" && notice.dedupe_key.startsWith(schedule.id)).at(-1)!;
+    assert.equal(messages(third.body), 1, "from the second digest, not from the one the owner asked for");
+  });
+});
+
 test("the review reminder lists the mail held since the morning digest, and says nothing when the digest already listed it", { skip }, async () => {
   await withTestSchema(async (pool) => {
     const agent = await ownerOf(pool, alice);

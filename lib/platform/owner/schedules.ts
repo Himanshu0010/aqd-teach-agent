@@ -351,6 +351,7 @@ export async function handleScheduleRun(db: pg.Pool, job: Job, options: Schedule
   const contents = await buildScheduleContent({
     db,
     agentId: agent.id,
+    scheduleId: schedule.id,
     kind: schedule.kind,
     note: schedule.note,
     occurrence: occurredAt,

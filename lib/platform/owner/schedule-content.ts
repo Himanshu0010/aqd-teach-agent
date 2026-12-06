@@ -26,6 +26,8 @@ export type ContentKind = "daily_digest" | "weekly_review" | "review_reminder" |
 export type ContentContext = {
   db: Queryable;
   agentId: string;
+  /** The schedule being run, so a digest can leave out its own occurrence's notice when a run is repeated. */
+  scheduleId?: string;
   kind: ContentKind;
   /** The note of a reminder. */
   note: string | null;
@@ -92,11 +94,32 @@ export async function buildScheduleContent(context: ContentContext): Promise<Not
 // ---------------------------------------------------------------------------------------------------------------
 // Digests
 
+/**
+ * Where the previous daily digest's period ended: the moment it was made (a digest covers up to the moment it is built, which is also
+ * when its notice is recorded). Only a digest that reached the owner or may have (not a suppressed or failed one, which said nothing to
+ * them) and only a scheduled one: "send today's digest now" is the owner looking, not a period that was reported. Not this occurrence's
+ * own notice, which a run that is repeated finds already recorded. Null when there is none within `floor`.
+ */
+async function lastDigestPeriodEnd(context: ContentContext, floor: Date): Promise<Date | null> {
+  const own = context.scheduleId === undefined ? null : `${context.scheduleId}:${context.occurrence.toISOString()}`;
+  const { rows } = await context.db.query<{ at: Date | null }>(
+    `select max(created_at) as at from owner_notices
+     where agent_id = $1 and kind = 'daily_digest' and not starts_with(dedupe_key, 'digest_now:') and status in ('sent', 'unknown', 'queued', 'sending')
+       and created_at > $2 and created_at <= $3 and ($4::text is null or dedupe_key <> $4)`,
+    [context.agentId, floor, context.now, own],
+  );
+  return rows[0]?.at ?? null;
+}
+
 async function dailyDigest(context: ContentContext): Promise<NoticeContent[]> {
   const { now, zone, occurrence } = context;
-  // From the digest before this one, so Monday's covers the weekend; never further back than eight days.
+  const floor = new Date(now.getTime() - 8 * DAY_MS);
+  // From where the digest before this one ended, so nothing it covered is counted again however late it was made (a worker that was down,
+  // or an occurrence held until quiet hours end: its period ran to the moment it was made, not to the time it was due) and Monday's
+  // covers the weekend. With none, from the previous occurrence of the series. Never further back than eight days.
+  const ended = await lastDigestPeriodEnd(context, floor);
   const previous = context.recurrence === null ? null : previousOccurrence(context.recurrence, occurrence, zone);
-  const from = new Date(Math.max(previous?.getTime() ?? occurrence.getTime() - DAY_MS, now.getTime() - 8 * DAY_MS));
+  const from = new Date(Math.max(ended?.getTime() ?? previous?.getTime() ?? occurrence.getTime() - DAY_MS, floor.getTime()));
   const facts = await buildDigestFacts(context.db, context.agentId, { from, to: now });
   const rendered = renderDigest(facts, { channel: context.channel, localDate: formatLocalDate(now, zone), ...dashboard() });
   return rendered.quiet ? [] : [{ suffix: "", subject: rendered.subject, body: rendered.body }];
