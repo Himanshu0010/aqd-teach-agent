@@ -143,6 +143,22 @@ test("listActivity merges decisions and research runs, newest first, with the fi
 
     assert.equal(approvedRun.kind, "research");
     assert.equal(approvedRun.status, "ready_for_review", "the run the version was approved from");
+    assert.equal(approvedRun.approvedVersion, 1, "and it says which version came from it");
+    assert.equal(research.approvedVersion, null);
+  });
+});
+
+test("a research run whose manual was approved is filtered as approved, not as waiting for review", { skip }, async () => {
+  await withTestSchema(async (pool) => {
+    // Live run: "Research: Ready for review · revision 2" was listed after version 1 had been approved from that run.
+    const seed = await seedQuiet(pool, { title: "Invoice triage" });
+    const waiting = await seedRun(pool, seed, { status: "ready_for_review", revision: 2, at: "2026-12-02 09:00:00+00" });
+    await seedDecision(pool, seed, { at: "2026-12-03 08:00:00+00" });
+    const research = (await listActivity(pool, seed.agent.id, { kind: "research" })) as ResearchActivity[];
+    assert.deepEqual(research.map((item) => [item.id, item.status, item.approvedVersion]), [[waiting, "ready_for_review", null], [seed.run.runId, "ready_for_review", 1]]);
+    assert.deepEqual(ids(await listActivity(pool, seed.agent.id, { kind: "research", status: "approved" })), [seed.run.runId]);
+    assert.deepEqual(ids(await listActivity(pool, seed.agent.id, { kind: "research", status: "ready_for_review" })), [waiting]);
+    assert.deepEqual(ids(await listActivity(pool, seed.agent.id, { status: "approved" })), [seed.run.runId], "no decision or held mail is ever approved");
   });
 });
 
@@ -246,7 +262,8 @@ test("listActivity filters by effect status for decisions and by status for rese
 
     assert.deepEqual(ids(await listActivity(pool, seed.agent.id, { status: "unknown" })), [unknown.decisionId]);
     assert.deepEqual(ids(await listActivity(pool, seed.agent.id, { status: "sent" })), [sent.decisionId]);
-    assert.deepEqual(ids(await listActivity(pool, seed.agent.id, { status: "ready_for_review" })), [readyRun, seed.run.runId]);
+    assert.deepEqual(ids(await listActivity(pool, seed.agent.id, { status: "ready_for_review" })), [readyRun], "the run a version was approved from is approved, not waiting");
+    assert.deepEqual(ids(await listActivity(pool, seed.agent.id, { status: "approved" })), [seed.run.runId]);
     assert.deepEqual(ids(await listActivity(pool, seed.agent.id, { status: "failed" })), [failedRun], "an effect-less decision has no status to match");
     assert.deepEqual(await listActivity(pool, seed.agent.id, { status: "needs_answers" }), []);
     assert.equal((await listActivity(pool, seed.agent.id)).length, 6);

@@ -1,10 +1,11 @@
 // What the agent did: decisions (with the sender and subject of the message, never its text), research run status
 // changes, and mail it kept without deciding (arrived while paused, a reused message ID), newest first. GET ?skill=<id>&mode=<shadow|live|paused>&status=<effect or run status>&kind=<decision|research|held>
 // &action=<forward|review|skip>&before=<cursor>&limit=<n>. `failed` and `cancelled` are statuses of both sends and research runs; `kind` picks one.
+// `approved` is a research run whose manual was approved as a version (its own status stays ready_for_review).
 // Empty parameters are ignored. A skill that is not the caller's matches nothing.
 import * as v from "valibot";
-import { ActivationMode, DecisionAction, EffectStatus, ResearchStatus } from "@/lib/platform/contracts";
-import { ACTIVITY_KINDS, listActivity } from "@/lib/platform/activity";
+import { ActivationMode, DecisionAction } from "@/lib/platform/contracts";
+import { ACTIVITY_KINDS, ACTIVITY_STATUSES, listActivity } from "@/lib/platform/activity";
 import { json, withOwner } from "@/lib/platform/api";
 import { activityItem, type ActivityResponse } from "@/lib/platform/views";
 
@@ -17,7 +18,7 @@ const CURSOR = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{6}Z\|[0-9a-f]{8}-[0-9a-
 const Query = v.strictObject({
   skill: v.optional(v.pipe(v.string(), v.maxLength(100))),
   mode: v.optional(ActivationMode),
-  status: v.optional(v.picklist([...EffectStatus.options, ...ResearchStatus.options])),
+  status: v.optional(v.picklist(ACTIVITY_STATUSES)),
   kind: v.optional(v.picklist(ACTIVITY_KINDS)),
   action: v.optional(DecisionAction),
   before: v.optional(v.pipe(v.string(), v.regex(CURSOR, "Not a cursor from a previous page."))),

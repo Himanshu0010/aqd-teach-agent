@@ -10,6 +10,7 @@ import {
   initialRecipientRows,
   missingDestinations,
   plural,
+  rewritingManual,
   ruleName,
   toRecipientInput,
   validateRecipients,
@@ -81,10 +82,18 @@ export default function ManualStep({ detail, reload }: { detail: EmailSkillDetai
     if (version) await reload();
   }
 
-  if (!markdown) return <p className={styles.muted}>The manual appears here once the agent has written it.</p>;
+  // After answers are sent the run writes the next revision: say so, rather than a manual that is about to change.
+  const rewriting = rewritingManual(research);
+  const rewritingNote = (
+    <p className={styles.working} role="status" aria-live="polite">
+      <span className={styles.spinner} aria-hidden="true" /> The agent is rewriting the manual with your answers. It appears here for you to review when it is ready.
+    </p>
+  );
+  if (!markdown) return rewriting ? rewritingNote : <p className={styles.muted}>The manual appears here once the agent has written it.</p>;
 
   return (
     <div className={styles.stack}>
+      {rewriting && rewritingNote}
       {research?.approvedVersion != null && (
         <p className="notice ok" role="status">
           This manual is approved as version {research.approvedVersion}.

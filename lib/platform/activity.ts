@@ -9,7 +9,14 @@ const MAX_LIMIT = 200;
 const MAX_ERROR_LENGTH = 300;
 const MODES: readonly string[] = ActivationMode.options;
 const ACTIONS: readonly string[] = DecisionAction.options;
-const STATUSES: readonly string[] = [...EffectStatus.options, ...ResearchStatus.options];
+/**
+ * The status filter's value for a research run whose manual was approved as a version. Such a run keeps its status
+ * (`ready_for_review`), so the filter derives it: `approved` matches only those runs, and `ready_for_review` only the rest.
+ */
+export const RUN_APPROVED_STATUS = "approved";
+export type ActivityStatus = EffectStatus | ResearchStatus | typeof RUN_APPROVED_STATUS;
+export const ACTIVITY_STATUSES: readonly ActivityStatus[] = [...EffectStatus.options, ...ResearchStatus.options, RUN_APPROVED_STATUS];
+const STATUSES: readonly string[] = ACTIVITY_STATUSES;
 const CURSOR = /^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{6}Z)\|([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/;
 
 type ItemBase = {
@@ -44,6 +51,8 @@ export type ResearchActivity = ItemBase & {
   revision: number;
   /** A short failure message, when the run failed. */
   error: string | null;
+  /** The version approved from this run's manual, or null. The run itself stays `ready_for_review`. */
+  approvedVersion: number | null;
 };
 
 /** Why a message was kept without a decision: nothing decides mail that arrives while the skill is paused, and a reused ID is for a person to read. */
@@ -75,8 +84,11 @@ export type ActivityFilter = {
   skillId?: string;
   /** Decisions made in this mode. Research items have no mode, so they are left out. */
   mode?: ActivationMode;
-  /** A decision's effect status or a research run's status. `failed` and `cancelled` exist for both; `kind` tells them apart. */
-  status?: EffectStatus | ResearchStatus;
+  /**
+   * A decision's effect status or a research run's status (or `approved`, a run whose manual was approved). `failed` and
+   * `cancelled` exist for both; `kind` tells them apart.
+   */
+  status?: ActivityStatus;
   /** Only decisions, only research runs, or only held mail. Without it all are listed. */
   kind?: ActivityKind;
   /** Decisions with this outcome. Research runs and held mail have none, so they are left out. */
@@ -109,6 +121,7 @@ type ActivityRow = {
   revision: number | null;
   error: string | null;
   held_reason: HeldReason | null;
+  approved_version: number | null;
 };
 
 const CURSOR_FORMAT = `'YYYY-MM-DD"T"HH24:MI:SS.US"Z"'`;
@@ -131,7 +144,7 @@ select * from (
           v.version as version_number,
           e.mail -> 'from' ->> 'address' as from_address, e.mail -> 'from' ->> 'name' as from_name, e.mail ->> 'subject' as subject,
           o.id as effect_id, o.status as effect_status,
-          null::text as run_status, null::int as revision, null::text as error, null::text as held_reason
+          null::text as run_status, null::int as revision, null::text as error, null::text as held_reason, null::int as approved_version
    from decisions d
    join skills s on s.id = d.skill_id and s.agent_id = d.agent_id
    join skill_versions v on v.id = d.version_id and v.agent_id = d.agent_id
@@ -154,13 +167,18 @@ select * from (
   (select 'research', r.id, r.updated_at,
           to_char(r.updated_at at time zone 'UTC', ${CURSOR_FORMAT}),
           r.skill_id, s.title, null, null, null, null, null, null, null, null, null, null, null,
-          r.status, r.revision, r.error, null
+          r.status, r.revision, r.error, null, approved.version
    from research_runs r
    join skills s on s.id = r.skill_id and s.agent_id = r.agent_id
+   left join lateral (
+     select v.version from skill_versions v
+     where v.research_run_id = r.id and v.agent_id = r.agent_id
+     order by v.version limit 1
+   ) approved on true
    where r.agent_id = $1
      and ($2::uuid is null or r.skill_id = $2)
      and $3::text is null
-     and ($4::text is null or r.status = $4)
+     and ($4::text is null or (case when approved.version is not null then '${RUN_APPROVED_STATUS}' else r.status end) = $4)
      and ($5::timestamptz is null or (r.updated_at, r.id) < ($5::timestamptz, $6::uuid))
      and ($8::text is null or $8 = 'research')
      and $9::text is null
@@ -173,7 +191,7 @@ select * from (
           v.version,
           e.mail -> 'from' ->> 'address', e.mail -> 'from' ->> 'name', e.mail ->> 'subject',
           null, null, null, null, null,
-          ${HELD_REASON_SQL}
+          ${HELD_REASON_SQL}, null
    from inbound_events e
    join skills s on s.id = e.skill_id and s.agent_id = e.agent_id
    join skill_versions v on v.id = e.version_id and v.agent_id = e.agent_id
@@ -219,7 +237,7 @@ export async function listActivity(db: Queryable, agentId: string, filter: Activ
 function toItem(row: ActivityRow): ActivityItem {
   const base = { id: row.id, at: row.at, cursor: `${row.cursor}|${row.id}`, skillId: row.skill_id, skillTitle: row.skill_title };
   if (row.kind === "research") {
-    return { ...base, kind: "research", status: row.run_status!, revision: row.revision!, error: row.error?.slice(0, MAX_ERROR_LENGTH) ?? null };
+    return { ...base, kind: "research", status: row.run_status!, revision: row.revision!, error: row.error?.slice(0, MAX_ERROR_LENGTH) ?? null, approvedVersion: row.approved_version };
   }
   if (row.kind === "held") {
     return {

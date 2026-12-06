@@ -1,4 +1,4 @@
-import { actionPhrase, percent, plural, REPLAY_TRUST_THRESHOLD, ruleName } from "./format";
+import { actionPhrase, percent, plural, REPLAY_TRUST_THRESHOLD, ruleName, undecidedText } from "./format";
 import type { Rule } from "@/lib/platform/contracts";
 import type { EvidenceView, ResearchView } from "@/lib/platform/views";
 import styles from "./skill-page.module.css";
@@ -31,7 +31,7 @@ export default function ReplayMetrics({
 }) {
   if (!metrics) return <p className={styles.muted}>No test results for this manual.</p>;
   const { agreement, forwardPrecision } = metrics;
-  const undecided = Object.values(metrics.undecidedBy).reduce((sum, count) => sum + count, 0);
+  const undecided = undecidedText(metrics.undecidedBy);
   const decisions = new Map((metrics.disagreementDecisions ?? []).map((entry) => [entry.evidenceId, entry] as const));
   const differing = metrics.disagreements.flatMap((id) => (evidence[id] ? [{ item: evidence[id]!, decision: decisions.get(id) }] : []));
   const expired = metrics.disagreements.length - differing.length;
@@ -72,7 +72,7 @@ export default function ReplayMetrics({
       {forwardPrecision.rate !== null && metrics.wouldForwardUnlabelled > 0 && (
         <p className={styles.muted}>{plural(metrics.wouldForwardUnlabelled, "forward")} could not be checked because what you did with those messages is not known.</p>
       )}
-      {undecided > 0 && <p className={styles.muted}>No rule decided {plural(undecided, "message")}; those would go to review.</p>}
+      {undecided.map((line) => <p key={line} className={styles.muted}>{line}</p>)}
       {untestedForwards.length > 0 && (
         <p className="notice warn" role="status">
           {plural(untestedForwards.length, "forwarding rule")} never matched a test message ({untestedForwards.map((rule) => ruleName(rule.id)).join(", ")}), so the test says nothing about {untestedForwards.length === 1 ? "it" : "them"}.

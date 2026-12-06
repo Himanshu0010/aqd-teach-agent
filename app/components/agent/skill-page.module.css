@@ -32,6 +32,7 @@
 .stepper_current button { color: var(--fg); }
 .stepper_failed .stepperDot { background: var(--bad-soft); border-color: var(--bad); color: var(--bad); }
 .stepper_failed button { color: var(--bad); }
+.stepper_available .stepperDot { border-color: var(--accent); color: var(--accent); }
 .stepperLabel { overflow-wrap: anywhere; line-height: 1.25; }
 
 /* Step cards */
@@ -41,6 +42,7 @@
 .card_current { border-color: var(--accent); }
 .card_failed { border-color: var(--bad); }
 .card_upcoming { background: var(--bg); }
+.card_available { border-color: var(--line); }
 .stepHead { display: flex; align-items: center; gap: 12px; padding: 14px 18px; }
 .stepBadge { display: grid; place-items: center; flex: 0 0 30px; width: 30px; height: 30px; border-radius: 50%; background: var(--accent-soft); color: var(--accent); font-weight: 700; font-size: 14px; }
 .card_current .stepBadge { background: var(--accent); color: var(--accent-ink); }
@@ -54,6 +56,7 @@
 .state_current { color: var(--accent); }
 .state_done { color: var(--accent); }
 .state_failed { color: var(--bad); }
+.state_available { color: var(--accent); }
 .stepBody { padding: 4px 18px 20px; border-top: 1px solid var(--line); padding-top: 16px; display: grid; gap: 14px; }
 
 /* Shared inside steps */

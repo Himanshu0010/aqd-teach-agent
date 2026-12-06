@@ -3,7 +3,7 @@
 import { useId, useRef, useState } from "react";
 import { useAgentRequest } from "./api-context";
 import { skillPath } from "./client";
-import { EXCLUSION_TEXT, humanBytes, IMPORT_MAX_BYTES, IMPORT_MAX_EML_FILES, importSelectionProblem, plural } from "./format";
+import { humanBytes, IMPORT_MAX_BYTES, IMPORT_MAX_EML_FILES, importResultText, importSelectionProblem, plural } from "./format";
 import { useAction } from "./hooks";
 import type { ImportResultView, ImportsView } from "@/lib/platform/views";
 import styles from "./skill-page.module.css";
@@ -25,6 +25,7 @@ export default function ImportUploader({
   const [result, setResult] = useState<ImportResultView>();
   const [problem, setProblem] = useState<string>();
   const hintId = useId();
+  const resultText = result ? importResultText(result) : null;
 
   async function upload() {
     const found = importSelectionProblem(files);
@@ -71,20 +72,15 @@ export default function ImportUploader({
       </div>
       {action.error && <p className="notice bad" role="alert">{action.error}</p>}
 
-      {result && (
+      {resultText && (
         <div className={styles.callout} role="status">
-          <strong>{plural(result.accepted, "example")} added.</strong>
-          {result.excluded.length > 0 && (
+          <strong>{resultText.added}</strong>
+          {resultText.leftOut && (
             <>
-              <span> {plural(result.excluded.length, "file")} left out:</span>
+              <span> {resultText.leftOut}</span>
               <ul className={styles.bullets}>
-                {result.excluded.slice(0, 8).map((entry, index) => (
-                  <li key={`${entry.name}:${index}`}>
-                    {entry.name}: {EXCLUSION_TEXT[entry.reason]}
-                    {entry.detail ? ` (${entry.detail})` : ""}
-                  </li>
-                ))}
-                {result.excluded.length > 8 && <li>and {result.excluded.length - 8} more</li>}
+                {resultText.lines.map((line, index) => <li key={`${line}:${index}`}>{line}</li>)}
+                {resultText.more > 0 && <li>and {resultText.more} more</li>}
               </ul>
             </>
           )}

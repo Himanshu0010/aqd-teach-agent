@@ -269,9 +269,12 @@ test("skillSteps: the current step moves with the stage", () => {
   assert.deepEqual(skillSteps({ stage: "review", research: null, feeds: 0 }).map((step) => step.label), ["Goal", "Examples", "Research", "Questions", "Manual", "Connect the feed", "Run"]);
 });
 
-test("skillSteps: once approved, the feed step is done only with a feed and the run step stays current", () => {
+test("skillSteps: once approved, connecting the feed is the one current step until a feed is enrolled, and the run step is open beside it", () => {
   for (const stage of ["ready_to_start", "shadow", "live", "paused"] as const) {
-    assert.equal(skillSteps({ stage, research: null, feeds: 0 }).map((step) => step.state).join(","), "done,done,done,done,done,current,current", stage);
+    // Live run: after approval both "Connect the feed" and "Run" were marked as the current step.
+    const running = stage === "shadow" || stage === "live";
+    assert.equal(skillSteps({ stage, research: null, feeds: 0 }).map((step) => step.state).join(","), `done,done,done,done,done,current,${running ? "done" : "available"}`, stage);
+    assert.equal(skillSteps({ stage, research: null, feeds: 0 }).filter((step) => step.state === "current").length, 1, stage);
     assert.equal(skillSteps({ stage, research: null, feeds: 2 }).map((step) => step.state).join(","), "done,done,done,done,done,done,current", stage);
   }
 });
@@ -284,8 +287,9 @@ test("skillSteps: a new run on a skill that already runs keeps its feed and run 
   assert.equal(states({ hasVersion: true, activated: true }), "done,done,current,upcoming,upcoming,done,done", "running: Pause stays in reach");
   assert.equal(states({ stage: "answer_questions", hasVersion: true, activated: true }), "done,done,done,current,upcoming,done,done");
   assert.equal(states({ stage: "failed", hasVersion: true, activated: true }).split(",").at(-1), "done", "a failed rerun does not hide the running skill");
-  // The new flags change nothing once the skill is operating.
-  assert.equal(skillSteps({ stage: "shadow", research: null, feeds: 0, hasVersion: true, activated: true }).map((step) => step.state).join(","), "done,done,done,done,done,current,current");
+  // The new flags change nothing once the skill is operating: running in shadow with no feed, the run step has started.
+  assert.equal(skillSteps({ stage: "shadow", research: null, feeds: 0, hasVersion: true, activated: true }).map((step) => step.state).join(","), "done,done,done,done,done,current,done");
+  assert.equal(skillSteps({ stage: "paused", research: null, feeds: 0, hasVersion: true, activated: true }).map((step) => step.state).join(","), "done,done,done,done,done,current,available");
 });
 
 test("skillSteps: a failed run marks the step where it stopped", () => {
@@ -615,16 +619,16 @@ test("held mail and live reviews are counted for the owner and each opens Activi
   assert.deepEqual(items.map((item) => [item.key, item.target]), [["review", "activity"], ["held", "activity"]]);
   assert.match(items[0]!.text, /^1 live message flagged for you to review this week$/);
   assert.match(items[1]!.text, /^3 messages kept without a decision this week/);
-  assert.deepEqual(attentionActivityFilters("review"), { mode: "live", action: "review" });
-  assert.deepEqual(attentionActivityFilters("held"), { status: HELD_STATUS_VALUE });
-  assert.equal(activityQuery({ skill: "", mode: "", status: "", ...attentionActivityFilters("review") }), "mode=live&action=review&limit=50");
+  assert.deepEqual(attentionActivityFilters("review"), { kind: "decision", mode: "live", action: "review" });
+  assert.deepEqual(attentionActivityFilters("held"), { kind: "held" });
+  assert.equal(activityQuery({ skill: "", mode: "", status: "", ...attentionActivityFilters("review") }), "mode=live&action=review&kind=decision&limit=50");
   assert.equal(activityQuery({ skill: "", mode: "", status: "", ...attentionActivityFilters("held") }), "kind=held&limit=50");
   assert.deepEqual(parseStatusFilter(HELD_STATUS_VALUE), { kind: "held" });
   assert.ok(HELD_TEXT.arrived_while_paused.includes("does not process it") && HELD_TEXT.message_id_reused);
 });
 
 test("the sends-to-check attention opens Activity on sends of unknown outcome, and the other items open it unfiltered", () => {
-  assert.deepEqual(attentionActivityFilters("effects"), { status: "effect:unknown" });
+  assert.deepEqual(attentionActivityFilters("effects"), { kind: "decision", status: "effect:unknown" });
   assert.equal(attentionActivityFilters("awaiting"), undefined);
   assert.equal(activityQuery({ skill: "", mode: "", status: "", ...attentionActivityFilters("effects") }), "status=unknown&kind=decision&limit=50");
 });

@@ -1,16 +1,20 @@
 // The WhatsApp bot process: `npm run whatsapp` (docs/platform/ARCHITECTURE.md, "Processes"). Its log lines are from the service
 // `whatsapp`, and each incoming message is handled under a trace of its own, which the bot passes to the app on every call it
 // makes for that message (lib/whatsapp/backend.ts), so the turn, the reminder or memory it leads to, and the jobs after it share it.
+// libsignal's own console lines about sessions ("Closing session: SessionEntry {...}", which can carry key material) are dropped
+// before they print (lib/whatsapp/console-filter.ts); Baileys' logger is silent (lib/whatsapp/transport.ts).
 import path from "node:path";
 import { listWhatsAppPhones } from "../lib/auth";
 import { errorFields, log, newTraceId, setLogService, withLogContext } from "../lib/log";
 import { RUNS_DIR } from "../lib/store";
 import { createWhatsAppBackend } from "../lib/whatsapp/backend";
 import { createWhatsAppBot } from "../lib/whatsapp/bot";
+import { installSignalConsoleFilter } from "../lib/whatsapp/console-filter";
 import { createWhatsAppTransport } from "../lib/whatsapp/transport";
 
 process.umask(0o077);
 setLogService("whatsapp");
+installSignalConsoleFilter();
 
 async function main() {
   const backend = createWhatsAppBackend();

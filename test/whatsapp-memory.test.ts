@@ -45,7 +45,7 @@ const provider = fauxProvider({ provider: "faux", models: [{ id: "test" }] });
 setProvider(provider.provider);
 
 let modelCalls = 0;
-const seen: { ownerContext?: string }[] = [];
+const seen: { ownerContext?: string; memoryReview?: unknown }[] = [];
 const answersAsModel = (text: string) =>
   provider.setResponses([
     (context) => {
@@ -60,12 +60,17 @@ const modelNotExpected = () => {
   provider.setResponses([() => (modelCalls++, fauxAssistantMessage("The model should not have been asked."))]);
 };
 
-async function respond(phone: string, message: string, extraHeaders: Record<string, string> = {}): Promise<{ kind: string; text: string }> {
+async function respond(
+  phone: string,
+  message: string,
+  extra: Record<string, unknown> = {},
+  extraHeaders: Record<string, string> = {},
+): Promise<{ kind: string; text: string }> {
   const response = await POST(
     new Request("http://127.0.0.1:4310/api/internal/whatsapp", {
       method: "POST",
       headers: { host: "127.0.0.1:4310", authorization: `Bearer ${process.env.AQD_WHATSAPP_RPC_TOKEN}`, ...extraHeaders },
-      body: JSON.stringify({ op: "respond", phone, context: { message, history: [] } }),
+      body: JSON.stringify({ op: "respond", phone, context: { message, history: [], ...extra } }),
     }),
   );
   const body = (await response.json()) as { result: { kind: string; text: string } };
@@ -182,16 +187,37 @@ test("a message that is not a command goes to the model and is queued for the me
   });
 });
 
+test("the chat model is told that a message is reviewed for memory exactly when it is queued for the review, and a caller cannot say so", { skip }, async () => {
+  await withPlatform(async (pool) => {
+    const ask = "Please remember that I prefer short replies.";
+    answersAsModel("What you said is reviewed after this message and may be remembered. Send MEMORY to check.");
+    await respond(first, ask);
+    assert.equal(await reviews(pool), 1, "the message is queued for the review");
+    assert.equal(seen.at(-1)!.memoryReview, true, "and the model is told so, so it neither promises nor denies it");
+
+    process.env.AQD_MEMORY_REVIEW = "0";
+    try {
+      answersAsModel("Nothing from this chat is reviewed right now.");
+      // Whatever the caller sends under that name is not what the backend knows.
+      await respond(first, ask, { memoryReview: true });
+      assert.equal(await reviews(pool), 1, "nothing queued while the review is off");
+      assert.equal(seen.at(-1)!.memoryReview, undefined, "and the model is not told it will be reviewed");
+    } finally {
+      delete process.env.AQD_MEMORY_REVIEW;
+    }
+  });
+});
+
 test("a message runs under the bot's trace id: its turn and its memory review carry it, and a call without one starts its own", { skip }, async () => {
   await withPlatform(async (pool, { mine }) => {
     answersAsModel("Noted.");
-    await respond(first, "Please keep manuals short from now on", { "x-aqd-trace-id": "wa-message-trace-1" });
+    await respond(first, "Please keep manuals short from now on", {}, { "x-aqd-trace-id": "wa-message-trace-1" });
     const traced = (await pool.query("select t.trace_id as turn, j.trace_id as review from owner_turns t join jobs j on j.ref_id = t.id::text and j.kind = 'memory.review' where t.agent_id = $1", [mine.id])).rows;
     assert.deepEqual(traced, [{ turn: "wa-message-trace-1", review: "wa-message-trace-1" }]);
 
     // A header that is not a trace id is not taken, and neither is nothing: the call gets a new trace.
     answersAsModel("Sure.");
-    await respond(first, "And keep reminders short too", { "x-aqd-trace-id": "not a trace; id" });
+    await respond(first, "And keep reminders short too", {}, { "x-aqd-trace-id": "not a trace; id" });
     const [, second] = (await pool.query<{ trace_id: string }>("select trace_id from owner_turns where agent_id = $1 order by created_at, id", [mine.id])).rows;
     assert.match(second!.trace_id, /^[0-9a-f]{32}$/);
   });
