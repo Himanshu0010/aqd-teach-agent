@@ -2,6 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { mkdir, readdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 import pg from "pg";
+import { errorFields, log, withoutLogContext } from "../log";
 import type { ChatContext, MessageTarget, WhatsAppIntent } from "./contracts";
 
 type RunRequest = {
@@ -10,6 +11,11 @@ type RunRequest = {
   receivedAt: number;
   skillId: string;
   title: string;
+  /**
+   * The trace of the message that started the run (lib/log.ts): the bot's polling of the run, its prompts and its final reply are logged
+   * under it, and its calls to the app carry it. A run saved before this field existed has none, and is polled under no trace.
+   */
+  traceId?: string;
 };
 
 export type ActiveRun = RunRequest & (
@@ -128,8 +134,9 @@ function postgresChatStore(directory: string, connectionString: string): ChatSto
   const pool = new pg.Pool({
     connectionString, application_name: "teach-agent-whatsapp", max: 4, connectionTimeoutMillis: 5_000, statement_timeout: 10_000,
   });
-  // pg emits an error on the pool if an idle connection closes unexpectedly.
-  pool.on("error", () => console.error("WhatsApp conversation database connection was interrupted."));
+  // pg emits an error on the pool if an idle connection closes unexpectedly, in the log context the connection was opened in (some
+  // earlier message's trace): it is logged outside any. The class and code only: a database error's message can quote what was being written.
+  pool.on("error", (error) => withoutLogContext(() => log.error("whatsapp.store_connection_failed", errorFields(error))));
   let setup: Promise<void> | undefined;
   let closing: Promise<void> | undefined;
 

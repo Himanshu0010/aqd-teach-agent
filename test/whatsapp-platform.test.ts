@@ -1,9 +1,9 @@
 import assert from "node:assert/strict";
+import { captureLogs } from "../lib/log";
 import { randomUUID } from "node:crypto";
 import { mkdtemp, readdir, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { format } from "node:util";
 import { after, test } from "node:test";
 import { fauxAssistantMessage, fauxProvider, fauxToolCall } from "@earendil-works/pi-ai";
 import { setProvider } from "@flue/runtime";
@@ -117,15 +117,17 @@ async function rpc(body: object): Promise<{ status: number; result?: any; error?
 
 const respond = (phone: string, message: string) => rpc({ op: "respond", phone, context: { message, history: [] } });
 
-async function collectingWarnings<T>(fn: () => Promise<T>): Promise<{ value: T; warnings: string[] }> {
-  const warnings: string[] = [];
-  const original = console.warn;
-  console.warn = (...args: unknown[]) => void warnings.push(format(...args));
-  try {
-    return { value: await fn(), warnings };
-  } finally {
-    console.warn = original;
-  }
+/**
+ * The warnings logged while fn runs, each as `event command outcome part errorName errorCode` (the fields it has), and every line raw,
+ * which must never carry the owner's words or a secret.
+ */
+async function collectingWarnings<T>(fn: () => Promise<T>): Promise<{ value: T; warnings: string[]; lines: string[] }> {
+  const logs = captureLogs();
+  const value = await logs.run(fn);
+  const warnings = logs.records
+    .filter((record) => record.severity === "WARNING")
+    .map((record) => [record.event, record.command, record.outcome, record.part, record.errorName, record.errorCode].filter((part) => part !== undefined).join(" "));
+  return { value, warnings, lines: logs.lines };
 }
 
 async function withEnv<T>(name: string, value: string | undefined, fn: () => Promise<T>): Promise<T> {
@@ -513,7 +515,7 @@ test("through the bot, asking about an email skill sends its status and starts n
 
 test("an unreachable platform database leaves browser skills working and reports why, without secrets", { skip }, async () => {
   await withEnv("AQD_PLATFORM_DATABASE_URL", "postgresql://postgres:very-secret-password@127.0.0.1:1/none", async () => {
-    const { warnings } = await collectingWarnings(async () => {
+    const { warnings, lines } = await collectingWarnings(async () => {
       assert.deepEqual((await rpc({ op: "listSkills", phone: first })).result, [{ id: browserSkill, title: task.title, goal: task.goal }]);
       startsSkill(browserSkill);
       assert.equal((await respond(first, "Find the example page")).result.kind, "start");
@@ -522,11 +524,9 @@ test("an unreachable platform database leaves browser skills working and reports
       assert.equal((await rpc({ op: "startRun", phone: first, skillId: randomUUID(), inputs: {}, requestId: "down" })).status, 404);
     });
     assert.equal(warnings.length, 5, "each read that could not include email skills says so, and the one reply says that it could not read the owner's agent either");
-    assert.equal(warnings.filter((warning) => warning.includes("the owner's agent")).length, 1);
-    for (const warning of warnings) {
-      assert.match(warning, /^WhatsApp could not read (?:the email skills|the owner's agent): \w+ ECONNREFUSED\.$/);
-      assert.doesNotMatch(warning, /very-secret-password|127\.0\.0\.1/);
-    }
+    assert.equal(warnings.filter((warning) => warning.startsWith("whatsapp.owner_unavailable agent")).length, 1);
+    for (const warning of warnings) assert.match(warning, /^whatsapp\.(?:email_skills_unavailable|owner_unavailable agent) \w+ ECONNREFUSED$/);
+    for (const line of lines) assert.doesNotMatch(line, /very-secret-password|127\.0\.0\.1/);
   });
 });
 
@@ -539,7 +539,7 @@ test("a platform database that was never migrated is reported by code and leaves
       const { value, warnings } = await collectingWarnings(async () => (await rpc({ op: "listSkills", phone: first })).result);
       assert.deepEqual(value, [{ id: browserSkill, title: task.title, goal: task.goal }]);
       assert.equal(warnings.length, 1);
-      assert.match(warnings[0]!, /^WhatsApp could not read the email skills: \w+ 42P01\.$/);
+      assert.match(warnings[0]!, /^whatsapp\.email_skills_unavailable \w+ 42P01$/);
     });
   } finally {
     await closePlatformPool();
@@ -594,12 +594,12 @@ test("a command whose reply cannot be made answers with a plain apology, logs it
       run: async () => { throw Object.assign(new Error("boom: the secret value is hunter22"), { code: "XX000" }); },
     });
     modelNotExpected();
-    const { value, warnings } = await collectingWarnings(() => respond(first, "break now"));
+    const { value, warnings, lines } = await collectingWarnings(() => respond(first, "break now"));
     assert.deepEqual(value.result, { kind: "reply", text: "I couldn't do that just now. Try again in a moment." });
     assert.equal(modelCalls, 0);
     assert.equal(warnings.length, 1);
-    assert.match(warnings[0]!, /^The WhatsApp command test-throws failed: Error XX000\.$/);
-    assert.ok(!warnings[0]!.includes("hunter22"));
+    assert.equal(warnings[0]!, "owner.command test-throws failed Error XX000");
+    assert.ok(!lines.join("\n").includes("hunter22"));
     assert.equal((await turnsOf(pool, mine.id))[0]!.reply_text, "I couldn't do that just now. Try again in a moment.");
   });
 });
@@ -699,11 +699,11 @@ test("if the owner's turns cannot be recorded or their profile read, the reply s
     await pool.query("alter table owner_turns rename to owner_turns_gone");
     await pool.query("alter table owner_profile_fields rename to owner_profile_fields_gone");
     modelAnswers("respond_to_whatsapp", () => ({ kind: "reply", text: "I can still answer.", clarify: false }));
-    const { value, warnings } = await collectingWarnings(() => respond(first, "Hello, remember hunter22 for me"));
+    const { value, warnings, lines } = await collectingWarnings(() => respond(first, "Hello, remember hunter22 for me"));
     assert.deepEqual(value.result, { kind: "reply", text: "I can still answer.", clarification: false });
     assert.ok(!("ownerContext" in seenByModel.at(-1)!));
     assert.ok(warnings.length >= 2);
-    for (const warning of warnings) assert.doesNotMatch(warning, /hunter22|remember/);
+    for (const line of lines) assert.doesNotMatch(line, /hunter22|remember/);
     assert.ok(warnings.some((warning) => /42P01/.test(warning)));
   });
 });

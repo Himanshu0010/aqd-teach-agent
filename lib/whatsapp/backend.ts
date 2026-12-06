@@ -1,5 +1,6 @@
 import type { ChatDecision, NoticeAck, RunControl, SkillSelection, WhatsAppBackend, WhatsAppNotice, WhatsAppRun, WhatsAppSkill, WhatsAppSkillSummary } from "./contracts";
 import { WhatsAppBackendError } from "./contracts";
+import { currentTraceId, TRACE_HEADER } from "../log";
 
 const endpoint = "http://127.0.0.1:4310/api/internal/whatsapp";
 
@@ -7,11 +8,13 @@ export function createWhatsAppBackend(): WhatsAppBackend {
   const token = process.env.AQD_WHATSAPP_RPC_TOKEN;
   if (!token || token.length < 32) throw new Error("The WhatsApp worker needs AQD_WHATSAPP_RPC_TOKEN.");
 
-  // `phone` is the sender the call is about. The notice calls are for the whole bot, not one sender, and send none.
+  // `phone` is the sender the call is about. The notice calls are for the whole bot, not one sender, and send none. A call made
+  // while a message is handled carries that message's trace id (docs/platform/ARCHITECTURE.md, "Logs and traces").
   async function rpc<T>(op: string, phone: string | undefined, args: object = {}): Promise<T> {
+    const traceId = currentTraceId();
     const response = await fetch(endpoint, {
       method: "POST",
-      headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
+      headers: { authorization: `Bearer ${token}`, "content-type": "application/json", ...(traceId === null ? {} : { [TRACE_HEADER]: traceId }) },
       body: JSON.stringify({ op, ...(phone === undefined ? {} : { phone }), ...args }),
       redirect: "error",
       signal: AbortSignal.timeout(op === "startRun" || op === "controlRun" ? 120_000 : 50_000),

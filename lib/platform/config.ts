@@ -170,6 +170,18 @@ export function gmailOwnerPhones(): string[] {
   return phoneList("AQD_GMAIL_OWNER_PHONES");
 }
 
+/** The shortest AQD_OPS_TOKEN that turns the ops HTTP routes on. */
+export const MIN_OPS_TOKEN_LENGTH = 32;
+
+/**
+ * The bearer token of the read-only ops HTTP routes (`/api/ops/**`), from AQD_OPS_TOKEN, or undefined when they are off: unset, blank, or
+ * shorter than 32 characters (a short token is treated as no token, so a placeholder can never open them). Never logged.
+ */
+export function opsToken(): string | undefined {
+  const value = optional("AQD_OPS_TOKEN");
+  return value !== undefined && value.length >= MIN_OPS_TOKEN_LENGTH ? value : undefined;
+}
+
 function phoneList(name: string): string[] {
   const configured = optional(name);
   if (configured === undefined) return [];

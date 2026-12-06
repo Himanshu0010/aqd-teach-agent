@@ -9,7 +9,11 @@
 // owner pasted becomes `[removed]`, so it never reaches a summary, a review or the dashboard) and cut to its column limit.
 //
 // Everything is scoped by `agent_id`, and a read sees only what came after the owner's last forget (`personal_agents.forgot_at`).
+//
+// Logs `owner.turn_recorded` (the turn id, kind, channel and a length bucket), `owner.turn_failed` and `owner.review_queue_failed`
+// under the request's trace: never the owner's words, what they were shown, or the reply.
 import pg from "pg";
+import { currentTraceId, errorFields, lengthBucket, log } from "../../log";
 import { ConfigError, memoryReviewEnabled } from "../config";
 import { isUuid, type OwnerChannel, type OwnerTurnKind } from "../contracts";
 import type { Queryable } from "../db";
@@ -131,11 +135,11 @@ export async function recordOwnerTurn(db: Queryable, input: RecordTurnInput): Pr
   const context = input.contextText === undefined || input.contextText === null ? null : stored(input.contextText, MAX_CONTEXT_TEXT) || null;
   const reply = input.replyText === undefined || input.replyText === null ? null : stored(input.replyText, MAX_REPLY_TEXT) || null;
   const { rows } = await db.query<{ id: string }>(
-    `insert into owner_turns (agent_id, channel, kind, skill_id, run_id, owner_text, context_text, reply_text)
+    `insert into owner_turns (agent_id, channel, kind, skill_id, run_id, owner_text, context_text, reply_text, trace_id)
      values ($1, $2, $3,
        (select id from skills where id = $4::uuid and agent_id = $1),
        (select id from research_runs where id = $5::uuid and agent_id = $1),
-       $6, $7, $8)
+       $6, $7, $8, $9)
      returning id`,
     [
       input.agentId,
@@ -146,10 +150,31 @@ export async function recordOwnerTurn(db: Queryable, input: RecordTurnInput): Pr
       ownerText,
       context,
       reply,
+      currentTraceId(),
     ],
   );
   const turn = await getOwnerTurn(db, input.agentId, rows[0]!.id);
+  log.info("owner.turn_recorded", {
+    turnId: turn!.id,
+    kind: input.kind,
+    channel: input.channel,
+    skillId: turn!.skillId,
+    length: lengthBucket(ownerText.length),
+    hasReply: reply !== null,
+  });
   return turn!;
+}
+
+/**
+ * A failure as log fields: its class and database code, never its message (a database error can quote the text it refused). A
+ * setting that cannot be used is named by its variable, which the operator needs to fix it (never its value).
+ */
+export function failureFields(error: unknown): Record<string, string | number> {
+  if (error instanceof ConfigError) {
+    const variable = /\b([A-Z][A-Z0-9_]{2,60})\b/.exec(error.message)?.[1];
+    return { errorName: "ConfigError", ...(variable === undefined ? {} : { variable }) };
+  }
+  return errorFields(error);
 }
 
 /** One turn of the agent, or null when it is not this agent's. */
@@ -200,12 +225,12 @@ export async function recordOwnerTurnSafely(db: Queryable, input: RecordTurnInpu
       try {
         await afterOwnerTurn(db, turn);
       } catch (error) {
-        console.warn(`The memory review of an owner turn could not be queued (${describeError(error)}).`);
+        log.warn("owner.review_queue_failed", { turnId: turn.id, ...failureFields(error) });
       }
     }
     return turn;
   } catch (error) {
-    console.warn(`An owner turn could not be recorded (${describeError(error)}).`);
+    log.warn("owner.turn_failed", { kind: input.kind, channel: input.channel, ...failureFields(error) });
     return null;
   }
 }
@@ -250,7 +275,7 @@ export async function setTurnReply(db: Queryable, agentId: string, turnId: strin
     const { rowCount } = await db.query("update owner_turns set reply_text = $3 where id = $1 and agent_id = $2", [turnId, agentId, text]);
     return rowCount === 1;
   } catch (error) {
-    console.warn(`The reply to an owner turn could not be recorded (${describeError(error)}).`);
+    log.warn("owner.turn_reply_failed", { turnId, ...failureFields(error) });
     return false;
   }
 }

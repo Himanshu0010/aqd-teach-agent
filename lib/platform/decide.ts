@@ -3,7 +3,12 @@
 // ask the classifier only when a category could change the outcome, evaluate the rules, then record the decision, and
 // for a live forward the outbox row and its send job, in one transaction. Everything is idempotent: a decision exists
 // at most once per event, and an effect at most once per effect key, however often the job runs or races itself.
+//
+// One `mail.decided` line per message, under the job's trace (docs/platform/ARCHITECTURE.md, "Logs and traces"): the event, skill,
+// version, mode, action, the rule or the reason code, the recipient's id in the version (never its address) and how long it took;
+// `outbox.effect_created` follows for a live forward. A run that finds the decision already made logs `mail.decide_skipped`.
 import * as v from "valibot";
+import { currentTraceId, log, withLogContext } from "../log";
 import {
   ManualProposal,
   NormalizedMail,
@@ -83,29 +88,72 @@ type VersionContents = { policy: PolicyVersion; categories: Category[] };
  * `review` with reason `live_check:<why>` and nothing is queued.
  */
 export async function handleMailDecide(db: Queryable, job: DecideJob, deps: DecideDeps): Promise<"done" | "retry"> {
+  const started = performance.now();
   const { eventId } = parseJobPayload("mail.decide", job.payload);
   const event = await loadEvent(db, job.agentId, eventId);
-  if (event === null) return "done";
-  if (await decisionExists(db, event.agentId, event.id)) return "done";
+  if (event === null) {
+    log.info("mail.decide_skipped", { eventId, reason: "not_decidable" });
+    return "done";
+  }
+  if (await decisionExists(db, event.agentId, event.id)) {
+    log.info("mail.decide_skipped", { eventId, skillId: event.skillId, reason: "already_decided" });
+    return "done";
+  }
 
   const version = await loadVersion(db, event);
   const policyContext = { sharedAddress: deps.sharedAddress };
 
   let classification: Classification | null = null;
   let attemptId: string | null = null;
+  let classifier: string = "not_needed";
   if (needsClassification(version.policy, event.mail, policyContext)) {
     const result = await classify(deps.stages, event, job, version);
-    if (!result.ok && RETRY_STAGE_REASONS.has(result.reason)) return "retry";
+    if (!result.ok && RETRY_STAGE_REASONS.has(result.reason)) {
+      log.warn("mail.decide_deferred", { eventId: event.id, skillId: event.skillId, reason: result.reason, attemptId: result.attemptId ?? null });
+      return "retry";
+    }
     classification = result.ok ? result.value : null;
     attemptId = result.attemptId ?? null;
+    classifier = result.ok ? (result.value.abstain ? "abstained" : "classified") : result.reason;
   }
   const stageAttemptId = attemptId === null ? null : await existingAttempt(db, event.agentId, attemptId);
 
   // The policy's last step screens every would-be forward, shadow and live alike, whatever the version's rules say: a message that
   // announces changed bank or payment details or asks for a credential is recorded as a review with `safety:<signal>`.
   const decision = evaluate(version.policy, event.mail, classification, policyContext);
-  await record(db, event, decision, { classification, stageAttemptId }, deps.sharedAddress);
+  const recorded = await record(db, event, decision, { classification, stageAttemptId }, deps.sharedAddress);
+  if (recorded === null) {
+    log.info("mail.decide_skipped", { eventId: event.id, skillId: event.skillId, reason: "decided_concurrently" });
+    return "done";
+  }
+  const reason = recorded.decision.reason;
+  log.info("mail.decided", {
+    eventId: event.id,
+    decisionId: recorded.decisionId,
+    skillId: event.skillId,
+    versionId: event.versionId,
+    generation: event.generation,
+    mode: event.mode,
+    action: recorded.decision.action,
+    ruleId: recorded.decision.ruleId,
+    // The stable code before any detail (`matched`, `no_rule`, `live_check`, `loop`, ...); the detail is a rule or recipient id.
+    reason: reason.split(":", 1)[0],
+    reasonDetail: reason.includes(":") ? reason.slice(reason.indexOf(":") + 1) : null,
+    recipientId: recipientIdOf(version.policy, decision),
+    matchedRules: decision.matchedRuleIds.length,
+    classifier,
+    stageAttemptId,
+    effectId: recorded.effectId,
+    durationMs: Math.round(performance.now() - started),
+  });
   return "done";
+}
+
+/** The id the version gives the recipient of a forward (`finance-team`), never the address: what a log line may name. */
+function recipientIdOf(policy: PolicyVersion, decision: Decision): string | null {
+  if (decision.ruleId === null || decision.recipient === null) return null;
+  const rule = policy.rules.find((candidate) => candidate.id === decision.ruleId);
+  return rule?.recipientId ?? null;
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -186,8 +234,12 @@ async function existingAttempt(db: Queryable, agentId: string, attemptId: string
 
 type Evidence = { classification: Classification | null; stageAttemptId: string | null };
 
-async function record(db: Queryable, event: PinnedEvent, policyDecision: Decision, evidence: Evidence, sharedAddress: string): Promise<void> {
-  await inTransaction(db, async (tx) => {
+/** What `record` wrote: the decision as recorded (a live check may have turned a forward into a review) and its effect, if any. */
+type Recorded = { decisionId: string; decision: RecordedDecision; effectId: string | null };
+
+/** Records the decision, and for a live forward its effect and send job. Null when another run of the job decided first. */
+async function record(db: Queryable, event: PinnedEvent, policyDecision: Decision, evidence: Evidence, sharedAddress: string): Promise<Recorded | null> {
+  return inTransaction(db, async (tx): Promise<Recorded | null> => {
     let decision: RecordedDecision = policyDecision;
     // A live forward is the only decision that can act. The activation is locked so a pause, a version change, or a
     // recipient change committed before this point is seen, and one committed after it finds the effect already written.
@@ -197,8 +249,8 @@ async function record(db: Queryable, event: PinnedEvent, policyDecision: Decisio
     }
 
     const { rows } = await tx.query<{ id: string }>(
-      `insert into decisions (event_id, agent_id, skill_id, version_id, generation, mode, action, rule_id, recipient, reason, classification, stage_attempt_id)
-       values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11::jsonb, $12)
+      `insert into decisions (event_id, agent_id, skill_id, version_id, generation, mode, action, rule_id, recipient, reason, classification, stage_attempt_id, trace_id)
+       values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11::jsonb, $12, $13)
        on conflict (event_id) do nothing
        returning id`,
       [
@@ -214,11 +266,13 @@ async function record(db: Queryable, event: PinnedEvent, policyDecision: Decisio
         decision.reason,
         evidence.classification === null ? null : JSON.stringify(evidence.classification),
         evidence.stageAttemptId,
+        currentTraceId(),
       ],
     );
     const decisionId = rows[0]?.id;
-    if (decisionId === undefined) return; // Another run of this job decided first.
-    if (event.mode === "live" && decision.action === "forward") await queueForward(tx, event, decision, decisionId, sharedAddress);
+    if (decisionId === undefined) return null; // Another run of this job decided first.
+    const effectId = event.mode === "live" && decision.action === "forward" ? await queueForward(tx, event, decision, decisionId, sharedAddress) : null;
+    return { decisionId, decision, effectId };
   });
 }
 
@@ -259,8 +313,8 @@ function feedAddresses(event: PinnedEvent): Set<string> {
   return addresses;
 }
 
-/** Writes the effect and its send job. The effect key makes this a no-op if the effect already exists. */
-async function queueForward(tx: Queryable, event: PinnedEvent, decision: RecordedDecision, decisionId: string, sharedAddress: string): Promise<void> {
+/** Writes the effect and its send job, and returns the effect's id. The effect key makes this a no-op if the effect already exists. */
+async function queueForward(tx: Queryable, event: PinnedEvent, decision: RecordedDecision, decisionId: string, sharedAddress: string): Promise<string> {
   if (decision.ruleId === null || decision.recipient === null) throw new Error("A forward decision names its rule and recipient.");
   const payload = buildForwardPayload({
     skillTitle: event.skillTitle,
@@ -271,33 +325,43 @@ async function queueForward(tx: Queryable, event: PinnedEvent, decision: Recorde
   });
   const key = effectKey(event.deliveryKey, event.skillId, "forward", decision.recipient);
   const inserted = await tx.query<{ id: string }>(
-    `insert into outbox_effects (effect_key, agent_id, skill_id, decision_id, version_id, generation, recipient, payload, payload_hash)
-     values ($1, $2, $3, $4, $5, $6, $7, $8::jsonb, $9)
+    `insert into outbox_effects (effect_key, agent_id, skill_id, decision_id, version_id, generation, recipient, payload, payload_hash, trace_id)
+     values ($1, $2, $3, $4, $5, $6, $7, $8::jsonb, $9, $10)
      on conflict (effect_key) do nothing
      returning id`,
-    [key, event.agentId, event.skillId, decisionId, event.versionId, event.generation, payload.to, JSON.stringify(payload), forwardPayloadHash(payload)],
+    [key, event.agentId, event.skillId, decisionId, event.versionId, event.generation, payload.to, JSON.stringify(payload), forwardPayloadHash(payload), currentTraceId()],
   );
   const effectId =
     inserted.rows[0]?.id ?? (await tx.query<{ id: string }>("select id from outbox_effects where effect_key = $1 and agent_id = $2", [key, event.agentId])).rows[0]?.id;
   if (effectId === undefined) throw new Error("The outbox effect could not be recorded.");
+  log.info("outbox.effect_created", { effectId, decisionId, eventId: event.id, skillId: event.skillId, created: inserted.rows[0] !== undefined });
   await enqueueJob(tx, { kind: "outbox.send", agentId: event.agentId, refId: effectId, payload: { effectId } });
+  return effectId;
 }
 
 /**
  * Gives every admitted message whose `mail.decide` job failed for good a `review` decision with the reason `decide_failed`,
  * so a message the platform acknowledged never ends with no trace for its owner: it shows in Activity as held for them,
  * and nothing is forwarded for it. A message that already has a decision, and one that arrived while its skill was paused
- * (it never had a job), is left alone. Safe to run again and from several workers. Returns how many decisions it wrote.
+ * (it never had a job), is left alone. Safe to run again and from several workers. Returns how many decisions it wrote. The
+ * decision carries the message's own trace id, since the sweep that writes it serves no request of its own, and so does the
+ * `mail.decide_failed_recorded` line logged for each.
  */
 export async function recordFailedDecisions(db: Queryable): Promise<number> {
-  const { rowCount } = await db.query(
-    `insert into decisions (event_id, agent_id, skill_id, version_id, generation, mode, action, reason)
-     select e.id, e.agent_id, e.skill_id, e.version_id, e.generation, e.mode, 'review', 'decide_failed'
+  const { rows } = await db.query<{ id: string; event_id: string; agent_id: string; trace_id: string | null }>(
+    `insert into decisions (event_id, agent_id, skill_id, version_id, generation, mode, action, reason, trace_id)
+     select e.id, e.agent_id, e.skill_id, e.version_id, e.generation, e.mode, 'review', 'decide_failed', e.trace_id
      from inbound_events e
      where e.status = 'admitted' and e.mode <> 'paused'
        and exists (select 1 from jobs j where j.kind = 'mail.decide' and j.ref_id = e.id::text and j.status = 'failed')
        and not exists (select 1 from decisions d where d.event_id = e.id)
-     on conflict (event_id) do nothing`,
+     on conflict (event_id) do nothing
+     returning id, event_id, agent_id, trace_id`,
   );
-  return rowCount ?? 0;
+  for (const row of rows) {
+    withLogContext({ traceId: row.trace_id ?? undefined, agentId: row.agent_id }, () =>
+      log.warn("mail.decide_failed_recorded", { eventId: row.event_id, decisionId: row.id, action: "review", reason: "decide_failed" }),
+    );
+  }
+  return rows.length;
 }

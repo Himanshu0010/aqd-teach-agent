@@ -11,8 +11,13 @@
 // - it is not held back by quiet hours or the daily cap, since the owner is waiting for it.
 //
 // The shared agent address is never offered: mail to it would loop into the agent's own inbox.
+//
+// Logs `email_verification.sent` (the notice that carries the code, the sends left), `email_verification.refused` (a reason code),
+// `email_verification.verified`, `email_verification.failed` (wrong, expired, no challenge, tries left) and
+// `email_verification.locked` (the last try was used). Never the code, never the address unmasked.
 import { randomInt, randomUUID, timingSafeEqual } from "node:crypto";
 import * as v from "valibot";
+import { log } from "../../log";
 import { agentEmailAddress } from "../config";
 import { EmailAddress } from "../contracts";
 import { withTransaction } from "../db";
@@ -61,9 +66,13 @@ export type StartedVerification = {
 export async function startEmailVerification(db: pg.Pool, agentId: string, addressInput: string, options: { now?: Date } = {}): Promise<StartedVerification> {
   const now = options.now ?? new Date();
   const parsed = v.safeParse(EmailAddress, addressInput);
-  if (!parsed.success) throw new EmailVerificationError("invalid_address", "That does not look like an email address.");
+  const refuse = (code: EmailVerificationErrorCode, message: string) => {
+    log.warn("email_verification.refused", { reason: code });
+    return new EmailVerificationError(code, message);
+  };
+  if (!parsed.success) throw refuse("invalid_address", "That does not look like an email address.");
   const address = parsed.output;
-  if (safeSharedAddress() === address) throw new EmailVerificationError("shared_address", "That is the agent's own address. Use an address of yours.");
+  if (safeSharedAddress() === address) throw refuse("shared_address", "That is the agent's own address. Use an address of yours.");
 
   return withTransaction(db, async (tx) => {
     // One at a time per agent: two requests at once must not both fit under the hourly limit.
@@ -74,7 +83,7 @@ export async function startEmailVerification(db: pg.Pool, agentId: string, addre
     );
     if (recent.rows.length >= MAX_CODE_SENDS_PER_HOUR) {
       const minutes = Math.max(1, Math.ceil((recent.rows[0]!.created_at.getTime() + HOUR_MS - now.getTime()) / 60_000));
-      throw new EmailVerificationError("rate_limited", `You have asked for ${MAX_CODE_SENDS_PER_HOUR} codes in the last hour. Try again in ${minutes} minute${minutes === 1 ? "" : "s"}.`);
+      throw refuse("rate_limited", `You have asked for ${MAX_CODE_SENDS_PER_HOUR} codes in the last hour. Try again in ${minutes} minute${minutes === 1 ? "" : "s"}.`);
     }
     const code = String(randomInt(0, 1_000_000)).padStart(6, "0");
     const expiresAt = new Date(now.getTime() + EMAIL_CODE_TTL_MS);
@@ -102,7 +111,10 @@ export async function startEmailVerification(db: pg.Pool, agentId: string, addre
       now,
     });
     await enqueueNoticeSend(tx, notice!);
-    return { address, expiresAt, sendsLeft: MAX_CODE_SENDS_PER_HOUR - (recent.rows.length + 1) };
+    const sendsLeft = MAX_CODE_SENDS_PER_HOUR - (recent.rows.length + 1);
+    // The address is masked by the sink (`o…@acme.test`); the code is in no field.
+    log.info("email_verification.sent", { noticeId: notice!.id, address, sendsLeft, expiresInMs: EMAIL_CODE_TTL_MS });
+    return { address, expiresAt, sendsLeft };
   });
 }
 
@@ -116,7 +128,10 @@ type ChallengeRow = { address: string; code_hash: string; attempts: number; expi
 export async function verifyEmailCode(db: pg.Pool, agentId: string, codeInput: string, options: { now?: Date } = {}): Promise<string> {
   const now = options.now ?? new Date();
   const code = codeInput.trim();
-  if (!/^\d{6}$/.test(code)) throw new EmailVerificationError("invalid_code", "The code is six digits.");
+  if (!/^\d{6}$/.test(code)) {
+    log.warn("email_verification.failed", { reason: "invalid_code" });
+    throw new EmailVerificationError("invalid_code", "The code is six digits.");
+  }
 
   // The failure is decided inside the transaction and thrown after it commits, so the counted try is kept.
   const outcome = await withTransaction(db, async (tx): Promise<{ ok: true; address: string } | { ok: false; error: EmailVerificationError }> => {
@@ -147,7 +162,13 @@ export async function verifyEmailCode(db: pg.Pool, agentId: string, codeInput: s
     await tx.query("delete from email_challenges where agent_id = $1", [agentId]);
     return { ok: true, address: challenge.address };
   });
-  if (!outcome.ok) throw outcome.error;
+  if (!outcome.ok) {
+    const { code: reason } = outcome.error;
+    if (reason === "too_many_attempts") log.warn("email_verification.locked", { reason });
+    else log.warn("email_verification.failed", { reason });
+    throw outcome.error;
+  }
+  log.info("email_verification.verified", { address: outcome.address });
   return outcome.address;
 }
 

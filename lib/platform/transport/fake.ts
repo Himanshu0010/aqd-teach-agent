@@ -1,6 +1,6 @@
 // An in-memory transport for tests and for running the platform without a mail provider. It records every send and
 // plays scripted outcomes, so tests can drive each path of the outbox: accept, reject, unknown, throw, and delay.
-import { describeError, type MailMessage, type MailTransport, type SendOutcome } from "./types";
+import { describeError, logTransportResponse, type MailMessage, type MailTransport, type SendOutcome } from "./types";
 
 export type FakeBehavior =
   | { kind: "accept"; providerMessageId?: string | null }
@@ -48,8 +48,11 @@ export class FakeTransport implements MailTransport {
     const record: RecordedSend = { message: { ...message } };
     this.calls.push(record);
     const behavior = this.queue.shift() ?? this.fallback;
+    const started = performance.now();
     try {
       record.outcome = await this.play(behavior, signal);
+      // The same line a real transport writes, so a test (or a deployment without a provider) sees the whole send in its trace.
+      logTransportResponse(this.kind, { outcome: record.outcome.status, durationMs: Math.round(performance.now() - started) });
       return record.outcome;
     } catch (error) {
       record.thrown = error instanceof Error ? error : new Error(describeError(error));

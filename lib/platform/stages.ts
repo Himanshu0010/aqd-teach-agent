@@ -9,9 +9,16 @@
 // never commits.
 //
 // Runs only in the platform worker: it boots the platform Flue runtime (lib/platform/flue.ts) on first use.
+//
+// Each call logs under the job's trace (docs/platform/ARCHITECTURE.md, "Logs and traces"): `stage.started` (stage, attempt id, the
+// attempt's number for this input, whether it continues an open attempt, the model, the budget) and `stage.finished` (outcome,
+// duration, the model actually called, turns, tokens and estimated cost, and for an invalid result which check refused it and the
+// schema paths that failed, never the values). A call answered by an attempt that had already settled logs `stage.finished` with
+// `cached: true` and no model call.
 import { randomUUID } from "node:crypto";
 import { AgentInstanceExistsError, AgentInstanceNotFoundError, AgentRunError, FlueError, init, type AgentReply, type DispatchReceipt } from "@flue/runtime";
 import * as v from "valibot";
+import { currentTraceId, log } from "../log";
 import { PLATFORM_AGENT_NAMES, STAGE_PARTS, STAGE_SIGNAL_TYPE, type PlatformAgentName } from "../../agents/platform/common";
 import { reviewerAttachmentFor } from "../../agents/platform/evidence-reviewer";
 import { isAttachmentStillCurrent, type AttachmentChecker } from "./attachment-check";
@@ -27,7 +34,8 @@ import {
 } from "./contracts";
 import type { Queryable } from "./db";
 import { digestOf, sha256Hex } from "./digest";
-import { forgetStageUsage, platformAgent, stageUsage, startPlatformFlue } from "./flue";
+import { platformModels } from "./config";
+import { forgetStageUsage, platformAgent, stageModel, stageUsage, startPlatformFlue, type StageUsage } from "./flue";
 import {
   ClassifyInput,
   EvidenceBatchInput,
@@ -71,7 +79,44 @@ export type StageEvent = {
   /** True when the call re-attached to an attempt that had already been dispatched. */
   reattached: boolean;
   durationMs: number;
+  /** The model the attempt called (or is configured to call); absent when no model was involved. */
+  model?: string;
+  /** What the model used for the attempt in this process; absent when it made no call here. */
+  usage?: StageUsage;
 };
+
+/** Which check refused a result, and where: schema paths only, never the rejected values. */
+type Diagnosis = { check?: "schema" | "acceptance" | "finalize"; issuePaths?: string[] };
+
+/** A path segment as a log line may carry it: a field name or an index. A record key the model chose could be any text, so it is `*`. */
+const PATH_SEGMENT = /^[A-Za-z0-9_-]{1,40}$/;
+const issuePaths = (issues: readonly v.BaseIssue<unknown>[]): string[] =>
+  issues.slice(0, 10).map(
+    (issue) =>
+      issue.path
+        // Valibot reports a record's entries as `object` paths, so a key is kept only when it has the shape of a field name.
+        ?.map((item) => (PATH_SEGMENT.test(String(item.key)) && item.type !== "map" && item.type !== "unknown" ? String(item.key) : "*"))
+        .join(".")
+        .slice(0, 120) || "result",
+  );
+
+/** The model a stage is configured with (PLATFORM_MODEL and its per-stage overrides), for the line written before any call is made. */
+function configuredModel(stage: StageName): string | undefined {
+  try {
+    const models = platformModels();
+    const byStage: Record<StageName, string> = {
+      interpret: models.default,
+      research: models.default,
+      synthesis: models.synth,
+      classify: models.classify,
+      memory_review: models.memory,
+      owner_summary: models.summary,
+    };
+    return byStage[stage];
+  } catch {
+    return undefined;
+  }
+}
 
 export type PlatformStagesOptions = {
   db: Queryable;
@@ -536,7 +581,8 @@ const isRefusal = (error: unknown): error is FlueError => {
 // ---------------------------------------------------------------------------------------------------------------
 
 type Settled<O> = { kind: "settled"; row: AttemptRow; value: O };
-type Open = { kind: "open"; row: AttemptRow };
+/** An attempt to run: `seq` is its number among this job's attempts for the same input (2 and up are retries), `fresh` that this call froze it. */
+type Open = { kind: "open"; row: AttemptRow; seq: number; fresh: boolean };
 
 export function createPlatformStages(options: PlatformStagesOptions): PlatformStagesRunner {
   const { db } = options;
@@ -569,14 +615,14 @@ export function createPlatformStages(options: PlatformStagesOptions): PlatformSt
         const stored = v.safeParse(spec.outputSchema, row.result);
         if (stored.success) return { kind: "settled", row, value: stored.output };
       }
-      const open = rows.find((row) => row.status === "frozen" || row.status === "dispatched");
-      if (open) return { kind: "open", row: open };
+      const openIndex = rows.findIndex((row) => row.status === "frozen" || row.status === "dispatched");
+      if (openIndex !== -1) return { kind: "open", row: rows[openIndex]!, seq: rows.length - openIndex, fresh: false };
 
       const attemptId = randomUUID();
       try {
         const { rows: inserted } = await query<AttemptRow>(
-          `insert into stage_attempts (id, job_id, agent_id, attachment_revision, stage, flue_agent, instance_id, idempotency_key, input_digest)
-           values ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+          `insert into stage_attempts (id, job_id, agent_id, attachment_revision, stage, flue_agent, instance_id, idempotency_key, input_digest, trace_id)
+           values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
            returning ${ATTEMPT_COLUMNS}`,
           [
             attemptId,
@@ -588,9 +634,10 @@ export function createPlatformStages(options: PlatformStagesOptions): PlatformSt
             `${spec.stage}-${attemptId}`,
             attemptKey(spec.stage, scope.jobId, inputDigest, rows.length + 1),
             inputDigest,
+            currentTraceId(),
           ],
         );
-        return { kind: "open", row: inserted[0]! };
+        return { kind: "open", row: inserted[0]!, seq: rows.length + 1, fresh: true };
       } catch (error) {
         // A concurrent call froze the same attempt number first: look again and continue its attempt.
         if (!isUniqueViolation(error)) throw error;
@@ -646,40 +693,98 @@ export function createPlatformStages(options: PlatformStagesOptions): PlatformSt
     await startPlatformFlue();
     const acquired = await acquire(spec, scope, input, inputDigest);
     if (acquired.kind === "settled") {
-      return report(spec, acquired.row.id, { ok: true, value: acquired.value, attemptId: acquired.row.id }, true, started);
+      return report(spec, acquired.row.id, { ok: true, value: acquired.value, attemptId: acquired.row.id }, true, started, { cached: true });
     }
     const row = acquired.row;
     const reattached = receiptOf(row) !== null;
-    const outcome = await execute(spec, input, row, messageBody);
-    await recordUsage(row, outcome);
-    return report(spec, row.id, outcome, reattached, started);
+    const configured = configuredModel(spec.stage);
+    log.info("stage.started", {
+      stage: spec.stage,
+      attemptId: row.id,
+      stageAttempt: acquired.seq,
+      resumed: !acquired.fresh,
+      reattached,
+      ...(configured === undefined ? {} : { model: configured }),
+      budgetMs: budgets[spec.stage],
+    });
+    const diagnosis: Diagnosis = {};
+    const outcome = await execute(spec, input, row, messageBody, diagnosis);
+    const usage = await recordUsage(row, outcome);
+    return report(spec, row.id, outcome, reattached, started, { model: usage.model ?? configured, usage: usage.usage, diagnosis });
   }
 
   /**
-   * Writes what the model used for the attempt (counts, tokens, estimated cost, model time) next to it, never any content.
-   * An attempt that is only waiting (a timeout) keeps its running total; a finished one is written and forgotten. Best
-   * effort: measuring must never change what a stage returns.
+   * Writes what the model used for the attempt (counts, tokens, estimated cost, model time) next to it, never any content, and
+   * returns it with the model the instance called, for the stage's log line. An attempt that is only waiting (a timeout) keeps its
+   * running total; a finished one is written and forgotten. Best effort: measuring must never change what a stage returns.
    */
-  async function recordUsage<O>(row: AttemptRow, outcome: StageResult<O>): Promise<void> {
+  async function recordUsage<O>(row: AttemptRow, outcome: StageResult<O>): Promise<{ usage?: StageUsage; model?: string }> {
+    const usage = stageUsage(row.instance_id);
+    const model = stageModel(row.instance_id);
     try {
-      const usage = stageUsage(row.instance_id);
       if (usage !== undefined) await query("update stage_attempts set usage = $3::jsonb where id = $1 and agent_id = $2", [row.id, row.agent_id, JSON.stringify(usage)]);
       if (outcome.ok || outcome.reason !== "timeout") forgetStageUsage(row.instance_id);
     } catch {
       // The database was unreachable for a moment, or the column is not there yet: the attempt itself is already settled.
     }
+    return { ...(usage === undefined ? {} : { usage }), ...(model === undefined ? {} : { model }) };
   }
 
-  function report<I, O>(spec: StageSpec<I, O>, attemptId: string, result: StageResult<O>, reattached: boolean, started: number): StageResult<O> {
+  type ReportExtra = { cached?: boolean; model?: string; usage?: StageUsage; diagnosis?: Diagnosis };
+
+  /** Tells the observer, and logs `stage.finished`: a warning for a timeout or a failure, an error for a result the checks refused. */
+  function report<I, O>(spec: StageSpec<I, O>, attemptId: string, result: StageResult<O>, reattached: boolean, started: number, extra: ReportExtra = {}): StageResult<O> {
+    const outcome = result.ok ? ("settled" as const) : result.reason;
+    const durationMs = now().getTime() - started;
     try {
-      options.onStage?.({ stage: spec.stage, attemptId, outcome: result.ok ? "settled" : result.reason, reattached, durationMs: now().getTime() - started });
+      const { usage, model, diagnosis } = extra;
+      const fields = {
+        stage: spec.stage,
+        attemptId,
+        outcome,
+        reattached,
+        durationMs,
+        ...(extra.cached ? { cached: true } : {}),
+        ...(model === undefined ? {} : { model }),
+        ...(usage === undefined
+          ? {}
+          : {
+              turns: usage.turns,
+              failedTurns: usage.failedTurns,
+              inputTokens: usage.input,
+              outputTokens: usage.output,
+              cacheReadTokens: usage.cacheRead,
+              cacheWriteTokens: usage.cacheWrite,
+              totalTokens: usage.totalTokens,
+              costUsd: usage.cost,
+              modelMs: usage.modelMs,
+            }),
+        ...(diagnosis?.check === undefined ? {} : { check: diagnosis.check }),
+        ...(diagnosis?.issuePaths === undefined ? {} : { issuePaths: diagnosis.issuePaths }),
+      };
+      if (outcome === "settled") log.info("stage.finished", fields);
+      else if (outcome === "invalid_result" || outcome === "missing_result") log.error("stage.finished", fields);
+      else log.warn("stage.finished", fields);
+    } catch {
+      // Logging never changes a stage's outcome.
+    }
+    try {
+      options.onStage?.({
+        stage: spec.stage,
+        attemptId,
+        outcome,
+        reattached,
+        durationMs,
+        ...(extra.model === undefined ? {} : { model: extra.model }),
+        ...(extra.usage === undefined ? {} : { usage: extra.usage }),
+      });
     } catch {
       // An observer must never change a stage's outcome.
     }
     return result;
   }
 
-  async function execute<I, O>(spec: StageSpec<I, O>, input: I, row: AttemptRow, messageBody: string): Promise<StageResult<O>> {
+  async function execute<I, O>(spec: StageSpec<I, O>, input: I, row: AttemptRow, messageBody: string, diagnosis: Diagnosis): Promise<StageResult<O>> {
     const agent = platformAgent(spec.agentName);
     const parseSettled = (result: unknown): O | undefined => {
       const stored = v.safeParse(spec.outputSchema, result);
@@ -755,13 +860,23 @@ export function createPlatformStages(options: PlatformStagesOptions): PlatformSt
     const raw = reply.data[STAGE_PARTS[spec.stage]]?.at(-1);
     if (raw === undefined) return fail(row, parseSettled, "missing_result", `The model finished without calling the ${spec.stage} result tool.`);
     const checked = v.safeParse(spec.outputSchema, raw);
-    if (!checked.success) return fail(row, parseSettled, "invalid_result", `The result does not match its schema: ${schemaProblem(checked.issues)}`);
+    if (!checked.success) {
+      Object.assign(diagnosis, { check: "schema", issuePaths: issuePaths(checked.issues) } satisfies Diagnosis);
+      return fail(row, parseSettled, "invalid_result", `The result does not match its schema: ${schemaProblem(checked.issues)}`);
+    }
     const problem = spec.problem(input, checked.output);
-    if (problem !== null) return fail(row, parseSettled, "invalid_result", problem);
+    if (problem !== null) {
+      // The problem names ids the model cited, which can be anything it wrote: the log line says only which kind of check refused it.
+      diagnosis.check = "acceptance";
+      return fail(row, parseSettled, "invalid_result", problem);
+    }
 
     // The committed value must parse again: a settled result is replayed through the same schema (see `acquire`).
     const finalized = v.safeParse(spec.outputSchema, spec.finalize ? await spec.finalize(input, checked.output) : checked.output);
-    if (!finalized.success) return fail(row, parseSettled, "invalid_result", `The settled result does not match its schema: ${schemaProblem(finalized.issues)}`);
+    if (!finalized.success) {
+      Object.assign(diagnosis, { check: "finalize", issuePaths: issuePaths(finalized.issues) } satisfies Diagnosis);
+      return fail(row, parseSettled, "invalid_result", `The settled result does not match its schema: ${schemaProblem(finalized.issues)}`);
+    }
     const value = finalized.output;
     const { rowCount } = await query(
       `update stage_attempts set status = 'settled', result = $3::jsonb, error = null, updated_at = $4
