@@ -38,16 +38,6 @@ export function gmailFor(connection: Connection): GmailEvidenceSource {
   return new ComposioGmailSource(new ComposioConnectClient());
 }
 
-/**
- * The health reading as one human line: the queue, the oldest due job, sends and notices nobody has settled, recent failures, and
- * what is running. The process logs the structured `worker.health` event instead; this is for a person reading a terminal.
- */
-export function formatHealthLine(health: WorkerHealth): string {
-  const oldest = health.oldestQueuedAgeMs === null ? "none" : `${Math.round(health.oldestQueuedAgeMs / 1000)}s`;
-  const line = `health queued=${health.queued} oldest_queued_age=${oldest} unknown_effects=${health.unknownEffects} unknown_notices=${health.unknownNotices} failed_jobs_24h=${health.failedJobs} in_flight=${health.inFlight} overdue_schedules=${health.overdueSchedules} stalled_jobs=${health.stalledJobs} dead_jobs=${health.deadJobs}`;
-  return health.alerts.length === 0 ? line : `${line} ALERT: ${health.alerts.join("; ")}`;
-}
-
 export type WorkerProcess = {
   worker: PlatformWorker;
   /** Stops the worker and closes the database pool. Safe to call more than once. */
@@ -56,9 +46,10 @@ export type WorkerProcess = {
 
 /**
  * Starts everything the worker process needs and returns it running. Throws, naming the variable and never its value, when
- * the configuration is not usable, before any job is leased (and before anything is logged).
+ * the configuration is not usable, before any job is leased (and before anything is logged). The health reading is logged
+ * every `healthIntervalMs` (a minute; tests shorten it) as the `worker.health` event and nothing else: there is no plain line.
  */
-export async function startWorkerProcess(logger: WorkerLogger = log): Promise<WorkerProcess> {
+export async function startWorkerProcess(logger: WorkerLogger = log, options: { healthIntervalMs?: number } = {}): Promise<WorkerProcess> {
   if (!platformDatabaseUrl()) throw new Error("AQD_PLATFORM_DATABASE_URL is not set; the platform worker needs its PostgreSQL database.");
   // Fail now, not at the first job, on settings the loop would otherwise only trip over later. Three of them are the personal layer's:
   // a bad AQD_OWNER_TURN_RETENTION_DAYS would stop the owner-data purge every hour with a log line, a bad AQD_MEMORY_REVIEW would stop
@@ -107,7 +98,7 @@ export async function startWorkerProcess(logger: WorkerLogger = log): Promise<Wo
       .health()
       .then((health) => logHealth(logger, health))
       .catch((error: unknown) => logger.error("health.failed", { error: error instanceof Error ? error.name : "Error" }));
-  }, HEALTH_INTERVAL_MS);
+  }, options.healthIntervalMs ?? HEALTH_INTERVAL_MS);
 
   let shutdown: Promise<void> | undefined;
   return {

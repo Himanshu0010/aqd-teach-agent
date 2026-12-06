@@ -28,7 +28,7 @@ In `.env` (from `.env.example`): `AQD_PLATFORM_DATABASE_URL=postgresql://postgre
 ```sh
 npm run platform:migrate
 npm run dev                         # the app on http://127.0.0.1:4310
-npm run platform:worker             # in a second terminal; one JSON line per event, a health line a minute
+npm run platform:worker             # in a second terminal; one JSON line per event, the worker.health event once a minute
 npm run platform:mail-sim -- --list                     # fixture mails
 npm run platform:mail-sim -- --fixture invoice-vendor   # sign and POST one to the local ingress, as the Email Worker would
 npm run platform:e2e                # the whole loop in process, in a scratch schema, in about a second

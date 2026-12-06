@@ -12,7 +12,7 @@ import { migrations } from "../lib/platform/migrations";
 import { stopPlatformFlue } from "../lib/platform/flue";
 import type { Connection } from "../lib/platform/connections";
 import { ComposioGmailSource, GmailConnectionError } from "../lib/platform/sources/gmail";
-import { failureOf, formatHealthLine, gmailFor, logHealth, startWorkerProcess } from "../scripts/platform-worker";
+import { failureOf, gmailFor, logHealth, startWorkerProcess } from "../scripts/platform-worker";
 import { recordingLogger, waitFor } from "./fixtures/platform-inbox/worker-harness";
 import { testDatabaseUrl, withTestSchema } from "./helpers/platform-db";
 import { newAgent } from "./helpers/platform-fixtures";
@@ -53,24 +53,6 @@ const CLEAN_ENV = { COMPOSIO_API_KEY: undefined, COMPOSION_API_KEY: undefined, A
 
 // ---------------------------------------------------------------------------------------------------------------
 // Pieces
-
-test("the health line carries the queue, the oldest due job, unknown sends and notices, recent failures, and what is running", () => {
-  assert.equal(
-    formatHealthLine({ queued: 3, oldestQueuedAgeMs: 12_400, unknownEffects: 1, unknownNotices: 0, failedJobs: 2, inFlight: 4, overdueSchedules: 0, stalledJobs: 0, deadJobs: 0, alerts: [] }),
-    "health queued=3 oldest_queued_age=12s unknown_effects=1 unknown_notices=0 failed_jobs_24h=2 in_flight=4 overdue_schedules=0 stalled_jobs=0 dead_jobs=0",
-  );
-  assert.equal(
-    formatHealthLine({ queued: 0, oldestQueuedAgeMs: null, unknownEffects: 0, unknownNotices: 2, failedJobs: 0, inFlight: 0, overdueSchedules: 0, stalledJobs: 0, deadJobs: 0, alerts: [] }),
-    "health queued=0 oldest_queued_age=none unknown_effects=0 unknown_notices=2 failed_jobs_24h=0 in_flight=0 overdue_schedules=0 stalled_jobs=0 dead_jobs=0",
-  );
-  assert.equal(
-    formatHealthLine({
-      queued: 9, oldestQueuedAgeMs: 90_000, unknownEffects: 1, unknownNotices: 1, failedJobs: 0, inFlight: 4, overdueSchedules: 0, stalledJobs: 0, deadJobs: 0,
-      alerts: ["the oldest due job has waited 90 s", "1 send(s) with an unknown outcome need a person", "1 notice(s) to an owner with an unknown outcome in the last 24 hours need a person"],
-    }),
-    "health queued=9 oldest_queued_age=90s unknown_effects=1 unknown_notices=1 failed_jobs_24h=0 in_flight=4 overdue_schedules=0 stalled_jobs=0 dead_jobs=0 ALERT: the oldest due job has waited 90 s; 1 send(s) with an unknown outcome need a person; 1 notice(s) to an owner with an unknown outcome in the last 24 hours need a person",
-  );
-});
 
 test("the health event carries the reading's numbers and its alerts, and is a warning only while there is an alert", () => {
   const quiet = recordingLogger();
@@ -145,6 +127,37 @@ test("the process refuses to start on a configuration it cannot use, before it l
     await assert.rejects(() => startWorkerProcess(quiet.logger), /AQD_AGENT_EMAIL_ADDRESS must be an email address/);
   });
   assert.deepEqual(quiet.events, [], "nothing was started or logged");
+});
+
+test("the health reading is logged only as the worker.health event: no plain health line reaches stdout", { skip }, async () => {
+  const admin = new pg.Pool({ connectionString: testDatabaseUrl()!, max: 1 });
+  const schema = `t_${randomUUID().replaceAll("-", "")}`;
+  await admin.query(`create schema ${schema}`);
+  const log = recordingLogger();
+  // Everything still reaches stdout (the test runner reports through it); what was written is only looked at.
+  const written: string[] = [];
+  const write = process.stdout.write.bind(process.stdout);
+  process.stdout.write = ((chunk: string | Uint8Array, ...rest: unknown[]) => {
+    written.push(typeof chunk === "string" ? chunk : Buffer.from(chunk).toString("utf8"));
+    return (write as (...args: unknown[]) => boolean)(chunk, ...rest);
+  }) as typeof process.stdout.write;
+  try {
+    await withEnv({ ...CLEAN_ENV, AQD_PLATFORM_DATABASE_URL: urlFor(schema) }, async () => {
+      const running = await startWorkerProcess(log.logger, { healthIntervalMs: 50 });
+      try {
+        await waitFor(async () => log.named("worker.health").length >= 2, 10_000, "two health readings");
+      } finally {
+        await running.shutdown();
+      }
+    });
+    const [health] = log.named("worker.health");
+    assert.deepEqual(Object.keys(health!.fields), ["queued", "oldestQueuedAgeMs", "unknownEffects", "unknownNotices", "failedJobs", "inFlight", "overdueSchedules", "stalledJobs", "deadJobs", "alerts"]);
+    assert.ok(!written.some((chunk) => /(^|\n)health queued=|oldest_queued_age=/.test(chunk)), written.join(""));
+  } finally {
+    process.stdout.write = write;
+    await admin.query(`drop schema if exists ${schema} cascade`);
+    await admin.end();
+  }
 });
 
 test("the process migrates an empty database, runs the real handlers, and stops cleanly, twice over", { skip }, async () => {
