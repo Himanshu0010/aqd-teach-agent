@@ -33,7 +33,7 @@
 import { randomBytes } from "node:crypto";
 import type pg from "pg";
 import { ValiError } from "valibot";
-import { agentEmailAddress } from "./config";
+import { agentEmailAddress, ConfigError } from "./config";
 import type { Connection } from "./connections";
 import { parseJobPayload, type JobKind } from "./contracts";
 import { CohortsNotAssignedError, EvidenceSourceNotFoundError } from "./evidence";
@@ -231,6 +231,13 @@ export type WorkerHealth = {
   oldestQueuedAgeMs: number | null;
   /** Effects whose send outcome is unknown and needs an operator. */
   unknownEffects: number;
+  /**
+   * Notices to an owner (a digest, a reminder, a verification code) that became unknown in the last 24 hours: sent for all anyone can tell,
+   * or not. They are never sent again by themselves, so someone has to look at the channel. Only the last day counts, as for failed jobs:
+   * a notice has no operator route that settles it (only a late answer from the bot can), and one that is unknown stays in the ledger for
+   * 90 days, so counting it for as long would keep the alert on every line of the health output for three months about something nobody can act on.
+   */
+  unknownNotices: number;
   /** Jobs that failed for good in the last 24 hours. */
   failedJobs: number;
   /** Handlers running in this process right now. */
@@ -249,6 +256,7 @@ export function healthAlerts(health: Omit<WorkerHealth, "alerts">): string[] {
     alerts.push(`the oldest due job has waited ${Math.round(health.oldestQueuedAgeMs / 1000)} s`);
   }
   if (health.unknownEffects > 0) alerts.push(`${health.unknownEffects} send(s) with an unknown outcome need a person`);
+  if (health.unknownNotices > 0) alerts.push(`${health.unknownNotices} notice(s) to an owner with an unknown outcome in the last 24 hours need a person`);
   if (health.failedJobs > 0) alerts.push(`${health.failedJobs} job(s) failed for good in the last 24 hours`);
   return alerts;
 }
@@ -256,6 +264,12 @@ export function healthAlerts(health: Omit<WorkerHealth, "alerts">): string[] {
 export interface PlatformWorker {
   /** The lease owner this worker records on every job it leases. */
   readonly owner: string;
+  /**
+   * The job kinds this worker has a handler for, whether its own or one a caller supplied. A kind that is not listed is never leased: its
+   * jobs wait in the queue for a worker that runs it. Every kind of `JobKind` is listed for a worker built with no overrides, and a test
+   * holds that, because a kind with no handler is a feature that queues work and silently never does it.
+   */
+  readonly handledKinds: readonly JobKind[];
   /** Starts the loop and returns. Throws when the worker was already stopped. */
   start(): Promise<void>;
   /**
@@ -343,6 +357,9 @@ class Worker implements PlatformWorker {
   /** Whether the worker itself decides if mail decisions can be leased (no handler of its own was supplied for them). */
   private readonly gatesDecisions: boolean;
   private readonly handlers: HandlerMap;
+  get handledKinds(): readonly JobKind[] {
+    return (Object.keys(this.handlers) as JobKind[]).filter((kind) => this.handlers[kind] !== undefined);
+  }
   /** Every handler this process is running. A set of runs, not a map by job id: a lapsed lease can be leased to this worker again while the first handler still runs. */
   private readonly running = new Set<Running>();
   private readonly evidenceGates = new Map<string, Gate>();
@@ -941,11 +958,12 @@ class Worker implements PlatformWorker {
   // -- health ------------------------------------------------------------------------------------------------------
 
   async health(): Promise<WorkerHealth> {
-    const { rows } = await this.pool.query<{ queued: number; oldest_ms: number | null; unknown_effects: number; failed_jobs: number }>(
+    const { rows } = await this.pool.query<{ queued: number; oldest_ms: number | null; unknown_effects: number; unknown_notices: number; failed_jobs: number }>(
       `select
          (select count(*) from jobs where status = 'queued')::int as queued,
          (select (extract(epoch from (now() - min(run_after))) * 1000)::float8 from jobs where status = 'queued' and run_after <= now()) as oldest_ms,
          (select count(*) from outbox_effects where status = 'unknown')::int as unknown_effects,
+         (select count(*) from owner_notices where status = 'unknown' and updated_at > now() - interval '24 hours')::int as unknown_notices,
          (select count(*) from jobs where status = 'failed' and updated_at > now() - interval '24 hours')::int as failed_jobs`,
     );
     const row = rows[0]!;
@@ -953,6 +971,7 @@ class Worker implements PlatformWorker {
       queued: row.queued,
       oldestQueuedAgeMs: row.oldest_ms === null ? null : Math.max(0, Math.round(row.oldest_ms)),
       unknownEffects: row.unknown_effects,
+      unknownNotices: row.unknown_notices,
       failedJobs: row.failed_jobs,
       inFlight: this.running.size,
     };
@@ -995,6 +1014,8 @@ function isPermanent(error: unknown): boolean {
  */
 function describeFailure(error: unknown): string {
   if (error instanceof PermanentJobError) return error.message.slice(0, 200);
+  // A setting that cannot be used: its message names the variable (never its value), which is what the operator needs to see.
+  if (error instanceof ConfigError) return error.message.slice(0, 200);
   const name = error instanceof Error ? error.name : "Error";
   const code = (error as { code?: unknown } | null)?.code;
   return (typeof code === "string" && /^[A-Za-z0-9_]{1,40}$/.test(code) ? `${name} ${code}` : name).slice(0, 200);

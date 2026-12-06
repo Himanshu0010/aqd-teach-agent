@@ -30,7 +30,7 @@ import { MAX_ERROR_LENGTH, deadline, describeError, type MailTransport, type Sen
 import { findUserById } from "../../auth";
 import { getOwnerSettings, ownerZone } from "./profile";
 import { cutText } from "./refusals";
-import { localParts, wallTimeToInstant } from "./time";
+import { afterQuietHours, isCursorTimestamp, isQuiet, localParts, wallTimeToInstant } from "./time";
 
 export type NoticeKind = "daily_digest" | "weekly_review" | "review_reminder" | "shadow_check" | "reminder" | "email_code";
 /** The kinds that come from a schedule: they respect quiet hours and the daily cap. */
@@ -173,7 +173,9 @@ export type QueueNoticeInput = {
 
 export type QueueNoticeResult =
   | { status: "queued" | "suppressed" | "duplicate"; notice: OwnerNotice }
-  | { status: "capped"; sentToday: number; cap: number };
+  | { status: "capped"; sentToday: number; cap: number }
+  /** A reminder whose schedule was cancelled, or whose note was cleared, after the job read it (CANCEL REMINDERS, FORGET ALL): nothing is recorded. */
+  | { status: "gone" };
 
 /**
  * Records one notice of a schedule, or says why not. In one transaction under a lock on the agent (two occurrences recorded at
@@ -184,13 +186,31 @@ export type QueueNoticeResult =
  * - no destination, or a cap of zero (the owner turned the agent's own messages off), records it `suppressed` with channel
  *   `none`, so the dashboard shows what would have been said and why it was not;
  * - a cap that is reached returns `capped` and records nothing;
+ * - a reminder whose schedule is no longer there to say it (cancelled, or its note cleared) returns `gone` and records nothing: the job
+ *   read the schedule and its note some round trips ago, and CANCEL REMINDERS and FORGET ALL do not take the lock above, so what the job
+ *   holds can be stale. The check is made under the same lock a forget takes on the agent and a share lock on the schedule's row, so the
+ *   two either happen in this order (the check sees the cancel) or the other way (the cancel or forget then finds this notice, queued,
+ *   and stops it);
  * - otherwise it is `queued`, and for email the `notice.send` job is queued with it.
  */
+export async function queueOwnerNotice(db: Queryable, input: QueueNoticeInput & { kind: Exclude<ScheduledNoticeKind, "reminder"> }): Promise<Exclude<QueueNoticeResult, { status: "gone" }>>;
+export async function queueOwnerNotice(db: Queryable, input: QueueNoticeInput): Promise<QueueNoticeResult>;
 export async function queueOwnerNotice(db: Queryable, input: QueueNoticeInput): Promise<QueueNoticeResult> {
   return inTransaction(db, async (tx) => {
     await tx.query("select pg_advisory_xact_lock(hashtextextended($1, 0))", [`aqd.owner_notices:${input.agentId}`]);
     const existing = await tx.query<NoticeRow>(`select ${COLUMNS} from owner_notices where dedupe_key = $1`, [input.dedupeKey]);
     if (existing.rows[0]) return { status: "duplicate", notice: toNotice(existing.rows[0]) };
+    // A reminder carries the owner's own note: it is said only while its schedule still holds it. The note is also the one thing a forget clears.
+    if (input.kind === "reminder" && input.scheduleId !== undefined && input.scheduleId !== null) {
+      await tx.query("select 1 from personal_agents where id = $1 for no key update", [input.agentId]);
+      const schedule = await tx.query<{ status: string; note: string | null }>(
+        "select status, note from agent_schedules where id = $1 and agent_id = $2 for share",
+        [input.scheduleId, input.agentId],
+      );
+      const row = schedule.rows[0];
+      // A one-off is `done` from the moment its occurrence was queued, so `done` still says it; `cancelled` and `paused` do not.
+      if (row === undefined || (row.status !== "active" && row.status !== "done") || row.note === null) return { status: "gone" };
+    }
 
     const [settings, zone] = await Promise.all([getOwnerSettings(tx, input.agentId), ownerZone(tx, input.agentId)]);
     const subject = cutText(input.subject, MAX_SUBJECT_CHARS);
@@ -250,15 +270,20 @@ export async function getOwnerNotice(db: Queryable, agentId: string, noticeId: s
 
 const CURSOR_FORMAT = `'YYYY-MM-DD"T"HH24:MI:SS.US"Z"'`;
 const CURSOR = /^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{6}Z)\|([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/;
+/** The parts of a cursor this module handed out (its time and its notice id), or null for anything else: a time that is not a real one fails in the query's cast. */
+const cursorOf = (value: string): RegExpExecArray | null => {
+  const match = CURSOR.exec(value);
+  return match !== null && isCursorTimestamp(match[1]!) ? match : null;
+};
 /** True for a cursor this module handed out, so a route can refuse anything else before it reaches a query. */
-export const isNoticeCursor = (value: string): boolean => CURSOR.test(value);
+export const isNoticeCursor = (value: string): boolean => cursorOf(value) !== null;
 
 export type ListedNotice = OwnerNotice & { cursor: string };
 
 /** The agent's notices, newest first, with a cursor for the next page. Another agent's are never in it. */
 export async function listOwnerNotices(db: Queryable, agentId: string, options: { limit: number; before?: string }): Promise<ListedNotice[]> {
   const limit = Math.min(Math.max(Math.trunc(options.limit), 1), 100);
-  const cursor = options.before === undefined ? null : CURSOR.exec(options.before);
+  const cursor = options.before === undefined ? null : cursorOf(options.before);
   if (options.before !== undefined && cursor === null) throw new RangeError("The cursor is not one this list handed out.");
   const { rows } = await db.query<NoticeRow & { cursor: string }>(
     `select ${COLUMNS}, to_char(created_at at time zone 'UTC', ${CURSOR_FORMAT}) || '|' || id::text as cursor
@@ -309,6 +334,11 @@ export async function handleNoticeSend(db: pg.Pool, job: Job, options: NoticeSen
     await deferJob(db, job, new Date(now.getTime() + HOLD_RECHECK_MS));
     return "done";
   }
+  if (authorized !== null && "heldUntil" in authorized) {
+    // The owner is in their quiet hours: the job comes back when they end, again without spending an attempt.
+    await deferJob(db, job, authorized.heldUntil);
+    return "done";
+  }
   if (authorized === null) return "done";
   const outcome = await send(options, authorized.message);
   return settle(db, job, authorized, outcome, now);
@@ -323,7 +353,7 @@ function safeSharedAddress(): string | undefined {
 }
 
 /** Tx A: lock the notice, check everything that can have changed since it was recorded, and mark it `sending`. */
-async function authorize(db: pg.Pool, job: Job, noticeId: string, now: Date, from: string | undefined): Promise<Authorized | "held" | null> {
+async function authorize(db: pg.Pool, job: Job, noticeId: string, now: Date, from: string | undefined): Promise<Authorized | { heldUntil: Date } | "held" | null> {
   return withTransaction(db, async (tx) => {
     const { rows } = await tx.query<NoticeRow>(`select ${COLUMNS} from owner_notices where id = $1 and agent_id = $2 for update`, [noticeId, job.agentId]);
     const notice = rows[0];
@@ -350,6 +380,10 @@ async function authorize(db: pg.Pool, job: Job, noticeId: string, now: Date, fro
       await finish(tx, notice, "suppressed", { lastError: "destination_changed", now });
       return null;
     }
+    // Quiet hours are held at the moment a notice leaves, as they are at the bot's claim: a notice that the outbound stop (or a long retry)
+    // kept waiting would otherwise be sent the moment the stop lifts, at two in the morning for the owner. Its day-long expiry still applies.
+    const quiet = await quietHold(tx, notice, now);
+    if (quiet !== null) return { heldUntil: quiet };
     await tx.query(
       "update owner_notices set status = 'sending', attempts = attempts + 1, lease_until = $3, last_error = null, updated_at = $4 where id = $1 and agent_id = $2",
       [notice.id, notice.agent_id, new Date(now.getTime() + NOTICE_LEASE_MS), now],
@@ -359,6 +393,22 @@ async function authorize(db: pg.Pool, job: Job, noticeId: string, now: Date, fro
       message: { effectKey: sha256Hex(notice.id), from, to: notice.destination, subject: notice.subject ?? "A message from your agent", text: notice.body },
     };
   });
+}
+
+/**
+ * When the owner's quiet hours end, if a notice may not go out now because they are inside them; null when it may. The kinds that are
+ * not held are the ones the WhatsApp claim does not hold either: a verification code (the owner is waiting for it), a reminder whose
+ * schedule is `exact` (said at the minute they asked for), and the digest they asked to see now.
+ */
+async function quietHold(tx: Queryable, notice: NoticeRow, now: Date): Promise<Date | null> {
+  if (notice.kind === "email_code" || notice.dedupe_key.startsWith("digest_now:")) return null;
+  if (notice.kind === "reminder" && notice.schedule_id !== null) {
+    const exact = await tx.query("select 1 from agent_schedules where id = $1 and agent_id = $2 and exact", [notice.schedule_id, notice.agent_id]);
+    if (exact.rowCount === 1) return null;
+  }
+  const [settings, zone] = await Promise.all([getOwnerSettings(tx, notice.agent_id), ownerZone(tx, notice.agent_id)]);
+  const quiet = { start: settings.quietStart, end: settings.quietEnd };
+  return isQuiet(now, zone, quiet) ? afterQuietHours(now, zone, quiet) : null;
 }
 
 /**
@@ -452,7 +502,10 @@ async function finish(tx: Queryable, notice: Pick<NoticeRow, "id" | "agent_id" |
 // ---------------------------------------------------------------------------------------------------------------
 // WhatsApp: claimed by the bot
 
-export type ClaimedNotice = { id: string; phone: string; text: string };
+/** What the bot's short history of the chat keeps in place of a reminder's text: the text is the owner's own note, and a forget has to be able to reach every copy. */
+export const REMINDER_HISTORY_MARKER = "[reminder sent]";
+
+export type ClaimedNotice = { id: string; phone: string; text: string; logAs?: string };
 
 /**
  * The phones the bot serves, each with the owner of the account it belongs to. A notice is delivered only to a phone in this
@@ -471,6 +524,12 @@ type ClaimedRow = ClaimRow & { notify_channel: NoticeChannel };
  * sent to its new holder), and WhatsApp must still be the owner's channel (`destination_changed` otherwise, like an email notice
  * whose address was replaced). A notice that waited more than a day fails instead of arriving late. Concurrent claims never
  * receive the same notice.
+ *
+ * Quiet hours hold here too, not only when the occurrence runs: a notice recorded in the morning that a bot which was not running
+ * claims at night must not wake the owner. While the owner's clock is inside their quiet hours a notice stays `queued` (its
+ * day-long expiry still runs, and the sweep fails it) and is claimed once they end. Three kinds of notice are not held: a
+ * verification code, a reminder the owner asked for at an exact minute (`exact`), and the digest the owner asked to see now on the
+ * dashboard (its dedupe key starts with `digest_now:`). A held notice does not use up the claim's `limit`.
  */
 export async function claimWhatsAppNotices(db: Queryable, options: { limit: number; served: ServedPhones; now?: Date }): Promise<ClaimedNotice[]> {
   const now = options.now ?? new Date();
@@ -478,14 +537,29 @@ export async function claimWhatsAppNotices(db: Queryable, options: { limit: numb
   const phones = [...options.served.keys()];
   if (phones.length === 0) return [];
   return inTransaction(db, async (tx) => {
+    // The owners whose clock is inside their quiet hours right now. Their zone and hours are the owner's settings, not a column of the
+    // notice, so they are worked out here and the query below leaves those owners' notices alone (apart from the kinds that are not held).
+    const waiting = await tx.query<{ agent_id: string }>(
+      "select distinct agent_id from owner_notices where channel = 'whatsapp' and status = 'queued' and destination = any($1::text[])",
+      [phones],
+    );
+    const quiet: string[] = [];
+    for (const { agent_id: agentId } of waiting.rows) {
+      const [settings, zone] = await Promise.all([getOwnerSettings(tx, agentId), ownerZone(tx, agentId)]);
+      if (isQuiet(now, zone, { start: settings.quietStart, end: settings.quietEnd })) quiet.push(agentId);
+    }
     const { rows } = await tx.query<ClaimedRow>(
       `select ${COLUMNS.split(", ").map((column) => `n.${column}`).join(", ")}, a.owner_id, coalesce(s.notify_channel, 'whatsapp') as notify_channel
        from owner_notices n join personal_agents a on a.id = n.agent_id left join owner_settings s on s.agent_id = n.agent_id
        where n.channel = 'whatsapp' and n.status = 'queued' and n.destination = any($1::text[])
+         and (n.agent_id <> all($3::uuid[])
+              or n.kind = 'email_code'
+              or starts_with(n.dedupe_key, 'digest_now:')
+              or (n.kind = 'reminder' and exists (select 1 from agent_schedules sc where sc.id = n.schedule_id and sc.agent_id = n.agent_id and sc.exact)))
        order by n.created_at, n.id
        limit $2
        for update of n skip locked`,
-      [phones, limit],
+      [phones, limit, quiet],
     );
     const claimed: ClaimedNotice[] = [];
     for (const row of rows) {
@@ -502,7 +576,7 @@ export async function claimWhatsAppNotices(db: Queryable, options: { limit: numb
           "update owner_notices set status = 'sending', attempts = attempts + 1, lease_until = $3, last_error = null, updated_at = $4 where id = $1 and agent_id = $2",
           [row.id, row.agent_id, new Date(now.getTime() + NOTICE_LEASE_MS), now],
         );
-        claimed.push({ id: row.id, phone: row.destination!, text: row.body });
+        claimed.push({ id: row.id, phone: row.destination!, text: row.body, ...(row.kind === "reminder" ? { logAs: REMINDER_HISTORY_MARKER } : {}) });
       }
     }
     return claimed;

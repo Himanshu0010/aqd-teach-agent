@@ -25,7 +25,7 @@ import { buildDigestFacts, renderDigest } from "./digest";
 import { insertNotice, queueOwnerNotice, resolveDestination, startOfLocalDay, type QueueNoticeResult } from "./notices";
 import { getOwnerSettings, ownerZone } from "./profile";
 import { buildScheduleContent } from "./schedule-content";
-import { afterQuietHours, firstWorkingWeekday, formatLocalDate, isQuiet, localParts, nextOccurrence, wallTimeToInstant, type Recurrence } from "./time";
+import { afterQuietHours, firstWorkingWeekday, formatLocalDate, isQuiet, localParts, nextOccurrence, recurrenceOf, wallTimeToInstant } from "./time";
 
 export type ScheduleKind = "daily_digest" | "weekly_review" | "review_reminder" | "shadow_check" | "reminder";
 export type SystemScheduleKind = Exclude<ScheduleKind, "reminder">;
@@ -119,16 +119,9 @@ export const MISSED_AFTER_MS = 6 * 60 * 60_000;
 const MAX_CAP_DEFER_MS = 3 * 24 * 60 * 60_000;
 const DEFAULT_SWEEP_LIMIT = 20;
 
-/**
- * The recurrence of a schedule, or null for a one-off. A system weekly review follows the owner's weekend (the first working day
- * of the week, Monday unless it is a weekend day) rather than a weekday stored once, so changing the weekend moves it.
- */
-export function recurrenceOf(schedule: Pick<Schedule, "kind" | "repeat" | "localTime" | "weekday" | "createdBy">, weekend: readonly Weekday[]): Recurrence | null {
-  if (schedule.repeat === null || schedule.localTime === null) return null;
-  const weekday =
-    schedule.repeat !== "weekly" ? undefined : schedule.createdBy === "system" && schedule.kind === "weekly_review" ? firstWorkingWeekday(weekend) : (schedule.weekday ?? 1);
-  return { repeat: schedule.repeat, localTime: schedule.localTime, ...(weekday === undefined ? {} : { weekday }), weekend };
-}
+// `recurrenceOf` lives in time.ts (the profile re-times schedules when the owner's zone changes, and schedules.ts imports the profile);
+// it is re-exported here, where it was first defined.
+export { recurrenceOf };
 
 // ---------------------------------------------------------------------------------------------------------------
 // Reading
@@ -309,7 +302,7 @@ export async function sweepDueSchedules(db: pg.Pool, options: { now?: Date; limi
  * "nothing to say" rule (a quiet day is still a message, so the channel can be seen working) but not the daily cap, so it cannot be
  * used to flood the owner. Goes through the same ledger and destination as a scheduled digest. Returns what the notice did.
  */
-export async function sendDigestNow(db: Queryable, agentId: string, options: { now?: Date } = {}): Promise<QueueNoticeResult> {
+export async function sendDigestNow(db: Queryable, agentId: string, options: { now?: Date } = {}): Promise<Exclude<QueueNoticeResult, { status: "gone" }>> {
   const now = options.now ?? new Date();
   const [zone, destination] = await Promise.all([ownerZone(db, agentId), resolveDestination(db, agentId)]);
   const facts = await buildDigestFacts(db, agentId, { from: startOfLocalDay(now, zone), to: now });
@@ -358,6 +351,7 @@ export async function handleScheduleRun(db: pg.Pool, job: Job, options: Schedule
   const contents = await buildScheduleContent({
     db,
     agentId: agent.id,
+    scheduleId: schedule.id,
     kind: schedule.kind,
     note: schedule.note,
     occurrence: occurredAt,

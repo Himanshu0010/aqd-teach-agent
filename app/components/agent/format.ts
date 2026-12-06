@@ -1,6 +1,7 @@
 // Plain-words formatting and small decisions for the personal agent dashboard. Pure: no React, no DOM, no fetch, so every
 // function can be unit-tested (test/agent-ui-format.test.ts). Types come from lib/platform with `import type` only: those
-// modules pull in server code, and a value import would drag it into the client bundle.
+// modules pull in server code, and a value import would drag it into the client bundle. The one exception is
+// lib/platform/owner/zone.ts, which imports nothing.
 import type {
   ActivationMode,
   AuthoringState,
@@ -35,6 +36,7 @@ import type {
   SubagentView,
   VersionView,
 } from "@/lib/platform/views";
+import { ETC_OFFSET_MESSAGE, isEtcOffsetZone } from "@/lib/platform/owner/zone";
 
 // ---------------------------------------------------------------------------------------------------------------
 // Chips: status and activation
@@ -939,7 +941,7 @@ export const PROFILE_FIELDS: readonly { key: ProfileKey; label: string; hint: st
   { key: "address_as", label: "What to call you", hint: "How the agent addresses you.", placeholder: "Sam" },
   { key: "organisation", label: "Organisation", hint: "Where you work.", placeholder: "Acme Trading" },
   { key: "role", label: "Role", hint: "What you do there.", placeholder: "Finance manager" },
-  { key: "timezone", label: "Time zone", hint: "A city or region name, such as Asia/Dubai. An offset like GMT+4 is not accepted: it ignores daylight saving.", placeholder: "Asia/Dubai" },
+  { key: "timezone", label: "Time zone", hint: "A city or region name, such as Asia/Dubai. An offset like GMT+4 or Etc/GMT-4 is not accepted: it ignores daylight saving.", placeholder: "Asia/Dubai" },
   { key: "language", label: "Language", hint: "The language the agent answers you in.", placeholder: "English" },
   { key: "working_hours", label: "Working hours", hint: "When you are usually at work.", placeholder: "Sun to Thu, 9 to 6" },
   { key: "reply_style", label: "How you like replies", hint: "For example short, or detailed.", placeholder: "Short and plain" },
@@ -982,6 +984,7 @@ export function profileProblems(drafts: Readonly<ProfileDrafts>, limits: Readonl
   for (const { key } of PROFILE_FIELDS) {
     const value = (drafts[key] ?? "").trim();
     if (Array.from(value).length > limits[key]) problems[key] = `At most ${limits[key]} characters.`;
+    else if (key === "timezone" && value !== "" && isEtcOffsetZone(value)) problems[key] = ETC_OFFSET_MESSAGE;
     else if (key === "timezone" && value !== "" && !/^[A-Za-z][A-Za-z0-9_+-]*(?:\/[A-Za-z0-9_+-]+)+$|^(?:UTC|GMT)$/i.test(value)) {
       problems[key] = "Use a city or region name such as Asia/Dubai, not an offset like GMT+4.";
     }
@@ -1024,6 +1027,19 @@ export function timeToMinutes(time: string): number | null {
 export function quietHoursText(start: number, end: number): string {
   return start === end ? "No quiet hours" : `${minutesToTime(start)} to ${minutesToTime(end)}`;
 }
+
+/**
+ * What quiet hours hold, said as it is. The agent's own updates (the daily digest, the weekly review, the reminder that mail is held,
+ * the nudge about a shadow skill) wait until they end; what the owner asked for does not: a reminder they set for an exact time is said at
+ * that time, the digest they ask to see now is sent now, and the code that verifies their email is sent at once. The note used to say that
+ * nothing went out in these hours, which an owner who asked to be reminded at 06:30 would find untrue.
+ */
+export const QUIET_HOURS_NOTE =
+  "Your agent's own updates (the daily digest, the weekly review, nudges) wait until they end. A reminder you asked for at an exact time, a digest you ask to see now, and your email verification code still arrive.";
+
+/** The line under the schedules: the zone the times are in, and what quiet hours and the daily limit do (see QUIET_HOURS_NOTE). */
+export const schedulesNote = (zone: string): string =>
+  `Times are in ${zone}. Quiet hours hold the updates your agent sends on its own, not a reminder you asked for at an exact time, and your daily limit applies to all of them.`;
 
 export type SettingsDraft = { notifyChannel: NotifyChannel; quietStart: string; quietEnd: string; weekend: Weekday[]; dailyCap: string };
 
@@ -1071,6 +1087,7 @@ export const TURN_KIND_TEXT: Record<OwnerTurnKind, string> = {
   memory: "Memory note",
   profile: "About you",
   reminder: "Reminder",
+  command: "Command",
 };
 
 export const TURN_CHANNEL_TEXT: Record<OwnerChannel, string> = { dashboard: "Dashboard", whatsapp: "WhatsApp" };
@@ -1118,6 +1135,12 @@ export const MEMORY_OUTCOME_TEXT: Record<"added" | "pending" | "confirmed" | "du
   already_pending: "That is already waiting for you to confirm.",
 };
 
+/**
+ * What deleting one entry does not do, said where the owner deletes it (and by `FORGET <n>` on WhatsApp, in the same words): the entry
+ * goes, but the conversation is left as it is, so earlier messages and the summary of them may still mention it.
+ */
+export const DELETE_ENTRY_NOTE = "Earlier messages and the summary of them may still mention it. Forget everything clears those too.";
+
 /** What a forget cleared, in a sentence: only the parts that were not empty. */
 export function clearedText(cleared: ForgetResponse["cleared"]): string {
   const parts = [
@@ -1126,6 +1149,7 @@ export function clearedText(cleared: ForgetResponse["cleared"]): string {
     cleared.summaries > 0 && plural(cleared.summaries, "summary", "summaries"),
     cleared.turns > 0 && `${plural(cleared.turns, "message")} of history`,
     cleared.reminders > 0 && `${plural(cleared.reminders, "reminder")} cancelled`,
+    cleared.notices > 0 && `${plural(cleared.notices, "message")} waiting to be sent stopped`,
   ].filter((part): part is string => part !== false);
   return parts.length === 0 ? "There was nothing saved." : `Cleared ${parts.join(", ")}.`;
 }

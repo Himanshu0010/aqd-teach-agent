@@ -8,12 +8,16 @@ import {
   commandText,
   findOwnerCommand,
   helpCommand,
+  loggedReply,
   ownerCommands,
   profileCommand,
   registerOwnerCommand,
   type OwnerCommand,
   type OwnerCommandContext,
 } from "../lib/platform/owner/commands";
+// Registered when they are imported: MEMORY, FORGET <n>, FORGET ALL, REMINDERS and CANCEL REMINDERS.
+import "../lib/platform/owner/memory-commands";
+import "../lib/platform/owner/reminders";
 import { updateOwnerSettings, updateProfileFromDashboard } from "../lib/platform/owner/profile";
 import { testDatabaseUrl, withTestSchema } from "./helpers/platform-db";
 import { newAgent } from "./helpers/platform-fixtures";
@@ -68,6 +72,52 @@ test("HELP lists the help line of every registered command, including ones regis
   assert.match(after, /Anything else I read as a message to me\.$/);
   // One line each, so the list reads on a phone.
   for (const command of ownerCommands()) assert.ok(!command.help.includes("\n"), command.name);
+});
+
+test("a command whose match throws is skipped, not fatal: the lookup goes on and the log names the command and never the message", async () => {
+  registerOwnerCommand({ name: "test-match-throws", match: () => { throw new Error("boom: the secret value is hunter22"); }, help: "BREAKS: a command whose match throws.", run: async () => "never" });
+  registerOwnerCommand({ name: "test-after-the-broken-one", match: (text) => text === "AFTER THE BROKEN ONE", help: "AFTER THE BROKEN ONE: registered after it.", run: async () => "found" });
+  const warnings: string[] = [];
+  const original = console.warn;
+  console.warn = (...args: unknown[]) => void warnings.push(args.map(String).join(" "));
+  try {
+    assert.equal(findOwnerCommand("help")?.name, "help", "a command registered before it is still found");
+    assert.equal(findOwnerCommand("after the broken one")?.name, "test-after-the-broken-one", "and one registered after it");
+    assert.equal(findOwnerCommand("hunter22 is my password"), undefined, "a message for the model stays one");
+  } finally {
+    console.warn = original;
+  }
+  assert.equal(warnings.length, 2, "once for every lookup that went past it");
+  for (const line of warnings) {
+    assert.match(line, /^The WhatsApp command test-match-throws failed to match a message and was skipped\.$/);
+    assert.ok(!/hunter22|boom|after the broken/i.test(line), "the command's name, nothing of the message or the error");
+  }
+});
+
+test("a command whose reply shows what the agent stored is logged as a marker, and one that shows nothing of theirs is logged as it was said", () => {
+  const reply = "Forgot: Finance is finance@acme.test.\n1 entry left.";
+  assert.equal(loggedReply({ ...helpCommand, logAs: undefined }, { text: "help", reply: "the list" }), "the list", "no marker: kept as sent");
+  assert.equal(loggedReply({ ...helpCommand, logAs: "[shown]" }, { text: "help", reply }), "[shown]", "a fixed marker");
+  const sometimes: OwnerCommand = { ...helpCommand, logAs: ({ reply: said }) => (said.startsWith("Forgot: ") ? "[forgot it]" : undefined) };
+  assert.equal(loggedReply(sometimes, { text: "x", reply }), "[forgot it]");
+  assert.equal(loggedReply(sometimes, { text: "x", reply: "There is no entry 9." }), "There is no entry 9.", "a refusal that echoes nothing stored is kept");
+
+  // The commands that echo stored owner data log a marker. Each is found by name: other features register into the same registry.
+  const markers: [string, string, string][] = [
+    ["profile", "PROFILE", "[profile shown]"],
+    ["memory", "MEMORY", "[memory list shown]"],
+    ["reminders", "REMINDERS", "[reminders shown]"],
+    ["forget-one", "forget  2", "[forgot entry 2]"],
+  ];
+  for (const [name, text, marker] of markers) {
+    const command = named(name);
+    assert.ok(command, name);
+    assert.equal(loggedReply(command, { text, reply: "Forgot: Something the owner stored.\nThe stored list." }), marker, name);
+  }
+  // A FORGET <n> that was refused says what it refused, and echoes nothing stored.
+  assert.equal(loggedReply(named("forget-one")!, { text: "FORGET 9", reply: "There is no entry 9 in the list I showed you." }), "There is no entry 9 in the list I showed you.");
+  // HELP, FORGET ALL and CANCEL REMINDERS say nothing the owner stored.
+  for (const name of ["help", "forget-all", "cancel-reminders"]) assert.equal(named(name)?.logAs, undefined, name);
 });
 
 test("changing skills is not a command: nothing registered by default pauses, approves or starts anything", () => {

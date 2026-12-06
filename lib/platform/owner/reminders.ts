@@ -73,8 +73,14 @@ export type CreateReminderInput = {
    * never wrote is refused (`not_own_words`): a reminder is said later, in the agent's own voice, and must not carry one of those in.
    */
   sourceTurnId?: string | null;
-  /** The owner's own account phone, which counts as theirs without their saying it (see ownWordsCheck). Only read with `sourceTurnId`. */
+  /** The owner's own account phone, which counts as theirs without their saying it (see ownWordsCheck). Read when the note is checked. */
   phone?: string;
+  /**
+   * The message the note was worded from, as it arrived. When the turn for it could not be recorded (`sourceTurnId` is missing) this is
+   * what the owner said, and the note is still checked against it: a failure to log a message must not be a way past the check. A note
+   * with neither a turn nor a message is the owner's own typing (the dashboard) and is not checked.
+   */
+  message?: string;
   /**
    * When the request that asked for this began. A forget that happened at or after it refuses the reminder, whether or not a turn
    * was recorded for it (the dashboard records none until the reminder is made).
@@ -126,7 +132,9 @@ export async function createOwnerReminder(db: Queryable, input: CreateReminderIn
   const local = localParts(at, zone);
   const localTime = local.hour * 60 + local.minute;
   const recurrence = repeat === null ? null : recurrenceOf({ kind: "reminder", repeat, localTime, weekday: local.weekday, createdBy: "owner" }, settings.weekend);
-  const first = recurrence === null ? at : nextOccurrence(recurrence, new Date(at.getTime() - 1), zone);
+  // The series' wall time is a whole minute but `at` need not be ("in 2h" at 14:00:30 is 16:00:30), so the first occurrence is looked for from
+  // the start of `at`'s minute: from `at` itself the 16:00:00 of today would already be past, and the first one would slip to tomorrow.
+  const first = recurrence === null ? at : nextOccurrence(recurrence, new Date(Math.floor(at.getTime() / 60_000) * 60_000 - 1), zone);
   const minute = new Date(Math.floor(first.getTime() / 60_000) * 60_000);
 
   const sourceTurnId = input.sourceTurnId !== undefined && input.sourceTurnId !== null && isUuid(input.sourceTurnId) ? input.sourceTurnId : null;
@@ -143,7 +151,9 @@ export async function createOwnerReminder(db: Queryable, input: CreateReminderIn
     );
     if (locked.rowCount !== 1) throw new ReminderError("not_found", "I couldn't find your agent.");
     if (locked.rows[0]!.stale) throw new ReminderError("forgotten", "You asked me to forget everything after you said that, so I did not keep the reminder. Ask me again if you still want it.");
-    if (sourceTurnId !== null && (await ownWordsCheck(tx, input.agentId, note, { turnId: sourceTurnId, ...(input.phone === undefined ? {} : { phone: input.phone }) })) !== "ok") {
+    const wordedFromMessage = sourceTurnId !== null || input.message !== undefined;
+    const said = { ...(sourceTurnId === null ? {} : { turnId: sourceTurnId }), ...(input.message === undefined ? {} : { ownWords: [input.message.slice(0, 8000)] }), ...(input.phone === undefined ? {} : { phone: input.phone }) };
+    if (wordedFromMessage && (await ownWordsCheck(tx, input.agentId, note, said)) !== "ok") {
       throw new ReminderError("not_own_words", "I can't keep that as a reminder: it has an address, link or phone number that you did not write. Say it in your own words and ask again.");
     }
 
@@ -213,6 +223,8 @@ export async function listOwnerReminders(db: Queryable, agentId: string): Promis
 
 /** What a reminder notice that was stopped before it went says in the ledger, in place of the owner's words. */
 export const CANCELLED_REMINDER_BODY = "A reminder that was cancelled before it was sent.";
+/** What every reminder notice says once the owner has forgotten everything: the ledger keeps the notice, never the words. */
+export const FORGOTTEN_REMINDER_BODY = "(forgotten)";
 
 /** Queued occurrences of reminders that were cancelled (a one-off is `done` once its job is queued), so a cancelled reminder is not said. */
 async function cancelQueuedOccurrences(tx: Queryable, agentId: string, scheduleIds: readonly string[]): Promise<void> {
@@ -324,6 +336,7 @@ export const remindersCommand: OwnerCommand = {
   name: "reminders",
   match: (text) => text === "REMINDERS",
   help: "REMINDERS: list what I will remind you about.",
+  logAs: "[reminders shown]",
   async run({ db, agent }) {
     return remindersText(await listOwnerReminders(db, agent.id), await ownerZone(db, agent.id));
   },

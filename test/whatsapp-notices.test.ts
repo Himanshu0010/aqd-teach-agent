@@ -304,9 +304,12 @@ test("the claim and the answer are for the bot only: the token, a bounded limit,
 
 test("through the app the bot is given the notices of the accounts it serves and of nobody else, and answers only for those", { skip }, async () => {
   await withPlatform(async (pool) => {
+    const { updateOwnerSettings } = await import("../lib/platform/owner/profile");
     const mine = await ensurePersonalAgent(pool, alice.id);
     const theirs = await ensurePersonalAgent(pool, bob.id);
     const gone = await ensurePersonalAgent(pool, `closed-${randomUUID()}`);
+    // Quiet hours hold a notice at the claim, and these are claimed at the real time of day: they must not depend on it.
+    for (const agent of [mine, theirs, gone]) await updateOwnerSettings(pool, agent.id, { quietStart: 0, quietEnd: 0 });
     const forAlice = await queue(pool, mine.id, ALICE, "Reminder: Call Sam");
     const forBob = await queue(pool, theirs.id, BOB, "Reminder: Pay rent");
     const forStranger = await queue(pool, gone.id, STRANGER, "Reminder: Not for you");
@@ -315,7 +318,7 @@ test("through the app the bot is given the notices of the accounts it serves and
     const claimed = await rpc({ op: "claimNotices", limit: 10 });
     assert.equal(claimed.status, 200);
     assert.deepEqual(new Set(claimed.result.map((entry: WhatsAppNotice) => entry.id)), new Set([forAlice.id, forBob.id]));
-    assert.deepEqual(claimed.result.find((entry: WhatsAppNotice) => entry.id === forAlice.id), { id: forAlice.id, phone: ALICE, text: "Reminder: Call Sam" });
+    assert.deepEqual(claimed.result.find((entry: WhatsAppNotice) => entry.id === forAlice.id), { id: forAlice.id, phone: ALICE, text: "Reminder: Call Sam", logAs: "[reminder sent]" });
     const status = async (id: string) => (await pool.query("select status, last_error from owner_notices where id = $1", [id])).rows[0];
     assert.equal((await status(forStranger.id)).status, "queued", "a phone that has no account is not served");
     assert.deepEqual(await status(crossed.id), { status: "suppressed", last_error: "destination_not_account_phone" });

@@ -133,6 +133,22 @@ test("an unexpected failure is a 500 that logs only its class and database code,
   assert.ok(!logged.join("\n").includes("INV-1001"));
 });
 
+test("a value the database cannot take (SQLSTATE class 22) is a 400 that still logs only its class and code, and a constraint failure is still a 500", async () => {
+  const secret = "invalid byte sequence for encoding UTF8: 0x00 in (Please find invoice INV-1001)";
+  const { result, logged } = await logging(async () => [
+    await answer(Object.assign(new Error(secret), { code: "22021" })),
+    await answer(Object.assign(new Error(secret), { code: "22008" })),
+    await answer(Object.assign(new Error(secret), { code: "22P02" })),
+    await answer(Object.assign(new Error(secret), { code: "23505" })),
+    await answer(Object.assign(new Error(secret), { code: "220" })),
+  ]);
+  for (const reply of result.slice(0, 3)) assert.deepEqual([reply.status, reply.body.code], [400, "invalid_request"]);
+  assert.ok(!result[0]!.body.error.includes("INV-1001"));
+  assert.deepEqual(result.slice(3).map((reply) => reply.status), [500, 500], "a unique violation and a malformed code are not data exceptions");
+  assert.deepEqual(logged.slice(0, 3), ["Owner API failed: Error 22021.", "Owner API failed: Error 22008.", "Owner API failed: Error 22P02."]);
+  assert.ok(!logged.join("\n").includes("INV-1001"));
+});
+
 test("a database that cannot be reached is a 503, however the driver says so", async () => {
   const { result } = await logging(async () => [
     await answer(Object.assign(new Error("connect ECONNREFUSED 127.0.0.1:5432"), { code: "ECONNREFUSED" })),

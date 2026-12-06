@@ -159,6 +159,7 @@ test("reading the newest page again keeps the older pages the owner already load
 
 test("a notice that was cancelled says so, and one whose channel changed does not talk about an address", () => {
   assert.match(noticeReason(notice({ status: "suppressed", reason: "cancelled" }))!, /cancelled the reminder/);
+  assert.match(noticeReason(notice({ status: "suppressed", reason: "forgotten" }))!, /asked me to forget everything, so it was stopped/);
   assert.doesNotMatch(noticeReason(notice({ status: "suppressed", reason: "destination_changed" }))!, /address it was for/);
   assert.match(noticeReason(notice({ status: "failed", reason: "send_failed" }))!, /provider did not accept/, "a failed send says only that");
   assert.equal(noticeReason(notice({ status: "unknown", reason: "send_failed" })), null, "and one that may have gone says nothing it cannot know");

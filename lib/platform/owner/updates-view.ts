@@ -112,6 +112,7 @@ export const NOTICE_REASONS: ReadonlySet<string> = new Set([
   "cap_zero",
   "daily_cap",
   "cancelled",
+  "forgotten",
   "lease_expired",
   "interrupted_after_start",
   "expired",

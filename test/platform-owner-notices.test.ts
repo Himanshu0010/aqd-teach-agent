@@ -23,6 +23,7 @@ import {
   listOwnerNotices,
   NOTICE_LEASE_MS,
   queueOwnerNotice,
+  REMINDER_HISTORY_MARKER,
   resolveDestination,
   sweepNotices,
   type NoticeKind,
@@ -298,6 +299,58 @@ test("the outbound stop holds an email notice queued and does not fail it, and i
   });
 });
 
+test("an email notice is held while the owner is inside their quiet hours when it leaves, as a WhatsApp one is at the claim, except what they asked for", { skip }, async () => {
+  await withTestSchema(async (pool) => {
+    const agent = await ownerOf(pool, alice);
+    await verifiedEmail(pool, agent.id);
+    await updateOwnerSettings(pool, agent.id, { quietStart: 21 * 60, quietEnd: 9 * 60 });
+    const recorded = new Date("2026-11-10T06:00:00Z"); // 10:00 in Dubai
+    const night = new Date("2026-11-10T22:00:00Z"); // 02:00 in Dubai, 16 hours later: a stop that was lifted in the night
+    const morning = new Date("2026-11-11T05:01:00Z"); // 09:01, 23 hours after it was recorded
+    const transport = new FakeTransport();
+
+    // A digest that the outbound stop kept waiting is not sent the moment the stop lifts, at 02:00: it waits for the end of quiet hours.
+    const digest = await emailNotice(pool, agent.id, { kind: "daily_digest", now: recorded });
+    const held = await sendOnce(pool, transport, { now: night });
+    assert.equal(held.result, "done");
+    assert.deepEqual([held.after.status, held.after.attempts], ["queued", 0], "back in the queue without spending an attempt");
+    assert.equal(held.after.run_after.toISOString(), "2026-11-11T05:00:00.000Z", "due when quiet hours end, 09:00 for the owner");
+    assert.deepEqual(await statusOf(pool, digest.id).then((row) => [row.status, row.attempts]), ["queued", 0]);
+    assert.equal(transport.calls.length, 0);
+    await pool.query("update jobs set run_after = $1 where kind = 'notice.send'", [morning]);
+    await sendOnce(pool, transport, { now: morning });
+    assert.equal((await statusOf(pool, digest.id)).status, "sent");
+    assert.equal(transport.calls.length, 1);
+
+    // A reminder that is not exact, a weekly review and a nudge are held the same way.
+    for (const kind of ["reminder", "weekly_review", "shadow_check"] as const) {
+      const other = await emailNotice(pool, agent.id, { kind, now: recorded });
+      const again = await sendOnce(pool, transport, { now: night });
+      assert.equal(again.after.status, "queued", kind);
+      assert.equal(again.after.run_after.toISOString(), "2026-11-11T05:00:00.000Z", kind);
+      assert.equal((await statusOf(pool, other.id)).status, "queued", kind);
+      await pool.query("update jobs set status = 'cancelled' where id = $1", [again.job.id]);
+    }
+    assert.equal(transport.calls.length, 1, "none of them was sent in the night");
+
+    // What the owner asked for goes out: a reminder for an exact minute, and the digest they asked to see now.
+    const exactSchedule = await insertSchedule(pool, agent.id, { kind: "reminder", exact: true, next: night, note: "Leave for the airport" });
+    const exact = await insertNotice(pool, { agentId: agent.id, scheduleId: exactSchedule.id, kind: "reminder", dedupeKey: `${exactSchedule.id}:x`, subject: "s", body: "Reminder: Leave for the airport", channel: "email", destination: "owner@acme.test", status: "queued", lastError: null, now: recorded });
+    await enqueueNoticeSend(pool, exact!);
+    const asked = await insertNotice(pool, { agentId: agent.id, kind: "daily_digest", dedupeKey: `digest_now:${agent.id}:${randomUUID()}`, subject: "s", body: "Your update", channel: "email", destination: "owner@acme.test", status: "queued", lastError: null, now: recorded });
+    await enqueueNoticeSend(pool, asked!);
+    await sendOnce(pool, transport, { now: night });
+    await sendOnce(pool, transport, { now: night });
+    assert.deepEqual(await Promise.all([exact!.id, asked!.id].map((id) => statusOf(pool, id).then((row) => row.status))), ["sent", "sent"]);
+    assert.equal(transport.calls.length, 3);
+
+    // A notice that waited past its day is dropped, whatever the owner's clock says.
+    const stale = await emailNotice(pool, agent.id, { kind: "daily_digest", now: new Date("2026-11-09T20:00:00Z") });
+    await sendOnce(pool, transport, { now: night });
+    assert.deepEqual(await statusOf(pool, stale.id).then((row) => [row.status, row.last_error]), ["failed", "expired"]);
+  });
+});
+
 test("a notice held for a day expires instead of arriving late, and an expired verification code is never sent", { skip }, async () => {
   await withTestSchema(async (pool) => {
     const agent = await ownerOf(pool, alice);
@@ -441,7 +494,8 @@ test("the bot claims the notices of the phones it serves, each held with a lease
 
     // A bot that serves only Alice's phone is given only hers.
     const claimed = await claimWhatsAppNotices(pool, { limit: 10, served: SERVED_ALICE, now });
-    assert.deepEqual(claimed, [{ id: ours.id, phone: ALICE, text: "Mine" }]);
+    // A reminder is the owner's own note, so the bot is told to keep a marker of it in its history, not its text.
+    assert.deepEqual(claimed, [{ id: ours.id, phone: ALICE, text: "Mine", logAs: REMINDER_HISTORY_MARKER }]);
     assert.deepEqual(await statusOf(pool, others.id).then((row) => [row.status, row.attempts]), ["queued", 0], "Bob's notice is untouched");
     const mineRow = (await pool.query("select status, attempts, lease_until from owner_notices where id = $1", [ours.id])).rows[0];
     assert.deepEqual([mineRow.status, mineRow.attempts, mineRow.lease_until.getTime()], ["sending", 1, now.getTime() + NOTICE_LEASE_MS]);
@@ -455,6 +509,66 @@ test("the bot claims the notices of the phones it serves, each held with a lease
     assert.equal(await ackWhatsAppNotice(pool, others.id, { sent: true, providerId: "x" }, { served: SERVED_BOTH }), true, "served, it can be");
     assert.equal(await ackWhatsAppNotice(pool, randomUUID(), { sent: true }, { served: SERVED_BOTH }), false);
     assert.equal(await ackWhatsAppNotice(pool, "not-a-uuid", { sent: true }, { served: SERVED_BOTH }), false);
+  });
+});
+
+test("only a reminder is claimed with a marker for the bot's history: a digest holds counts and subjects, not the owner's words", { skip }, async () => {
+  await withTestSchema(async (pool) => {
+    const mine = await ownerOf(pool, alice);
+    const noon = new Date("2026-11-10T08:00:00Z"); // midday in the default zone, outside the default quiet hours
+    const digest = (await insertNotice(pool, { agentId: mine.id, kind: "daily_digest", dedupeKey: `wa:${randomUUID()}`, subject: "s", body: "Your agent's update", channel: "whatsapp", destination: ALICE, status: "queued", lastError: null, now: noon }))!;
+    assert.deepEqual(await claimWhatsAppNotices(pool, { limit: 10, served: SERVED_ALICE, now: noon }), [{ id: digest.id, phone: ALICE, text: "Your agent's update" }]);
+  });
+});
+
+test("the bot is not handed a notice while its owner is inside quiet hours, except a code, an exact reminder and the digest they asked for, and it is claimed once quiet hours end", { skip }, async () => {
+  await withTestSchema(async (pool) => {
+    const mine = await ownerOf(pool, alice);
+    const theirs = await ownerOf(pool, bob);
+    await updateOwnerSettings(pool, mine.id, { quietStart: 21 * 60, quietEnd: 9 * 60 });
+    // 23:00 in Dubai (UTC+4), and 09:30 the next morning: inside quiet hours, and after them.
+    const night = new Date("2026-11-10T19:00:00.000Z");
+    const morning = new Date("2026-11-11T05:30:00.000Z");
+    const record = async (agentId: string, phone: string, kind: NoticeKind, body: string, options: { key?: string; scheduleId?: string; now?: Date } = {}) =>
+      (await insertNotice(pool, { agentId, kind, scheduleId: options.scheduleId ?? null, dedupeKey: options.key ?? `wa:${randomUUID()}`, subject: "s", body, channel: "whatsapp", destination: phone, status: "queued", lastError: null, now: options.now ?? new Date(night.getTime() - 3_600_000) }))!;
+    const exactSchedule = await insertSchedule(pool, mine.id, { kind: "reminder", next: null, status: "done", exact: true });
+    const looseSchedule = await insertSchedule(pool, mine.id, { kind: "reminder", next: null, status: "done", exact: false });
+
+    // The first (and oldest) is held, so it must not use up a claim of one.
+    const hoursBefore = (hours: number) => new Date(night.getTime() - hours * 3_600_000);
+    const digest = await record(mine.id, ALICE, "daily_digest", "Held digest", { now: hoursBefore(5) });
+    const exact = await record(mine.id, ALICE, "reminder", "Exact reminder", { scheduleId: exactSchedule.id, now: hoursBefore(4) });
+    const loose = await record(mine.id, ALICE, "reminder", "Reminder that is not exact", { scheduleId: looseSchedule.id, now: hoursBefore(3) });
+    const orphan = await record(mine.id, ALICE, "reminder", "Reminder with no schedule", { now: hoursBefore(2.5) });
+    const code = await record(mine.id, ALICE, "email_code", "Code", { now: hoursBefore(2) });
+    const asked = await record(mine.id, ALICE, "daily_digest", "Digest asked for now", { key: `digest_now:${mine.id}:${randomUUID()}`, now: hoursBefore(1.5) });
+    const theirOwn = await record(theirs.id, BOB, "daily_digest", "Bob is outside quiet hours", { now: hoursBefore(1) });
+
+    const claimedAtNight = await claimWhatsAppNotices(pool, { limit: 1, served: SERVED_BOTH, now: night });
+    assert.deepEqual(claimedAtNight.map((notice) => notice.text), ["Exact reminder"], "a held notice does not use up the limit: the oldest eligible one is claimed");
+    const rest = await claimWhatsAppNotices(pool, { limit: 10, served: SERVED_BOTH, now: night });
+    assert.deepEqual(rest.map((notice) => notice.text).sort(), ["Bob is outside quiet hours", "Code", "Digest asked for now"].sort(), "an owner outside their quiet hours is not held up by another's");
+    for (const held of [digest, loose, orphan]) assert.deepEqual(await statusOf(pool, held.id).then((row) => [row.status, row.attempts, row.last_error]), ["queued", 0, null], "held, and not failed or suppressed");
+    assert.deepEqual([theirOwn.id, code.id, asked.id, exact.id].length, 4);
+
+    // Quiet hours end: what was held is delivered, oldest first.
+    const after = await claimWhatsAppNotices(pool, { limit: 10, served: SERVED_BOTH, now: morning });
+    assert.deepEqual(after.map((notice) => notice.text), ["Held digest", "Reminder that is not exact", "Reminder with no schedule"]);
+  });
+});
+
+test("a notice held by quiet hours still expires after a day", { skip }, async () => {
+  await withTestSchema(async (pool) => {
+    const agent = await ownerOf(pool, alice);
+    await updateOwnerSettings(pool, agent.id, { quietStart: 21 * 60, quietEnd: 9 * 60 });
+    const created = new Date("2026-11-09T18:00:00.000Z"); // 22:00 in Dubai
+    const stale = await insertNotice(pool, { agentId: agent.id, kind: "daily_digest", dedupeKey: `wa:${randomUUID()}`, subject: "s", body: "Yesterday's digest", channel: "whatsapp", destination: ALICE, status: "queued", lastError: null, now: created });
+    // 23:00 the next day, inside quiet hours again: nothing is handed out, and the sweep fails what is a day old.
+    const night = new Date("2026-11-10T19:00:00.000Z");
+    assert.deepEqual(await claimWhatsAppNotices(pool, { limit: 5, served: SERVED_ALICE, now: night }), []);
+    assert.equal((await statusOf(pool, stale!.id)).status, "queued");
+    await sweepNotices(pool, night);
+    assert.deepEqual(await statusOf(pool, stale!.id).then((row) => [row.status, row.last_error]), ["failed", "expired"]);
   });
 });
 
@@ -495,7 +609,7 @@ test("a WhatsApp notice that was waiting when the owner turned the channel off, 
     // Back on WhatsApp, a notice is claimed as usual.
     await updateOwnerSettings(pool, agent.id, { notifyChannel: "whatsapp" });
     const third = await whatsappNotice(pool, agent.id, ALICE, { body: "Back on WhatsApp" });
-    assert.deepEqual(await claimWhatsAppNotices(pool, { limit: 5, served: SERVED_ALICE }), [{ id: third.id, phone: ALICE, text: "Back on WhatsApp" }]);
+    assert.deepEqual(await claimWhatsAppNotices(pool, { limit: 5, served: SERVED_ALICE }), [{ id: third.id, phone: ALICE, text: "Back on WhatsApp", logAs: REMINDER_HISTORY_MARKER }]);
   });
 });
 
@@ -512,7 +626,7 @@ test("what the owner is told about a notice that did not go is a short code of o
     assert.deepEqual([view.status, view.reason], ["failed", "send_failed"]);
     assert.ok(!JSON.stringify(view).includes("verified destination"));
     // Our own codes pass through, and a notice with none has none.
-    for (const code of ["channel_off", "daily_cap", "lease_expired", "cancelled", "destination_changed", "not_sent"]) {
+    for (const code of ["channel_off", "daily_cap", "lease_expired", "cancelled", "forgotten", "destination_changed", "not_sent"]) {
       assert.equal(noticeReasonCode(code), code);
     }
     assert.equal(noticeReasonCode(null), null);

@@ -574,11 +574,13 @@ test("HELP and PROFILE are answered by code before any model is asked: a model t
     assert.ok(others.result.text.includes("Call me: Someone Else") && !others.result.text.includes("Sam"));
 
     assert.equal(provider.state.callCount, calls, "the model was not called for any of them");
-    // Each is kept in the history with its reply, and none of them is for the memory review.
+    // Each is kept in the history as a command, none of them is for the memory review. HELP says nothing of the owner's, so its reply is kept
+    // as sent; PROFILE shows what is stored about them, so the log keeps a marker and not a second copy.
     const kept = (await turnsOf(pool, mine.id)).filter((turn) => turn.kind !== "profile");
-    assert.deepEqual(kept.map((turn) => [turn.kind, turn.channel, turn.owner_text]), [["message", "whatsapp", "help"], ["message", "whatsapp", "/Profile"]]);
+    assert.deepEqual(kept.map((turn) => [turn.kind, turn.channel, turn.owner_text]), [["command", "whatsapp", "help"], ["command", "whatsapp", "/Profile"]]);
     assert.equal(kept[0]!.reply_text, help.result.text);
-    assert.equal(kept[1]!.reply_text, profile.result.text);
+    assert.equal(kept[1]!.reply_text, "[profile shown]");
+    assert.ok(!JSON.stringify(kept).includes("Sam") && !JSON.stringify(kept).includes("Arabic"), "the profile's words are not in the log");
     assert.equal((await pool.query("select count(*)::int as n from jobs")).rows[0].n, 0);
   });
 });

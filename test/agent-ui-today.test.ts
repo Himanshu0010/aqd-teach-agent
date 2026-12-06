@@ -61,6 +61,17 @@ test("in shadow mode the card says what would have been done and that nothing wa
   for (const line of digest.lines) assert.ok(!/\bLive\b|were forwarded/.test(line), line);
 });
 
+test("a period with live and shadow holds names the live ones as held for the owner, and the shadow ones apart, as the digest does", () => {
+  const mixed = skill({
+    live: { forward: 3, review: 1, skip: 0 }, shadow: { forward: 0, review: 4, skip: 0 }, total: 8, noRule: 0, reviewCount: 5,
+    review: [{ at: "2026-11-10T10:05:00.000Z", local: "Tue 14:05", mode: "live", subject: "Held for real", senderDomain: "vendor.test", reason: "no_rule" }],
+  });
+  const digest = skillDigest(mixed);
+  assert.equal(digest.heldHeading, "Held for you (1), and shadow mode would have held 4 more");
+  assert.equal(digest.moreHeld, 4, "the four more are still counted for the link to the dashboard");
+  assert.ok(!digest.heldHeading.includes("(5)"));
+});
+
 test("a live skill reads as what it did: counts, forwards by outcome, what matched no rule, and the held messages with the reason in words", () => {
   const digest = skillDigest(skill({ effects: { sent: 7, failed: 1, unknown: 0 } }));
   assert.deepEqual(digest.lines, ["Live: 8 forwarded, 3 flagged for review, 1 skipped.", "Forwards: 7 sent, 1 failed, 0 outcome unknown.", "2 matched no rule."]);

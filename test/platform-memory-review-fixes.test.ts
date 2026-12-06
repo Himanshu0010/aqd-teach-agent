@@ -5,6 +5,7 @@ import type pg from "pg";
 import { forgetEverything } from "../lib/platform/owner/forget";
 import { addMemoryFromDashboard, applyMemory, confirmMemory, editMemory, listMemory, MemoryNotFoundError } from "../lib/platform/owner/memory";
 import { refreshSkillRecall } from "../lib/platform/owner/recall";
+import { recordAnswersTurn } from "../lib/platform/owner/record";
 import { applyReview } from "../lib/platform/owner/review";
 import { recordOwnerTurn } from "../lib/platform/owner/turns";
 import { testDatabaseUrl, withTestSchema } from "./helpers/platform-db";
@@ -37,7 +38,9 @@ test("answers given after a forget are recalled, whenever the version is approve
     await forgetEverything(pool, agent.id, "owner:test");
     const run = await seedReviewedRun(pool, agent);
     await pool.query("update research_runs set question_log = $2::jsonb, answers = $3::jsonb where id = $1", [run.runId, JSON.stringify(QUESTIONS), JSON.stringify({ "q-bank-changes": "always" })]);
-    await recordOwnerTurn(pool, { agentId: agent.id, channel: "dashboard", kind: "answers", skillId: run.skill.id, runId: run.runId, ownerText: "Always send them to me" });
+    // The turn as the answers route records it: the owner's words, and the prompts they answered as its context (which is what says which
+    // of the run's answers were given after the forget).
+    await recordAnswersTurn(pool, { agentId: agent.id, skillId: run.skill.id, runId: run.runId, answers: { "q-bank-changes": "always" }, questions: QUESTIONS });
     await approveRun(pool, agent, run);
     assert.equal((await refreshSkillRecall(pool, agent.id, run.skill.id))!.answered.length, 1);
   });

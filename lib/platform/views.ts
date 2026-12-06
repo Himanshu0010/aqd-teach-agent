@@ -1323,7 +1323,8 @@ export function turnView(turn: OwnerTurn): TurnView {
     id: turn.id,
     channel: turn.channel,
     kind: turn.kind,
-    ownWords: OWN_WORDS_KINDS.includes(turn.kind),
+    // The command they typed is theirs, though it is not "own words" for the memory gates (it says nothing a memory could hold).
+    ownWords: OWN_WORDS_KINDS.includes(turn.kind) || turn.kind === "command",
     skillId: turn.skillId,
     skillTitle: turn.skillTitle,
     ownerText: turn.ownerText,

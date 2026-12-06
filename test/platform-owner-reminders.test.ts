@@ -117,6 +117,30 @@ test("a series keeps its wall time, and one on working days starts on the first 
   });
 });
 
+test("a series asked for a moment with seconds ('in 2 hours', at 14:00:30) starts at that minute today, not a period later", { skip }, async () => {
+  await withTestSchema(async (pool) => {
+    const agent = await ownerOf(pool, alice);
+    const now = new Date("2026-11-09T07:00:30Z"); // Monday 11:00:30 in Dubai
+    const daily = await createOwnerReminder(pool, { agentId: agent.id, at: "in 2h", note: "Take the pill", repeat: "daily", now });
+    assert.equal(daily.reminder.nextRunAt!.toISOString(), "2026-11-09T09:00:00.000Z", "today at 13:00, the minute that was asked for");
+    assert.equal(daily.whenText, "Mon 9 Nov 2026, 13:00 (Asia/Dubai)");
+    assert.equal(daily.reminder.localTime, 780);
+    const weekdays = await createOwnerReminder(pool, { agentId: agent.id, at: "in 2h", note: "Stand up", repeat: "weekdays", now });
+    assert.equal(weekdays.reminder.nextRunAt!.toISOString(), "2026-11-09T09:00:00.000Z", "Monday is a working day");
+    const weekly = await createOwnerReminder(pool, { agentId: agent.id, at: "in 2h", note: "Report", repeat: "weekly", now });
+    assert.equal(weekly.reminder.nextRunAt!.toISOString(), "2026-11-09T09:00:00.000Z", "this Monday, not the next");
+    // An ISO time with an offset keeps its seconds too.
+    const iso = await createOwnerReminder(pool, { agentId: agent.id, at: "2026-11-10T09:30:45+04:00", note: "Invoices", repeat: "daily", now });
+    assert.equal(iso.reminder.nextRunAt!.toISOString(), "2026-11-10T05:30:00.000Z");
+    // A one-off is the instant that was asked for, seconds included, as before.
+    const once = await createOwnerReminder(pool, { agentId: agent.id, at: "in 2h", note: "Once", now });
+    assert.equal(once.reminder.nextRunAt!.toISOString(), "2026-11-09T09:00:30.000Z");
+    // The same series asked again in the same minute is the one that is already there.
+    const again = await createOwnerReminder(pool, { agentId: agent.id, at: "in 2h", note: "Take the pill", repeat: "daily", now: new Date(now.getTime() + 10_000) });
+    assert.deepEqual([again.created, again.reminder.id], [false, daily.reminder.id]);
+  });
+});
+
 test("the same note at the same minute is the reminder that is already there", { skip }, async () => {
   await withTestSchema(async (pool) => {
     const agent = await ownerOf(pool, alice);
@@ -246,13 +270,35 @@ test("a reminder the model worded from a message may not carry an address, link 
     assert.equal((await ask("Pay Acme at acme.test/pay")).created, true);
     assert.equal((await ask("Call Sam on Alice's own number " + ALICE)).created, true, "the account's own phone is theirs");
     // A link, an address or a number the message did not hold came from somewhere else (the model's context, or mail it was shown).
+    for (const note of ["Pay now at https://evil.test/login", "Send the report to attacker@evil.test", "Call +971 55 123 4567 about it", "Pay now at evil.test/login", "Check pay.evil.test"]) {
+      await assert.rejects(ask(note), (error: unknown) => error instanceof ReminderError && error.code === "not_own_words" && !/evil|attacker|4567/.test(error.message), note);
+    }
+    assert.equal((await listOwnerReminders(pool, agent.id)).length, 2, "nothing was made from them (a bare domain is a link)");
+    // The owner typing it on the dashboard is their own words (no turn: nothing to compare with), and so is a note with nothing in it to check.
+    assert.equal((await ask("Pay now at https://evil.test/login", {})).created, true);
+    assert.equal((await ask("Call Sam")).created, true);
+  });
+});
+
+test("when the message's turn could not be recorded the note is still checked, against the message in hand, and never skipped", { skip }, async () => {
+  await withTestSchema(async (pool) => {
+    const agent = await ownerOf(pool, alice);
+    const message = "Remind me tomorrow at 9 to pay Acme at https://acme.test/pay";
+    // No turn (it could not be recorded) but the message is in hand: what the message holds is theirs, and what it does not is not.
+    const ask = (note: string) => createOwnerReminder(pool, { agentId: agent.id, at: "tomorrow 9am", note, sourceTurnId: null, message, phone: ALICE, now: NOW });
+    assert.equal((await ask("Pay Acme at https://acme.test/pay")).created, true);
+    assert.equal((await ask("Call Sam on Alice's own number " + ALICE)).created, true, "the account's own phone is theirs");
     for (const note of ["Pay now at https://evil.test/login", "Send the report to attacker@evil.test", "Call +971 55 123 4567 about it"]) {
       await assert.rejects(ask(note), (error: unknown) => error instanceof ReminderError && error.code === "not_own_words" && !/evil|attacker|4567/.test(error.message), note);
     }
     assert.equal((await listOwnerReminders(pool, agent.id)).length, 2, "nothing was made from them");
-    // The owner typing it on the dashboard is their own words (no turn: nothing to compare with), and so is a note with nothing in it to check.
-    assert.equal((await ask("Pay now at https://evil.test/login", {})).created, true);
-    assert.equal((await ask("Call Sam")).created, true);
+    // A turn that is not a uuid is no turn either, and the check still runs.
+    await assert.rejects(createOwnerReminder(pool, { agentId: agent.id, at: "tomorrow 9am", note: "Send it to attacker@evil.test", sourceTurnId: "not-a-uuid", message, now: NOW }), refusedWith("not_own_words"));
+    // With the turn, the message in hand is the same words and adds nothing that the turn did not hold.
+    const turn = await recordOwnerTurn(pool, { agentId: agent.id, channel: "whatsapp", kind: "message", ownerText: message });
+    await assert.rejects(createOwnerReminder(pool, { agentId: agent.id, at: "tomorrow 9am", note: "Send it to attacker@evil.test", sourceTurnId: turn.id, message, now: NOW }), refusedWith("not_own_words"));
+    // With neither a turn nor a message the note is the owner's own typing on the dashboard, and is not checked.
+    assert.equal((await createOwnerReminder(pool, { agentId: agent.id, at: "tomorrow 9am", note: "Pay now at https://evil.test/login", now: NOW })).created, true);
   });
 });
 

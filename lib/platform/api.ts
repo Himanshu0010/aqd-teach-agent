@@ -151,12 +151,20 @@ export function errorResponse(error: unknown): Response {
   }
   console.error(`Owner API failed: ${describeFailure(error)}.`);
   if (isDatabaseUnreachable(error)) return failure(503, "platform_unavailable", "The platform database is not reachable right now. Try again in a moment.");
+  // A value the database cannot take (SQLSTATE class 22: a NUL in text, a date that does not exist, a malformed uuid) is the request's fault.
+  // Every route checks what it can first, so this is the net for what slipped past; it is logged above all the same.
+  if (isDataException(error)) return failure(400, INVALID, "One of the values in the request cannot be used.");
   return failure(500, "internal", "Something went wrong on our side. Try again.");
 }
 
 // Connection-level failures (refused, reset, timed out, server shutting down, too many connections), not a bad query.
 const UNREACHABLE_CODES: ReadonlySet<string> = new Set(["ECONNREFUSED", "ECONNRESET", "ETIMEDOUT", "ENOTFOUND", "EAI_AGAIN", "57P01", "57P02", "57P03", "08000", "08001", "08003", "08006", "53300"]);
 const UNREACHABLE_MESSAGE = /^(?:timeout exceeded when trying to connect|Connection terminated)/;
+
+function isDataException(error: unknown): boolean {
+  const code = (error as { code?: unknown } | null)?.code;
+  return typeof code === "string" && /^22[0-9A-Z]{3}$/.test(code);
+}
 
 function isDatabaseUnreachable(error: unknown): boolean {
   const code = (error as { code?: unknown } | null)?.code;

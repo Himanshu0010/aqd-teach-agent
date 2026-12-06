@@ -54,12 +54,21 @@ const CLEAN_ENV = { COMPOSIO_API_KEY: undefined, COMPOSION_API_KEY: undefined, A
 // ---------------------------------------------------------------------------------------------------------------
 // Pieces
 
-test("the health line carries the queue, the oldest due job, unknown sends, recent failures, and what is running", () => {
-  assert.equal(formatHealthLine({ queued: 3, oldestQueuedAgeMs: 12_400, unknownEffects: 1, failedJobs: 2, inFlight: 4, alerts: [] }), "health queued=3 oldest_queued_age=12s unknown_effects=1 failed_jobs_24h=2 in_flight=4");
-  assert.equal(formatHealthLine({ queued: 0, oldestQueuedAgeMs: null, unknownEffects: 0, failedJobs: 0, inFlight: 0, alerts: [] }), "health queued=0 oldest_queued_age=none unknown_effects=0 failed_jobs_24h=0 in_flight=0");
+test("the health line carries the queue, the oldest due job, unknown sends and notices, recent failures, and what is running", () => {
   assert.equal(
-    formatHealthLine({ queued: 9, oldestQueuedAgeMs: 90_000, unknownEffects: 1, failedJobs: 0, inFlight: 4, alerts: ["the oldest due job has waited 90 s", "1 send(s) with an unknown outcome need a person"] }),
-    "health queued=9 oldest_queued_age=90s unknown_effects=1 failed_jobs_24h=0 in_flight=4 ALERT: the oldest due job has waited 90 s; 1 send(s) with an unknown outcome need a person",
+    formatHealthLine({ queued: 3, oldestQueuedAgeMs: 12_400, unknownEffects: 1, unknownNotices: 0, failedJobs: 2, inFlight: 4, alerts: [] }),
+    "health queued=3 oldest_queued_age=12s unknown_effects=1 unknown_notices=0 failed_jobs_24h=2 in_flight=4",
+  );
+  assert.equal(
+    formatHealthLine({ queued: 0, oldestQueuedAgeMs: null, unknownEffects: 0, unknownNotices: 2, failedJobs: 0, inFlight: 0, alerts: [] }),
+    "health queued=0 oldest_queued_age=none unknown_effects=0 unknown_notices=2 failed_jobs_24h=0 in_flight=0",
+  );
+  assert.equal(
+    formatHealthLine({
+      queued: 9, oldestQueuedAgeMs: 90_000, unknownEffects: 1, unknownNotices: 1, failedJobs: 0, inFlight: 4,
+      alerts: ["the oldest due job has waited 90 s", "1 send(s) with an unknown outcome need a person", "1 notice(s) to an owner with an unknown outcome in the last 24 hours need a person"],
+    }),
+    "health queued=9 oldest_queued_age=90s unknown_effects=1 unknown_notices=1 failed_jobs_24h=0 in_flight=4 ALERT: the oldest due job has waited 90 s; 1 send(s) with an unknown outcome need a person; 1 notice(s) to an owner with an unknown outcome in the last 24 hours need a person",
   );
 });
 
@@ -194,6 +203,29 @@ test("as a process it exits 1 with the reason when its configuration is unusable
   const { code } = await worker.exited;
   assert.equal(code, 1);
   assert.match(worker.output(), /AQD_PLATFORM_DATABASE_URL is not set/);
+});
+
+test("as a process it exits 1, naming the variable, on a bad personal-layer setting, instead of logging a failure every hour while owner text is kept past its window", { skip, timeout: 120_000 }, async () => {
+  await withTestSchema(async (pool) => {
+    const schema = (await pool.query<{ schema: string }>("select current_schema() as schema")).rows[0]!.schema;
+    const agent = await newAgent(pool);
+    const job = await enqueueJob(pool, { kind: "mail.decide", agentId: agent.id, refId: "unattended-settings", payload: { eventId: randomUUID() } });
+    const cases: [Record<string, string>, RegExp][] = [
+      [{ AQD_OWNER_TURN_RETENTION_DAYS: "6 months" }, /AQD_OWNER_TURN_RETENTION_DAYS must be a whole number of days/],
+      [{ AQD_MEMORY_REVIEW: "off" }, /AQD_MEMORY_REVIEW must be 1 or 0/],
+      [{ AQD_DEFAULT_TIMEZONE: "GMT+4" }, /AQD_DEFAULT_TIMEZONE must be an IANA time zone name/],
+    ];
+    for (const [bad, message] of cases) {
+      const worker = run({ ...CLEAN_ENV, ...bad, AQD_PLATFORM_DATABASE_URL: urlFor(schema), PLATFORM_FLUE_DB: ":memory:", NODE_NO_WARNINGS: "1" });
+      const { code } = await worker.exited;
+      assert.equal(code, 1, worker.output());
+      assert.match(worker.output(), message);
+      const value = Object.values(bad)[0]!;
+      if (value.length > 3) assert.ok(!worker.output().includes(value), "the value is not echoed");
+    }
+    const left = (await pool.query<{ status: string; attempts: number }>("select status, attempts from jobs where id = $1", [job.id])).rows[0]!;
+    assert.deepEqual(left, { status: "queued", attempts: 0 }, "it never leased a job");
+  });
 });
 
 test("as a process it exits 1, naming the variable, when the shared agent address is not set, instead of starting to lose mail", { skip, timeout: 60_000 }, async () => {

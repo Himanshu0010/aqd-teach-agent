@@ -2,7 +2,7 @@
 
 import { useState } from "react";
 import { useAgentRequest } from "./api-context";
-import { formatDateTime, memoryDraftProblem, PENDING_MEMORY_TEXT, relativeTime } from "./format";
+import { DELETE_ENTRY_NOTE, formatDateTime, memoryDraftProblem, PENDING_MEMORY_TEXT, relativeTime } from "./format";
 import { useAction } from "./hooks";
 import StatusChip from "./StatusChip";
 import type { MemoryEntryView, MemoryView } from "@/lib/platform/views";
@@ -56,7 +56,7 @@ export default function MemoryEntryRow({ entry, entryLimit, onChanged }: { entry
         )}
         {mode === "delete" && (
           <>
-            <span className={styles.muted}>Forget this?</span>
+            <span className={styles.muted}>Forget this? {DELETE_ENTRY_NOTE}</span>
             <button className="btn danger compact" onClick={() => void run(() => api<MemoryView>(path, { method: "DELETE" }))} disabled={action.busy}>{action.busy ? "Deleting…" : "Delete it"}</button>
             <button className="btn secondary compact" onClick={() => setMode("view")} disabled={action.busy}>Keep it</button>
           </>

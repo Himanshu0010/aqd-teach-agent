@@ -205,6 +205,31 @@ test("the stage is given this agent's turns after its last forget, oldest first,
   });
 });
 
+test("a WhatsApp command is not summarised and is never a resting point: the sweep and the stage input leave `command` turns out", { skip }, async () => {
+  await withTestSchema(async (pool) => {
+    const agent = await newAgent(pool);
+    const talkedOnly = await newAgent(pool);
+    await turn(pool, agent.id, minutesAgo(200), { text: "Send questions on WhatsApp." });
+    await turn(pool, agent.id, minutesAgo(190), { text: "MEMORY", kind: "command", reply: "[memory list shown]" });
+    const lastWords = await turn(pool, agent.id, minutesAgo(180), { text: "Keep manuals short." });
+    // The owner only asked for their commands after that: none of them is a resting point of its own, and none reaches the summary.
+    await turn(pool, agent.id, minutesAgo(100), { text: "forget 2", kind: "command", reply: "[forgot entry 2]" });
+    await turn(pool, agent.id, minutesAgo(90), { text: "profile", kind: "command", reply: "[profile shown]" });
+    // An agent that has only ever sent commands has nothing to summarise.
+    await turn(pool, talkedOnly.id, minutesAgo(300), { text: "MEMORY", kind: "command", reply: "[memory list shown]" });
+
+    assert.equal(await enqueueIdleSummaries(pool, NOW), 1);
+    assert.deepEqual((await rollJobs(pool)).map((job) => [job.agent_id, job.payload.uptoTurnId]), [[agent.id, lastWords]], "the resting point is the last thing the owner said, not the last command");
+
+    const stages = stagesReturning("Who: Sam.");
+    assert.equal(await handleSummaryRoll(pool, await jobFor(pool, agent.id, lastWords), { stages }), "done");
+    assert.deepEqual(stages.ownerSummaryInputs[0]!.turns.map((entry) => entry.said), ["Send questions on WhatsApp.", "Keep manuals short."]);
+    assert.ok(!JSON.stringify(stages.ownerSummaryInputs[0]).includes("[memory list shown]"));
+    // Once that summary reaches it, the commands after it do not make a new resting point.
+    assert.equal(await enqueueIdleSummaries(pool, NOW), 0);
+  });
+});
+
 test("a resting point that came before the last forget, or that is gone, has nothing to summarise and costs no model call", { skip }, async () => {
   await withTestSchema(async (pool) => {
     const agent = await newAgent(pool);

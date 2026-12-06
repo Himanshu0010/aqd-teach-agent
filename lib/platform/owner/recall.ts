@@ -15,7 +15,7 @@ import * as v from "valibot";
 import { isUuid, ManualProposal, Question, SkillRecall, type DecisionAction, type Predicate, type Recipient, type Rule } from "../contracts";
 import { inTransaction, type Queryable } from "../db";
 import { cleanText, cutText, refusalFor, scrub } from "./refusals";
-import { describeError } from "./turns";
+import { describeError, storedContextText } from "./turns";
 
 const MAX_ANSWERED = 12;
 const MAX_RULES = 12;
@@ -28,6 +28,12 @@ function line(text: string, max: number): string {
 }
 
 const list = (items: readonly string[], max: number, count: number): string[] => items.slice(0, count).map((item) => line(item, max)).filter((item) => item !== "");
+
+/**
+ * A question prompt as an `answers` turn keeps it in its `context_text` (one line, scrubbed the way the turn is stored), so a prompt can be
+ * found among the lines of the turns after a forget. Questions have no other mark in the log: the turn lists them by their prompts.
+ */
+const promptKey = (prompt: string): string => storedContextText(prompt.replace(/\s+/g, " ").trim()).replace(/\s+/g, " ").trim();
 
 /** "a, b and c" for up to three terms, then "a, b, c and 2 more". */
 function joined(items: readonly string[]): string {
@@ -76,8 +82,13 @@ type Source = {
   run_answers: unknown;
   run_questions: unknown;
   mode: string | null;
-  /** The owner has said something about this run's answers since their last forget (always true when they never forgot). */
-  answered_since_forget: boolean;
+  /** The owner has asked to be forgotten at some point. */
+  forgot: boolean;
+  /**
+   * The questions the owner answered since their last forget, as the `answers` turns of this run after it recorded them (one prompt a
+   * line, in the turn's `context_text`). Empty when they never forgot: then no answer is held back.
+   */
+  answered_prompts: string;
 };
 
 /**
@@ -89,10 +100,11 @@ export async function buildSkillRecall(db: Queryable, agentId: string, skillId: 
   const { rows } = await db.query<Source>(
     `select s.title, s.goal, ver.id as version_id, ver.version, ver.manual, ver.recipients,
             r.answers as run_answers, r.question_log as run_questions, act.mode,
-            (a.forgot_at is null or exists (
-               select 1 from owner_turns t
-               where t.agent_id = s.agent_id and t.run_id = r.id and t.kind = 'answers' and t.created_at > a.forgot_at
-            )) as answered_since_forget
+            (a.forgot_at is not null) as forgot,
+            coalesce((
+               select string_agg(t.context_text, E'\\n') from owner_turns t
+               where a.forgot_at is not null and t.agent_id = s.agent_id and t.run_id = r.id and t.kind = 'answers' and t.created_at > a.forgot_at
+            ), '') as answered_prompts
      from skills s
      join personal_agents a on a.id = s.agent_id
      join lateral (select * from skill_versions v where v.skill_id = s.id and v.agent_id = s.agent_id order by v.version desc limit 1) ver on true
@@ -110,16 +122,19 @@ export async function buildSkillRecall(db: Queryable, agentId: string, skillId: 
 
   // What the owner answered, with the label of the choice they picked. Answers they gave before their last forget are not brought
   // back by a rebuild: the forget removed their words, and neither a later approval nor a later activation renews them. Whether
-  // the answers are theirs to keep is judged by when they said them (the `answers` turn of this run, which a forget deletes), not
-  // by when the version was approved: the owner can answer, forget, and approve what the answers produced after.
-  const forgotten = !row.answered_since_forget;
+  // an answer is theirs to keep is judged by when they said it: the run's answers are one merged map (`research_runs.answers`, which a
+  // forget does not touch), so an answer is kept only when the question it answers is in an `answers` turn of this run after the
+  // forget (a forget deletes the earlier turns). Any one answer after it does not bring back the rest. This is by when they said it,
+  // not by when the version was approved: the owner can answer, forget, and approve what the answers produced after.
+  const answeredSinceForget = row.forgot ? new Set(row.answered_prompts.split("\n").map(promptKey)) : null;
   const answers = v.safeParse(v.record(v.string(), v.string()), row.run_answers);
   const asked = v.safeParse(v.array(Question), row.run_questions);
   const answered: SkillRecall["answered"] = [];
-  if (!forgotten && answers.success && asked.success) {
+  if (answers.success && asked.success) {
     for (const question of asked.output) {
       const given = answers.output[question.id];
       if (given === undefined) continue;
+      if (answeredSinceForget !== null && !answeredSinceForget.has(promptKey(question.prompt))) continue;
       const label = question.choices.find((choice) => choice.id === given)?.label ?? given;
       answered.push({ prompt: line(question.prompt, 500), answer: line(label, 1000) });
       if (answered.length >= MAX_ANSWERED) break;

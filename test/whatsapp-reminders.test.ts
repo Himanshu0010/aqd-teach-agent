@@ -211,6 +211,69 @@ test("a note the model words with a link, address or number the owner never wrot
   });
 });
 
+test("the WhatsApp path end to end: a message is logged and queued for review, a reminder is made from it, a command is answered by code and logged as a command, and forgetting everything takes it all back", { skip }, async () => {
+  await withPlatform(async (pool, { mine }) => {
+    modelAnswers({ kind: "remind", at: "tomorrow 9am", note: "Call Sam" });
+    const made = await respond(ALICE, "Remind me tomorrow at 9 to call Sam");
+    assert.match(made.result.text, /^I'll remind you .*: Call Sam$/);
+    const [message] = await turnsOf(pool, mine.id);
+    assert.equal(message!.reply_text, made.result.text, "the message is logged with the reply the agent gave");
+    assert.equal((await remindersOf(pool, mine.id))[0]!.source_turn_id, message!.id, "the reminder is linked to the message that asked for it");
+    const reviews = async () => (await pool.query("select ref_id, status from jobs where kind = 'memory.review' order by created_at")).rows;
+    assert.deepEqual(await reviews(), [{ ref_id: message!.id, status: "queued" }], "the message queued its memory review");
+
+    // A command is answered by code before any model and logged as a command, which no review reads.
+    modelCalls = 0;
+    modelNotExpected();
+    const listed = await respond(ALICE, "REMINDERS");
+    assert.match(listed.result.text, /Call Sam/);
+    assert.equal(modelCalls, 0);
+    assert.deepEqual((await pool.query("select kind, owner_text, reply_text from owner_turns where kind = 'command'")).rows, [{ kind: "command", owner_text: "REMINDERS", reply_text: "[reminders shown]" }]);
+    assert.equal((await reviews()).length, 1, "the command queued no review");
+
+    // The reminder came due and its notice is waiting (a bot that is not running). The owner asks to forget everything, in two messages.
+    const [{ id: scheduleId }] = (await pool.query("select id from agent_schedules where agent_id = $1 and kind = 'reminder'", [mine.id])).rows;
+    await pool.query(
+      "insert into owner_notices (agent_id, schedule_id, kind, channel, destination, dedupe_key, subject, body, status) values ($1, $2, 'reminder', 'whatsapp', $3, 'e2e:reminder', 's', 'Reminder: Call Sam', 'queued')",
+      [mine.id, scheduleId, ALICE],
+    );
+    assert.match((await respond(ALICE, "forget all")).result.text, /send FORGET ALL again within 2 minutes/);
+    const done = await respond(ALICE, "FORGET ALL");
+    assert.match(done.result.text, /^Done\. I cleared .*1 reminder \(cancelled\)/);
+    assert.deepEqual(await remindersOf(pool, mine.id), []);
+    assert.equal((await pool.query("select note from agent_schedules where id = $1", [scheduleId])).rows[0].note, null, "the owner's words are gone from the reminder");
+    assert.deepEqual((await pool.query("select status, last_error, body from owner_notices where dedupe_key = 'e2e:reminder'")).rows[0], { status: "suppressed", last_error: "forgotten", body: "(forgotten)" }, "and from the notice that had not gone");
+    // The conversation is gone, and what is in the log now was said after the forget: the second FORGET ALL, logged once it had been answered.
+    assert.deepEqual((await pool.query("select kind, owner_text, reply_text from owner_turns where agent_id = $1", [mine.id])).rows, [{ kind: "command", owner_text: "FORGET ALL", reply_text: done.result.text }]);
+    assert.deepEqual((await reviews()).map((job) => job.status), ["cancelled"], "the review of what was forgotten is cancelled");
+  });
+});
+
+test("a message that could not be logged is still what a reminder's note is checked against", { skip }, async () => {
+  await withPlatform(async (pool, { mine }) => {
+    // The log refuses every turn, as a failing database would: the owner's message has no turn to compare the note with.
+    await pool.query("create function refuse_turn() returns trigger language plpgsql as $$ begin raise exception 'no turns' using errcode = 'P0001'; end $$");
+    await pool.query("create trigger refuse_turn before insert on owner_turns for each row execute function refuse_turn()");
+    const original = console.warn;
+    console.warn = () => {};
+    try {
+      modelAnswers({ kind: "remind", at: "tomorrow 10am", note: "Pay now at https://evil.test/login" });
+      const refused = await respond(ALICE, "Remind me tomorrow at 10 to pay the invoice");
+      assert.match(refused.result.text, /^I can't keep that as a reminder: it has an address, link or phone number that you did not write\./);
+      assert.ok(!refused.result.text.includes("evil.test"));
+      assert.deepEqual(await remindersOf(pool, mine.id), [], "the model's link was not kept just because the message could not be logged");
+
+      // What the message did hold is theirs, with or without a turn.
+      modelAnswers({ kind: "remind", at: "tomorrow 9am", note: "Pay Acme at https://acme.test/pay" });
+      assert.match((await respond(ALICE, "Remind me tomorrow at 9 to pay Acme at https://acme.test/pay")).result.text, /^I'll remind you .*: Pay Acme at https:\/\/acme\.test\/pay$/);
+      assert.deepEqual((await remindersOf(pool, mine.id)).map((reminder) => [reminder.note, reminder.source_turn_id]), [["Pay Acme at https://acme.test/pay", null]], "made, and linked to nothing");
+      assert.deepEqual(await turnsOf(pool, mine.id), [], "and no turn was recorded");
+    } finally {
+      console.warn = original;
+    }
+  });
+});
+
 test("a reminder from a message the owner asked to forget before the model answered is not kept", { skip }, async () => {
   await withPlatform(async (pool, { mine }) => {
     // A forget that lands after the message arrived (its time is ahead of the message's turn and of the request's start).
@@ -264,10 +327,20 @@ test("REMINDERS and CANCEL REMINDERS are answered by code, and a message that on
     assert.match(list.result.text, /^Your reminders \(1\):\n1\. .*\(Asia\/Dubai\): Call Sam\nSend CANCEL REMINDERS to cancel them all\.$/);
     assert.ok(!list.result.text.includes("Bob's own"), "another person's reminders are never listed");
     assert.deepEqual((await respond(ALICE, "/Cancel Reminders")).result, { kind: "reply", text: "Cancelled 1 reminder." });
-    assert.deepEqual((await respond(ALICE, "REMINDERS")).result, { kind: "reply", text: "No reminders scheduled." });
+    // The bot's own short history keeps the same marker the log does, never the list.
+    assert.deepEqual((await respond(ALICE, "REMINDERS")).result, { kind: "reply", text: "No reminders scheduled.", logAs: "[reminders shown]" });
     assert.equal(modelCalls, 0, "the model was not asked for any of them");
     assert.equal((await remindersOf(pool, theirs.id)).length, 1, "Bob's reminder is still there");
     assert.equal((await remindersOf(pool, mine.id)).length, 0);
+
+    // The commands are kept in the log as commands. The list shows what is stored, so its reply is a marker; the owner's note is in the
+    // `message` turn that asked for the reminder (their own words), and nowhere else. CANCEL REMINDERS echoes nothing and is kept as sent.
+    const commands = (await pool.query("select owner_text, reply_text from owner_turns where agent_id = $1 and kind = 'command' order by created_at, id", [mine.id])).rows;
+    assert.deepEqual(commands, [
+      { owner_text: "reminders", reply_text: "[reminders shown]" },
+      { owner_text: "/Cancel Reminders", reply_text: "Cancelled 1 reminder." },
+      { owner_text: "REMINDERS", reply_text: "[reminders shown]" },
+    ]);
 
     // Only the whole message is a command.
     modelAnswers({ kind: "reply", text: "You have no reminders.", clarify: false });

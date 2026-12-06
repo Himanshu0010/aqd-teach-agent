@@ -1,7 +1,7 @@
 // The owner APIs of the personal layer, through the real routes and real sessions: GET and PATCH /api/agent/profile,
 // GET /api/agent/turns, and the owner turns that the routes where the owner already acts record (a skill created or edited,
 // research started, answers submitted, a version approved, an activation changed), best-effort and isolated per agent.
-import { formOf, send, testDatabaseUrl, withApi, withEnv, worker, type Api } from "./helpers/platform-api";
+import { formOf, send, testDatabaseUrl, withApi, withoutPlatform, worker, type Api } from "./helpers/platform-api";
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import * as profileRoute from "../app/api/agent/profile/route";
@@ -45,14 +45,13 @@ test("the profile is for the signed-in owner only, never cached, and says what i
 });
 
 test("without the platform database the profile says so, as every owner route does", async () => {
-  await withApi(async (api) => {
-    await withEnv({ AQD_PLATFORM_DATABASE_URL: undefined }, async () => {
-      const reply = await getProfile(api);
-      assert.equal(reply.status, 503);
-      assert.equal(reply.body.code, "platform_not_configured");
-      assert.equal((await patchProfile(api, { fields: { role: "CFO" } })).status, 503);
-      assert.equal((await getTurns(api)).status, 503);
-    });
+  // Needs no database lane: the point is that there is none, so it is neither red nor skipped when the lane is off.
+  await withoutPlatform(async (api) => {
+    const reply = await getProfile(api);
+    assert.equal(reply.status, 503);
+    assert.equal(reply.body.code, "platform_not_configured");
+    assert.equal((await patchProfile(api, { fields: { role: "CFO" } })).status, 503);
+    assert.equal((await getTurns(api)).status, 503);
   });
 });
 
@@ -202,6 +201,21 @@ test("the log refuses what it did not hand out, and bounds its page", { skip }, 
   });
 });
 
+test("a search with a NUL character, and a cursor with the right shape and a date that does not exist, are a 400 and not a 500", { skip }, async () => {
+  await withApi(async (api) => {
+    const uuid = "11111111-1111-4111-8111-111111111111";
+    const impossible = ["9999-99-99T99:99:99.000000Z", "2026-02-30T00:00:00.000000Z", "0000-01-01T00:00:00.000000Z", "2026-13-01T00:00:00.000000Z", "2026-11-10T25:00:00.000000Z", "2026-11-10T10:61:00.000000Z"];
+    for (const query of ["q=%00", "q=a%00b", "kind=goal&q=%00", ...impossible.map((time) => `before=${encodeURIComponent(`${time}|${uuid}`)}`)]) {
+      const reply = await getTurns(api, query);
+      assert.equal(reply.status, 400, query);
+      assert.equal(reply.body.code, "invalid_request", query);
+    }
+    // A cursor this log really handed out, and a search with other control characters, still work.
+    assert.equal((await getTurns(api, `before=${encodeURIComponent(`2026-11-10T10:00:00.123456Z|${uuid}`)}`)).status, 200);
+    assert.equal((await getTurns(api, "q=a%01b")).status, 200);
+  });
+});
+
 test("the log marks which turns are the owner's own words and which the system wrote, and skips what came before a forget", { skip }, async () => {
   await withApi(async (api) => {
     const alice = await api.agentOf(api.alice);
@@ -345,6 +359,17 @@ test("another owner's actions never show in this owner's log, and nobody can nam
     assert.equal((await send(skillsRoute.POST, api.alice, "POST", "/api/agent/skills", { body: { title: "Alice's", goal: "Alice goal." } })).status, 201);
     assert.equal(((await getTurns(api, "limit=100")).body as TurnsResponse).items.length, 1);
     assert.equal((await turnsOf(api, "bob")).length, 1, "and Alice's action did not touch Bob's log");
+  });
+});
+
+test("a WhatsApp command is in the owner's log as a `command` turn, which they typed (their words) and which can be listed by kind", { skip }, async () => {
+  await withApi(async (api) => {
+    assert.equal((await getTurns(api)).status, 200, "the first request gives the owner their agent");
+    const agent = (await api.pool.query<{ id: string }>("select id from personal_agents where owner_id = $1", [api.alice.user.id])).rows[0]!;
+    await api.pool.query("insert into owner_turns (agent_id, channel, kind, owner_text, reply_text) values ($1, 'whatsapp', 'command', 'MEMORY', '[memory list shown]')", [agent.id]);
+    await api.pool.query("insert into owner_turns (agent_id, channel, kind, owner_text, reply_text) values ($1, 'whatsapp', 'message', 'Hello', 'Hi')", [agent.id]);
+    const listed = (await getTurns(api, "kind=command")).body as TurnsResponse;
+    assert.deepEqual(listed.items.map((item) => [item.kind, item.ownerText, item.replyText, item.ownWords]), [["command", "MEMORY", "[memory list shown]", true]]);
   });
 });
 
