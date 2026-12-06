@@ -132,7 +132,9 @@ export async function createOwnerReminder(db: Queryable, input: CreateReminderIn
   const local = localParts(at, zone);
   const localTime = local.hour * 60 + local.minute;
   const recurrence = repeat === null ? null : recurrenceOf({ kind: "reminder", repeat, localTime, weekday: local.weekday, createdBy: "owner" }, settings.weekend);
-  const first = recurrence === null ? at : nextOccurrence(recurrence, new Date(at.getTime() - 1), zone);
+  // The series' wall time is a whole minute but `at` need not be ("in 2h" at 14:00:30 is 16:00:30), so the first occurrence is looked for from
+  // the start of `at`'s minute: from `at` itself the 16:00:00 of today would already be past, and the first one would slip to tomorrow.
+  const first = recurrence === null ? at : nextOccurrence(recurrence, new Date(Math.floor(at.getTime() / 60_000) * 60_000 - 1), zone);
   const minute = new Date(Math.floor(first.getTime() / 60_000) * 60_000);
 
   const sourceTurnId = input.sourceTurnId !== undefined && input.sourceTurnId !== null && isUuid(input.sourceTurnId) ? input.sourceTurnId : null;

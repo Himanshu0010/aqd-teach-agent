@@ -117,6 +117,30 @@ test("a series keeps its wall time, and one on working days starts on the first 
   });
 });
 
+test("a series asked for a moment with seconds ('in 2 hours', at 14:00:30) starts at that minute today, not a period later", { skip }, async () => {
+  await withTestSchema(async (pool) => {
+    const agent = await ownerOf(pool, alice);
+    const now = new Date("2026-11-09T07:00:30Z"); // Monday 11:00:30 in Dubai
+    const daily = await createOwnerReminder(pool, { agentId: agent.id, at: "in 2h", note: "Take the pill", repeat: "daily", now });
+    assert.equal(daily.reminder.nextRunAt!.toISOString(), "2026-11-09T09:00:00.000Z", "today at 13:00, the minute that was asked for");
+    assert.equal(daily.whenText, "Mon 9 Nov 2026, 13:00 (Asia/Dubai)");
+    assert.equal(daily.reminder.localTime, 780);
+    const weekdays = await createOwnerReminder(pool, { agentId: agent.id, at: "in 2h", note: "Stand up", repeat: "weekdays", now });
+    assert.equal(weekdays.reminder.nextRunAt!.toISOString(), "2026-11-09T09:00:00.000Z", "Monday is a working day");
+    const weekly = await createOwnerReminder(pool, { agentId: agent.id, at: "in 2h", note: "Report", repeat: "weekly", now });
+    assert.equal(weekly.reminder.nextRunAt!.toISOString(), "2026-11-09T09:00:00.000Z", "this Monday, not the next");
+    // An ISO time with an offset keeps its seconds too.
+    const iso = await createOwnerReminder(pool, { agentId: agent.id, at: "2026-11-10T09:30:45+04:00", note: "Invoices", repeat: "daily", now });
+    assert.equal(iso.reminder.nextRunAt!.toISOString(), "2026-11-10T05:30:00.000Z");
+    // A one-off is the instant that was asked for, seconds included, as before.
+    const once = await createOwnerReminder(pool, { agentId: agent.id, at: "in 2h", note: "Once", now });
+    assert.equal(once.reminder.nextRunAt!.toISOString(), "2026-11-09T09:00:30.000Z");
+    // The same series asked again in the same minute is the one that is already there.
+    const again = await createOwnerReminder(pool, { agentId: agent.id, at: "in 2h", note: "Take the pill", repeat: "daily", now: new Date(now.getTime() + 10_000) });
+    assert.deepEqual([again.created, again.reminder.id], [false, daily.reminder.id]);
+  });
+});
+
 test("the same note at the same minute is the reminder that is already there", { skip }, async () => {
   await withTestSchema(async (pool) => {
     const agent = await ownerOf(pool, alice);
