@@ -9,7 +9,10 @@
 //   retry <jobId>              puts a failed or dead job back in the queue (audited, actor `operator`)
 //   schedule-now <scheduleId>  makes an active system schedule due now (audited, actor `operator`)
 //   logs [--trace id] [--service app|worker|whatsapp] [--level warn] [--since 30m] [--file path]
-//   tail [same filters]        as logs, following stdin (`journalctl -f -u aqd-worker | npm run platform:ops -- tail`)
+//   tail [same filters]        as logs, following stdin (`journalctl -f -u aqd-platform-worker -o cat | npm run platform:ops -- tail`)
+//
+// On the pilot VM the logs are in journald only (no Cloud Logging), under the units aqd-teach-agent (the app), aqd-platform-worker and
+// aqd-teach-whatsapp; from the operator's machine `deploy/vm/ops.sh logs [--trace id]` and `deploy/vm/ops.sh ops <command>` run these.
 //
 // Every read command takes `--json`. `status`, `trace` and `agent` also take `--url <origin>` to read a deployed instance through its ops
 // HTTP routes, with the bearer token from AQD_OPS_TOKEN (never printed). The database commands use AQD_PLATFORM_DATABASE_URL.
@@ -21,7 +24,7 @@ import { createReadStream } from "node:fs";
 import path from "node:path";
 import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
-import type pg from "pg";
+import pg from "pg";
 import { newTraceId, withLogContext, type LogLevel } from "../lib/log";
 import { parseSince, renderLogLine, type LogFilter } from "../lib/log-view";
 import { platformDatabaseUrl } from "../lib/platform/config";
@@ -76,7 +79,7 @@ export class RemoteError extends Error {
 export const USAGE = `Usage: npm run platform:ops -- <command> [options]
 
   status                         the platform at a glance
-  trace <id>                     a trace id, job/event/effect/notice/turn id, Message-ID, job reference, or agent id
+  trace <id>                     a trace id (or its first 8+ characters), job/event/effect/notice/turn id, Message-ID, job reference, or agent id
   agents                         every agent, most recently active first
   agent <id>                     one agent, by its id or its owner's id
   jobs [--status s] [--kind k] [--agent id] [--limit n]
@@ -85,9 +88,11 @@ export const USAGE = `Usage: npm run platform:ops -- <command> [options]
   schedule-now <scheduleId>      make an active system schedule due now (audited)
   logs [--trace id] [--service app|worker|whatsapp] [--level debug|info|warn|error] [--since 30m] [--file path]
                                  filter JSON log lines from a file or stdin and print them readably
+                                 --since: an age (90s, 30m, 2h, 7d) or an ISO time, read as UTC unless it names an offset
   tail [same filters as logs]    follow stdin
 
-  --json                         machine-readable output (every read command)
+  --json                         machine-readable output (every read command); for logs and tail one JSON object per line,
+                                 a line that is not a log record as {"raw": "..."}
   --url <origin>                 read status, trace or agent from a deployed instance's ops routes (token from AQD_OPS_TOKEN)`;
 
 const LEVELS: readonly LogLevel[] = ["debug", "info", "warn", "error"];
@@ -280,6 +285,8 @@ export function formatStatus(status: OpsStatus): string {
   const health = status.health;
   const statuses = ["queued", "leased", "done", "failed", "cancelled"];
   const kinds = Object.keys(status.jobs.byKind).sort();
+  const stalled = status.jobs.stalled ?? [];
+  const pending = status.migrations.pending;
   const lines = [
     `Platform status, ${status.at.slice(0, 19).replace("T", " ")} UTC`,
     `${label("Health")}queued ${health.queued} · oldest due ${duration(health.oldestQueuedAgeMs)} · in flight ${health.inFlight} · unknown sends ${health.unknownEffects} · unknown notices (24h) ${health.unknownNotices} · failed jobs (24h) ${health.failedJobs}`,
@@ -293,8 +300,19 @@ export function formatStatus(status: OpsStatus): string {
       ? "  none"
       : table(
           ["JOB", "KIND", "ATTEMPT", "LEASE OWNER", "AGE", "LEASE LEFT"],
-          status.jobs.running.map((job) => [job.id, job.kind, `${job.attempt}/${job.maxAttempts}`, job.leaseOwner, duration(job.ageMs), job.leaseExpiresInMs !== null && job.leaseExpiresInMs < 0 ? `expired ${duration(-job.leaseExpiresInMs)} ago` : duration(job.leaseExpiresInMs)]),
+          status.jobs.running.map((job) => [job.id, job.kind, `${job.attempt}/${job.maxAttempts}`, job.leaseOwner, duration(job.ageMs), duration(job.leaseExpiresInMs)]),
         ),
+    // An instance on an older version answers --url without this list.
+    ...(stalled.length === 0
+      ? []
+      : [
+          "",
+          `Stalled: lease ran out, the worker holding it is gone or stuck (${stalled.length})`,
+          table(
+            ["JOB", "KIND", "ATTEMPT", "LEASE OWNER", "AGE", "LEASE RAN OUT"],
+            stalled.map((job) => [job.id, job.kind, `${job.attempt}/${job.maxAttempts}`, job.leaseOwner, duration(job.ageMs), job.leaseExpiresInMs === null ? "-" : `${duration(-job.leaseExpiresInMs)} ago`]),
+          ),
+        ]),
     "",
     `Failed or dead in the last 24 h (${status.jobs.failed.length})`,
     status.jobs.failed.length === 0
@@ -308,7 +326,9 @@ export function formatStatus(status: OpsStatus): string {
     `${label("Agents")}${status.agents}`,
     `${label("Skills")}${counts(status.skills.byKind)}; email by state: ${counts(status.skills.byState)}; by mode: ${counts(status.skills.byMode)}`,
     `${label("Inbound")}last ${status.inbound.lastReceivedAt === null ? "never" : `${when(status.inbound.lastReceivedAt)} UTC (${duration(Date.parse(status.at) - Date.parse(status.inbound.lastReceivedAt))} ago)`}; last 24 h: ${counts(status.inbound.last24h)}`,
-    `${label("Migrations")}${status.migrations.applied.length} applied${status.migrations.applied.length === 0 ? "" : ` (last ${status.migrations.applied.at(-1)!.name})`}; pending ${status.migrations.pending.length === 0 ? "none" : status.migrations.pending.join(", ")}`,
+    `${label("Migrations")}${status.migrations.applied.length} applied${status.migrations.applied.length === 0 ? "" : ` (last ${status.migrations.applied.at(-1)!.name})`}; pending ${pending.length === 0 ? "none" : pending.join(", ")}`,
+    // The worker applies migrations when it starts: one pending means it has not started since this code was deployed, or failed before.
+    ...(pending.length === 0 ? [] : [`${label("")}run npm run platform:migrate, or read the worker's worker.start_failed line (it migrates when it starts)`]),
   ];
   return lines.join("\n");
 }
@@ -319,6 +339,7 @@ function traceTable(rows: readonly AgentTraceLine[]): string {
 
 export function formatTrace(trace: OpsTrace): string {
   if (trace.kind === "not_found") return `Nothing found for ${trace.query}.`;
+  if (trace.kind === "ambiguous") return `More than one trace starts with ${trace.query}: ${trace.traceIds.join(", ")}. Give more of the id.`;
   if (trace.kind === "agent") return [`Agent ${trace.agentId}: recent traces (! marks a failure or an unknown outcome)`, traceTable(trace.traces)].join("\n");
   const heading = `Trace for ${trace.query}: ${trace.entries.length} row(s)${trace.traceIds.length === 0 ? ", no trace id (joined by keys)" : `, trace ${trace.traceIds.join(", ")}`}${trace.truncated ? " (cut short: more rows were reachable)" : ""}`;
   return [
@@ -387,8 +408,10 @@ export const formatScheduleNow = (result: ScheduleNowResult): string =>
 // Running
 
 export type OpsIo = {
-  /** Where output goes, one call per block. */
-  write(text: string): void;
+  /** Where output goes, one call per block. `false` means the reader is behind: `logs` and `tail` then wait for `drained`. */
+  write(text: string): unknown;
+  /** Resolves when the reader has caught up after a `write` returned false (stdout's 'drain'). */
+  drained?(): Promise<void>;
   /** The platform database; default the pool for AQD_PLATFORM_DATABASE_URL. */
   pool?: pg.Pool;
   /** Where `logs` (without --file) and `tail` read. Default process.stdin. */
@@ -401,16 +424,38 @@ export type OpsIo = {
 
 const REMOTE_TIMEOUT_MS = 15_000;
 
-/** One read from a deployed instance's ops routes, or null when the instance found nothing (`nothing_found`). */
+const CODE_LIKE = /^[A-Za-z0-9_.-]{1,40}$/;
+
+/** Why a request never got an answer, as a code: `ECONNREFUSED`, `ENOTFOUND`, `TimeoutError`. Never the error's message. */
+function unreachable(error: unknown): string {
+  const cause = (error as { cause?: { code?: unknown; name?: unknown } } | null)?.cause;
+  for (const candidate of [cause?.code, (error as { code?: unknown } | null)?.code, cause?.name, (error as { name?: unknown } | null)?.name]) {
+    if (typeof candidate === "string" && CODE_LIKE.test(candidate) && candidate !== "Error" && candidate !== "TypeError") return candidate;
+  }
+  return "no answer";
+}
+
+/** One read from a deployed instance's ops routes, or null when the instance found nothing (`nothing_found`). Throws RemoteError saying what failed. */
 async function remote(io: OpsIo, origin: string, route: string): Promise<unknown | null> {
   const token = (io.env ?? process.env).AQD_OPS_TOKEN?.trim();
   if (!token) throw new UsageError("--url needs the instance's ops token in AQD_OPS_TOKEN.");
-  const response = await (io.fetch ?? fetch)(new URL(route, origin), { headers: { authorization: `Bearer ${token}` }, signal: AbortSignal.timeout(REMOTE_TIMEOUT_MS) });
-  const body = (await response.json().catch(() => null)) as { error?: unknown } | null;
+  let response: Response;
+  try {
+    response = await (io.fetch ?? fetch)(new URL(route, origin), { headers: { authorization: `Bearer ${token}` }, signal: AbortSignal.timeout(REMOTE_TIMEOUT_MS) });
+  } catch (error) {
+    throw new RemoteError(`Could not reach ${origin}: ${unreachable(error)}.`);
+  }
+  // Only a JSON answer can be the ops routes': anything else is a page in front of them or another app at that address.
+  const json = /^application\/json\b/i.test(response.headers.get("content-type") ?? "");
+  const body = json ? ((await response.json().catch(() => null)) as { error?: unknown } | null) : null;
   if (response.status === 404 && body?.error === "nothing_found") return null;
   if (response.status === 404) throw new RemoteError("The ops routes answered 404: they are off on that instance (AQD_OPS_TOKEN unset or shorter than 32 characters), or the URL is wrong.");
-  if (response.status === 401) throw new RemoteError("The ops routes refused the token (401): AQD_OPS_TOKEN here differs from the instance's.");
-  if (!response.ok || body === null) throw new RemoteError(`The ops routes answered ${response.status}.`);
+  if (response.status === 401 && body !== null) throw new RemoteError("The ops routes refused the token (401): AQD_OPS_TOKEN here differs from the instance's.");
+  if (body === null || typeof body !== "object") {
+    throw new RemoteError(`${origin} answered ${response.status} with something that is not the ops routes (an Access or WAF page in front of them, or another app?).`);
+  }
+  if (response.status === 503 && body.error === "not_configured") throw new RemoteError("The ops routes answered 503 not_configured: the instance has no platform database (AQD_PLATFORM_DATABASE_URL is not set there).");
+  if (!response.ok) throw new RemoteError(`The ops routes answered ${response.status}${typeof body.error === "string" && CODE_LIKE.test(body.error) ? ` (${body.error})` : ""}.`);
   return body;
 }
 
@@ -418,8 +463,29 @@ async function streamLogs(io: OpsIo, input: NodeJS.ReadableStream, filter: LogFi
   const lines = createInterface({ input, crlfDelay: Infinity });
   for await (const line of lines) {
     const out = renderLogLine(line, filter, { json });
-    if (out !== null) io.write(out);
+    // A slow reader (a pager, `head` before it exits) gets the lines as fast as it reads them, not a whole file buffered in memory.
+    if (out !== null && io.write(out) === false && io.drained !== undefined) await io.drained();
   }
+}
+
+/**
+ * What a database failure means for the operator, by its code alone (a database error's message can quote a row): the connection, the
+ * credentials, a database that is not there, or a schema behind this code. Null for anything that is not a database failure.
+ */
+export function databaseProblem(error: unknown): string | null {
+  const code = (error as { code?: unknown } | null)?.code;
+  if (typeof code !== "string") return null;
+  if (["ECONNREFUSED", "ENOTFOUND", "ETIMEDOUT", "EAI_AGAIN", "ECONNRESET", "EHOSTUNREACH"].includes(code)) {
+    return `database: could not connect (${code}). Is PostgreSQL running, and is AQD_PLATFORM_DATABASE_URL right?`;
+  }
+  if (!(error instanceof pg.DatabaseError) || !/^[0-9A-Z]{5}$/.test(code)) return null;
+  if (code === "28P01" || code === "28000") return `database: the user or password was refused (${code}). Check AQD_PLATFORM_DATABASE_URL.`;
+  if (code === "3D000") return `database: that database does not exist (${code}). Check AQD_PLATFORM_DATABASE_URL.`;
+  if (code === "42703" || code === "42P01") {
+    return `database: the schema is behind this code (${code}: a column or table it reads is missing). Run npm run platform:migrate, or read the worker's worker.start_failed line (it migrates when it starts).`;
+  }
+  if (code === "57P01" || code === "57P03" || code.startsWith("08")) return `database: the connection was lost or refused (${code}). Try again in a moment.`;
+  return `database: error ${code}.`;
 }
 
 /** Runs one command and returns the process's exit code: 0 done, 1 refused or nothing found, 2 a usage error. */
@@ -444,7 +510,7 @@ export async function runOps(command: OpsCommand, io: OpsIo): Promise<number> {
           ? (((await remote(io, command.url, `/api/ops/trace/${encodeURIComponent(command.id)}`)) as OpsTrace | null) ?? { kind: "not_found", query: command.id })
           : await opsTrace(pool(), command.id);
         show(trace, formatTrace, command.json);
-        return trace.kind === "not_found" ? 1 : 0;
+        return trace.kind === "not_found" || trace.kind === "ambiguous" ? 1 : 0;
       }
       case "agents":
         show(await opsAgents(pool()), formatAgents, command.json);
@@ -483,16 +549,22 @@ export async function runOps(command: OpsCommand, io: OpsIo): Promise<number> {
       }
     }
   } catch (error) {
+    const json = command.name !== "help" && "json" in command && command.json;
     if (error instanceof UsageError) {
       io.write(error.message);
       return 2;
     }
     if (error instanceof RemoteError) {
-      io.write(error.message);
+      io.write(json ? JSON.stringify({ error: "remote", reason: error.message }) : error.message);
       return 1;
     }
     if (error instanceof OpsActionError) {
-      io.write(command.name !== "help" && "json" in command && command.json ? JSON.stringify({ error: error.code, reason: error.message }) : `Refused: ${error.message}`);
+      io.write(json ? JSON.stringify({ error: error.code, reason: error.message }) : `Refused: ${error.message}`);
+      return 1;
+    }
+    const problem = databaseProblem(error);
+    if (problem !== null) {
+      io.write(json ? JSON.stringify({ error: "database", code: (error as { code: string }).code, reason: problem }) : problem);
       return 1;
     }
     throw error;
@@ -514,9 +586,18 @@ async function main(): Promise<void> {
     process.exitCode = 2;
     return;
   }
+  // A reader that stops early (`| head`, a pager closed) is not a failure: the output it wanted is out, so the command ends quietly.
+  process.stdout.on("error", (error: NodeJS.ErrnoException) => {
+    if (error.code === "EPIPE") process.exit(0);
+    throw error;
+  });
+  const io: OpsIo = {
+    write: (text) => process.stdout.write(`${text}\n`),
+    drained: () => new Promise((resolve) => process.stdout.once("drain", () => resolve())),
+  };
   try {
     // One trace for the command, so the audit event of a retry or schedule-now names it.
-    process.exitCode = await withLogContext({ traceId: newTraceId() }, () => runOps(command, { write: (text) => process.stdout.write(`${text}\n`) }));
+    process.exitCode = await withLogContext({ traceId: newTraceId() }, () => runOps(command, io));
   } finally {
     if (needsDatabase) await closePlatformPool();
   }
@@ -526,7 +607,7 @@ if (process.argv[1] !== undefined && path.resolve(process.argv[1]) === fileURLTo
   main().catch((error: unknown) => {
     // Only the error's class and code: a database error's message can quote a row.
     const failure = error as { name?: unknown; code?: unknown };
-    console.error(`platform:ops failed: ${typeof failure.name === "string" ? failure.name : "Error"}${typeof failure.code === "string" ? ` ${failure.code}` : ""}`);
+    console.error(databaseProblem(error) ?? `platform:ops failed: ${typeof failure.name === "string" ? failure.name : "Error"}${typeof failure.code === "string" ? ` ${failure.code}` : ""}`);
     process.exitCode = 1;
   });
 }

@@ -12,7 +12,7 @@ import { migrations } from "../lib/platform/migrations";
 import { stopPlatformFlue } from "../lib/platform/flue";
 import type { Connection } from "../lib/platform/connections";
 import { ComposioGmailSource, GmailConnectionError } from "../lib/platform/sources/gmail";
-import { formatHealthLine, gmailFor, logHealth, startWorkerProcess } from "../scripts/platform-worker";
+import { failureOf, formatHealthLine, gmailFor, logHealth, startWorkerProcess } from "../scripts/platform-worker";
 import { recordingLogger, waitFor } from "./fixtures/platform-inbox/worker-harness";
 import { testDatabaseUrl, withTestSchema } from "./helpers/platform-db";
 import { newAgent } from "./helpers/platform-fixtures";
@@ -56,30 +56,38 @@ const CLEAN_ENV = { COMPOSIO_API_KEY: undefined, COMPOSION_API_KEY: undefined, A
 
 test("the health line carries the queue, the oldest due job, unknown sends and notices, recent failures, and what is running", () => {
   assert.equal(
-    formatHealthLine({ queued: 3, oldestQueuedAgeMs: 12_400, unknownEffects: 1, unknownNotices: 0, failedJobs: 2, inFlight: 4, alerts: [] }),
-    "health queued=3 oldest_queued_age=12s unknown_effects=1 unknown_notices=0 failed_jobs_24h=2 in_flight=4",
+    formatHealthLine({ queued: 3, oldestQueuedAgeMs: 12_400, unknownEffects: 1, unknownNotices: 0, failedJobs: 2, inFlight: 4, overdueSchedules: 0, stalledJobs: 0, deadJobs: 0, alerts: [] }),
+    "health queued=3 oldest_queued_age=12s unknown_effects=1 unknown_notices=0 failed_jobs_24h=2 in_flight=4 overdue_schedules=0 stalled_jobs=0 dead_jobs=0",
   );
   assert.equal(
-    formatHealthLine({ queued: 0, oldestQueuedAgeMs: null, unknownEffects: 0, unknownNotices: 2, failedJobs: 0, inFlight: 0, alerts: [] }),
-    "health queued=0 oldest_queued_age=none unknown_effects=0 unknown_notices=2 failed_jobs_24h=0 in_flight=0",
+    formatHealthLine({ queued: 0, oldestQueuedAgeMs: null, unknownEffects: 0, unknownNotices: 2, failedJobs: 0, inFlight: 0, overdueSchedules: 0, stalledJobs: 0, deadJobs: 0, alerts: [] }),
+    "health queued=0 oldest_queued_age=none unknown_effects=0 unknown_notices=2 failed_jobs_24h=0 in_flight=0 overdue_schedules=0 stalled_jobs=0 dead_jobs=0",
   );
   assert.equal(
     formatHealthLine({
-      queued: 9, oldestQueuedAgeMs: 90_000, unknownEffects: 1, unknownNotices: 1, failedJobs: 0, inFlight: 4,
+      queued: 9, oldestQueuedAgeMs: 90_000, unknownEffects: 1, unknownNotices: 1, failedJobs: 0, inFlight: 4, overdueSchedules: 0, stalledJobs: 0, deadJobs: 0,
       alerts: ["the oldest due job has waited 90 s", "1 send(s) with an unknown outcome need a person", "1 notice(s) to an owner with an unknown outcome in the last 24 hours need a person"],
     }),
-    "health queued=9 oldest_queued_age=90s unknown_effects=1 unknown_notices=1 failed_jobs_24h=0 in_flight=4 ALERT: the oldest due job has waited 90 s; 1 send(s) with an unknown outcome need a person; 1 notice(s) to an owner with an unknown outcome in the last 24 hours need a person",
+    "health queued=9 oldest_queued_age=90s unknown_effects=1 unknown_notices=1 failed_jobs_24h=0 in_flight=4 overdue_schedules=0 stalled_jobs=0 dead_jobs=0 ALERT: the oldest due job has waited 90 s; 1 send(s) with an unknown outcome need a person; 1 notice(s) to an owner with an unknown outcome in the last 24 hours need a person",
   );
 });
 
 test("the health event carries the reading's numbers and its alerts, and is a warning only while there is an alert", () => {
   const quiet = recordingLogger();
-  logHealth(quiet.logger, { queued: 3, oldestQueuedAgeMs: 12_400, unknownEffects: 0, unknownNotices: 0, failedJobs: 0, inFlight: 1, alerts: [] });
-  logHealth(quiet.logger, { queued: 9, oldestQueuedAgeMs: 90_000, unknownEffects: 1, unknownNotices: 0, failedJobs: 2, inFlight: 4, alerts: ["the oldest due job has waited 90 s"] });
+  logHealth(quiet.logger, { queued: 3, oldestQueuedAgeMs: 12_400, unknownEffects: 0, unknownNotices: 0, failedJobs: 0, inFlight: 1, overdueSchedules: 0, stalledJobs: 0, deadJobs: 0, alerts: [] });
+  logHealth(quiet.logger, { queued: 9, oldestQueuedAgeMs: 90_000, unknownEffects: 1, unknownNotices: 0, failedJobs: 2, inFlight: 4, overdueSchedules: 0, stalledJobs: 0, deadJobs: 0, alerts: ["the oldest due job has waited 90 s"] });
   assert.deepEqual(quiet.events, [
-    { level: "info", event: "worker.health", fields: { queued: 3, oldestQueuedAgeMs: 12_400, unknownEffects: 0, unknownNotices: 0, failedJobs: 0, inFlight: 1, alerts: [] } },
-    { level: "warn", event: "worker.health", fields: { queued: 9, oldestQueuedAgeMs: 90_000, unknownEffects: 1, unknownNotices: 0, failedJobs: 2, inFlight: 4, alerts: ["the oldest due job has waited 90 s"] } },
+    { level: "info", event: "worker.health", fields: { queued: 3, oldestQueuedAgeMs: 12_400, unknownEffects: 0, unknownNotices: 0, failedJobs: 0, inFlight: 1, overdueSchedules: 0, stalledJobs: 0, deadJobs: 0, alerts: [] } },
+    { level: "warn", event: "worker.health", fields: { queued: 9, oldestQueuedAgeMs: 90_000, unknownEffects: 1, unknownNotices: 0, failedJobs: 2, inFlight: 4, overdueSchedules: 0, stalledJobs: 0, deadJobs: 0, alerts: ["the oldest due job has waited 90 s"] } },
   ]);
+});
+
+test("start and shutdown failures are logged by class, code and the setting or migration they name, never by message", () => {
+  const database = Object.assign(new Error('column "x" of relation "jobs" already exists near "SECRET-ROW"'), { code: "42701" });
+  const migration = new Error(`Platform migration 007_trace_ids failed: ${database.message}`, { cause: database });
+  assert.deepEqual(failureOf(migration), { migration: "007_trace_ids", errorName: "Error", errorCode: "42701" });
+  assert.deepEqual(failureOf(new Error("AQD_AGENT_EMAIL_ADDRESS is not set; the platform worker needs the shared agent address to decide mail.")), { errorName: "Error", variable: "AQD_AGENT_EMAIL_ADDRESS", problem: "not_set" });
+  assert.deepEqual(failureOf(Object.assign(new Error('invalid input "hunter2"'), { code: "22P02" })), { errorName: "Error", errorCode: "22P02" });
 });
 
 test("research reads Gmail through Composio Connect, one reader per call, and only for an active connection with an approved mailbox", () => {
@@ -219,7 +227,9 @@ test("as a process it exits 1 with the reason when its configuration is unusable
   const worker = run({ ...CLEAN_ENV, AQD_PLATFORM_DATABASE_URL: undefined, NODE_NO_WARNINGS: "1" });
   const { code } = await worker.exited;
   assert.equal(code, 1);
-  assert.match(worker.output(), /"event":"worker\.start_failed".*AQD_PLATFORM_DATABASE_URL is not set/);
+  // The variable and what is wrong with it, as fields: never the error's message (lib/log.ts configErrorFields).
+  assert.match(worker.output(), /"event":"worker\.start_failed".*"variable":"AQD_PLATFORM_DATABASE_URL","problem":"not_set"/);
+  assert.ok(!worker.output().includes("is not set"), worker.output());
 });
 
 test("as a process it exits 1, naming the variable, on a bad personal-layer setting, instead of logging a failure every hour while owner text is kept past its window", { skip, timeout: 120_000 }, async () => {
@@ -228,9 +238,9 @@ test("as a process it exits 1, naming the variable, on a bad personal-layer sett
     const agent = await newAgent(pool);
     const job = await enqueueJob(pool, { kind: "mail.decide", agentId: agent.id, refId: "unattended-settings", payload: { eventId: randomUUID() } });
     const cases: [Record<string, string>, RegExp][] = [
-      [{ AQD_OWNER_TURN_RETENTION_DAYS: "6 months" }, /AQD_OWNER_TURN_RETENTION_DAYS must be a whole number of days/],
-      [{ AQD_MEMORY_REVIEW: "off" }, /AQD_MEMORY_REVIEW must be 1 or 0/],
-      [{ AQD_DEFAULT_TIMEZONE: "GMT+4" }, /AQD_DEFAULT_TIMEZONE must be an IANA time zone name/],
+      [{ AQD_OWNER_TURN_RETENTION_DAYS: "6 months" }, /"event":"worker\.start_failed".*"variable":"AQD_OWNER_TURN_RETENTION_DAYS","problem":"invalid"/],
+      [{ AQD_MEMORY_REVIEW: "off" }, /"event":"worker\.start_failed".*"variable":"AQD_MEMORY_REVIEW","problem":"invalid"/],
+      [{ AQD_DEFAULT_TIMEZONE: "GMT+4" }, /"event":"worker\.start_failed".*"variable":"AQD_DEFAULT_TIMEZONE","problem":"invalid"/],
     ];
     for (const [bad, message] of cases) {
       const worker = run({ ...CLEAN_ENV, ...bad, AQD_PLATFORM_DATABASE_URL: urlFor(schema), PLATFORM_FLUE_DB: ":memory:", NODE_NO_WARNINGS: "1" });
@@ -253,7 +263,7 @@ test("as a process it exits 1, naming the variable, when the shared agent addres
     const worker = run({ ...CLEAN_ENV, AQD_AGENT_EMAIL_ADDRESS: undefined, AQD_PLATFORM_DATABASE_URL: urlFor(schema), PLATFORM_FLUE_DB: ":memory:", NODE_NO_WARNINGS: "1" });
     const { code } = await worker.exited;
     assert.equal(code, 1);
-    assert.match(worker.output(), /AQD_AGENT_EMAIL_ADDRESS is not set/);
+    assert.match(worker.output(), /"event":"worker\.start_failed".*"variable":"AQD_AGENT_EMAIL_ADDRESS","problem":"not_set"/);
     const left = (await pool.query<{ status: string; attempts: number }>("select status, attempts from jobs where id = $1", [job.id])).rows[0]!;
     assert.deepEqual(left, { status: "queued", attempts: 0 }, "it never leased a job");
   });

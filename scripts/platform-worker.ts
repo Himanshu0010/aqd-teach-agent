@@ -22,7 +22,7 @@ import { ComposioGmailSource, GmailConnectionError, type GmailEvidenceSource } f
 import { createPlatformStages } from "../lib/platform/stages";
 import { createTransport } from "../lib/platform/transport";
 import { createPlatformWorker, type PlatformWorker, type WorkerHealth, type WorkerLogger } from "../lib/platform/worker";
-import { log, setLogService } from "../lib/log";
+import { configErrorFields, errorFields, log, setLogService, type LogFields } from "../lib/log";
 
 const HEALTH_INTERVAL_MS = 60_000;
 
@@ -44,7 +44,7 @@ export function gmailFor(connection: Connection): GmailEvidenceSource {
  */
 export function formatHealthLine(health: WorkerHealth): string {
   const oldest = health.oldestQueuedAgeMs === null ? "none" : `${Math.round(health.oldestQueuedAgeMs / 1000)}s`;
-  const line = `health queued=${health.queued} oldest_queued_age=${oldest} unknown_effects=${health.unknownEffects} unknown_notices=${health.unknownNotices} failed_jobs_24h=${health.failedJobs} in_flight=${health.inFlight}`;
+  const line = `health queued=${health.queued} oldest_queued_age=${oldest} unknown_effects=${health.unknownEffects} unknown_notices=${health.unknownNotices} failed_jobs_24h=${health.failedJobs} in_flight=${health.inFlight} overdue_schedules=${health.overdueSchedules} stalled_jobs=${health.stalledJobs} dead_jobs=${health.deadJobs}`;
   return health.alerts.length === 0 ? line : `${line} ALERT: ${health.alerts.join("; ")}`;
 }
 
@@ -130,6 +130,9 @@ export function logHealth(logger: WorkerLogger, health: WorkerHealth): void {
     unknownNotices: health.unknownNotices,
     failedJobs: health.failedJobs,
     inFlight: health.inFlight,
+    overdueSchedules: health.overdueSchedules,
+    stalledJobs: health.stalledJobs,
+    deadJobs: health.deadJobs,
     alerts: health.alerts,
   };
   if (health.alerts.length > 0) logger.warn("worker.health", fields);
@@ -150,7 +153,7 @@ async function main(): Promise<void> {
     running.shutdown().then(
       () => process.exit(0),
       (error: unknown) => {
-        log.error("worker.shutdown_failed", { error });
+        log.error("worker.shutdown_failed", failureOf(error));
         process.exit(1);
       },
     );
@@ -159,10 +162,23 @@ async function main(): Promise<void> {
   process.on("SIGTERM", stop);
 }
 
+const MIGRATION_FAILED = /^Platform migration (\d{3}_[a-z0-9_]+) failed:/;
+
+/**
+ * What `worker.start_failed` and `worker.shutdown_failed` say about an error: its class and code, the variable a configuration error names
+ * and whether it was unset or invalid (`configErrorFields`), and for a migration that failed, its name and the database's class and code.
+ * Never the message, which for a database error can quote what it refused.
+ */
+export function failureOf(error: unknown): LogFields {
+  const message = (error as { message?: unknown } | null)?.message;
+  const migration = typeof message === "string" ? MIGRATION_FAILED.exec(message)?.[1] : undefined;
+  if (migration !== undefined) return { migration, ...errorFields((error as { cause?: unknown }).cause ?? error) };
+  return configErrorFields(error);
+}
+
 if (process.argv[1] !== undefined && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   main().catch((error: unknown) => {
-    // A configuration error names the variable, never its value, and is short enough for the log to keep its message.
-    log.error("worker.start_failed", { error });
+    log.error("worker.start_failed", failureOf(error));
     process.exit(1);
   });
 }

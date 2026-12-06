@@ -18,12 +18,13 @@ import { isTraceId, maskContacts } from "../log";
 import { isRedactedEntry, safeString } from "../redact";
 import { isUuid, JobKind, JobStatus } from "./contracts";
 import type { Queryable } from "./db";
-import { readWorkerHealth, type WorkerHealth } from "./health";
+import { OVERDUE_SCHEDULE_MS, readWorkerHealth, type WorkerHealth } from "./health";
 import { migrations } from "./migrations";
 import { noticeReasonCode } from "./owner/updates-view";
 
-/** A schedule this late is overdue: the worker sweeps due schedules every tick, so it is not sweeping. */
-export const OVERDUE_SCHEDULE_MS = 5 * 60_000;
+export { OVERDUE_SCHEDULE_MS };
+/** The migration that added the trace_id columns. Until it is applied (a worker that failed to start never ran it), status and jobs show no traces. */
+export const TRACE_MIGRATION = "007_trace_ids";
 /** The most rows one trace gathers (with every foreign-key round), so one id can never make the tool read the database. */
 export const MAX_TRACE_ROWS = 400;
 const MAX_ROWS_PER_QUERY = 200;
@@ -171,7 +172,10 @@ export type OpsStatus = {
   jobs: {
     /** By kind, then status: queued and leased as they are now; done, failed and cancelled over the last 24 hours. */
     byKind: Record<string, Counts>;
+    /** Leased, with a live lease. */
     running: RunningJob[];
+    /** Leased with attempts left, but the lease ran out: the worker holding it is gone or stuck (a worker takes it back at its next lease). */
+    stalled: RunningJob[];
     /** Failed for good in the last 24 hours, and dead (see FailedJob), newest first. */
     failed: FailedJob[];
   };
@@ -186,8 +190,20 @@ export type OpsStatus = {
   migrations: { applied: { name: string; appliedAt: string }[]; pending: string[] };
 };
 
-/** The whole platform at a glance: worker health, the queue, sends, notices, schedules, agents, skills, inbound mail and migrations. */
+/** Whether migration 007 (the trace_id columns) is applied, so a query may select `trace_id`. */
+async function hasTraceIds(db: Queryable): Promise<boolean> {
+  const { rows } = await db.query<{ applied: boolean }>("select exists (select 1 from platform_migrations where name = $1) as applied", [TRACE_MIGRATION]);
+  return rows[0]!.applied;
+}
+
+/**
+ * The whole platform at a glance: worker health, the queue, sends, notices, schedules, agents, skills, inbound mail and migrations. It reads
+ * a schema whose migrations are not all applied too (new code, a worker that failed before it migrated): the jobs then show no trace, and
+ * the migrations line says what is pending.
+ */
 export async function opsStatus(db: Queryable): Promise<OpsStatus> {
+  const applied = await db.query<{ name: string; applied_at: Date }>("select name, applied_at from platform_migrations order by name");
+  const traceColumn = applied.rows.some((row) => row.name === TRACE_MIGRATION) ? "trace_id" : "null::text as trace_id";
   const clock = await db.query<{ now: Date; live: number }>("select now() as now, (select count(*) from jobs where status = 'leased' and lease_until > now())::int as live");
   const health = await readWorkerHealth(db, clock.rows[0]!.live);
   const byKind = await db.query<{ kind: string; status: string; n: number }>(
@@ -195,14 +211,14 @@ export async function opsStatus(db: Queryable): Promise<OpsStatus> {
      where status in ('queued', 'leased') or updated_at > now() - interval '24 hours'
      group by kind, status order by kind, status`,
   );
-  const running = await db.query<{ id: string; kind: string; agent_id: string; attempts: number; max_attempts: number; lease_owner: string | null; age_ms: number; lease_ms: number | null; trace_id: string | null }>(
-    `select id, kind, agent_id, attempts, max_attempts, lease_owner, trace_id,
+  const leased = await db.query<{ id: string; kind: string; agent_id: string; attempts: number; max_attempts: number; lease_owner: string | null; age_ms: number; lease_ms: number | null; trace_id: string | null }>(
+    `select id, kind, agent_id, attempts, max_attempts, lease_owner, ${traceColumn},
             (extract(epoch from (now() - created_at)) * 1000)::float8 as age_ms,
             (extract(epoch from (lease_until - now())) * 1000)::float8 as lease_ms
-     from jobs where status = 'leased' order by created_at, id limit 50`,
+     from jobs where status = 'leased' and (lease_until > now() or attempts < max_attempts) order by created_at, id limit 100`,
   );
   const failed = await db.query<{ id: string; kind: string; agent_id: string; state: "failed" | "dead"; attempts: number; max_attempts: number; last_error: string | null; updated_at: Date; trace_id: string | null }>(
-    `select id, kind, agent_id, attempts, max_attempts, last_error, updated_at, trace_id,
+    `select id, kind, agent_id, attempts, max_attempts, last_error, updated_at, ${traceColumn},
             case when status = 'failed' then 'failed' else 'dead' end as state
      from jobs
      where (status = 'failed' and updated_at > now() - interval '24 hours')
@@ -231,20 +247,22 @@ export async function opsStatus(db: Queryable): Promise<OpsStatus> {
   const skillModes = await db.query<{ key: string; n: number }>("select mode as key, count(*)::int as n from activations group by mode order by mode");
   const inboundLast = await db.query<{ last: Date | null }>("select max(received_at) as last from inbound_events");
   const inbound24h = await db.query<{ key: string; n: number }>("select status as key, count(*)::int as n from inbound_events where received_at > now() - interval '24 hours' group by status order by status");
-  const applied = await db.query<{ name: string; applied_at: Date }>("select name, applied_at from platform_migrations order by name");
 
   const kinds: Record<string, Counts> = {};
   for (const row of byKind.rows) (kinds[row.kind] ??= {})[row.status] = row.n;
   const appliedNames = new Set(applied.rows.map((row) => row.name));
+  const runningJob = (row: (typeof leased.rows)[number]): RunningJob => ({
+    id: row.id, kind: row.kind, agentId: row.agent_id, attempt: row.attempts, maxAttempts: row.max_attempts, leaseOwner: row.lease_owner,
+    ageMs: ms(row.age_ms)!, leaseExpiresInMs: ms(row.lease_ms), traceId: jobTrace(row),
+  });
+  const live = (row: (typeof leased.rows)[number]) => row.lease_ms !== null && row.lease_ms > 0;
   return {
     at: iso(clock.rows[0]!.now)!,
     health,
     jobs: {
       byKind: kinds,
-      running: running.rows.map((row) => ({
-        id: row.id, kind: row.kind, agentId: row.agent_id, attempt: row.attempts, maxAttempts: row.max_attempts, leaseOwner: row.lease_owner,
-        ageMs: ms(row.age_ms)!, leaseExpiresInMs: ms(row.lease_ms), traceId: jobTrace(row),
-      })),
+      running: leased.rows.filter(live).slice(0, 50).map(runningJob),
+      stalled: leased.rows.filter((row) => !live(row)).slice(0, 50).map(runningJob),
       failed: failed.rows.map((row) => ({
         id: row.id, kind: row.kind, agentId: row.agent_id, state: row.state, attempts: row.attempts, maxAttempts: row.max_attempts,
         error: jobErrorOf(row.last_error), at: iso(row.updated_at)!, traceId: jobTrace(row),
@@ -309,11 +327,13 @@ export async function opsJobs(db: Queryable, filter: OpsJobsFilter = {}): Promis
   else if (filter.status !== undefined) where.push(`status = ${param(filter.status, "text")}`);
   if (filter.kind !== undefined) where.push(`kind = ${param(filter.kind, "text")}`);
   if (filter.agentId !== undefined) where.push(`agent_id = ${param(filter.agentId, "uuid")}`);
+  // Before migration 007 there is no trace_id column: each job is then shown under its own id, the trace the worker logged it under.
+  const traceColumn = (await hasTraceIds(db)) ? "trace_id" : "null::text as trace_id";
   const { rows } = await db.query<{
     id: string; kind: string; status: JobStatus; agent_id: string; ref_id: string | null; attempts: number; max_attempts: number; lease_owner: string | null;
     lease_ms: number | null; run_after: Date; created_at: Date; updated_at: Date; last_error: string | null; trace_id: string | null; is_dead: boolean;
   }>(
-    `select id, kind, status, agent_id, ref_id, attempts, max_attempts, lease_owner, run_after, created_at, updated_at, last_error, trace_id,
+    `select id, kind, status, agent_id, ref_id, attempts, max_attempts, lease_owner, run_after, created_at, updated_at, last_error, ${traceColumn},
             (extract(epoch from (lease_until - now())) * 1000)::float8 as lease_ms, ${dead} as is_dead
      from jobs
      where ${where.length === 0 ? "true" : where.join(" and ")}
@@ -375,6 +395,8 @@ export type OpsTrace =
       truncated: boolean;
     }
   | { kind: "agent"; query: string; agentId: string; traces: AgentTraceLine[] }
+  /** A trace prefix that more than one trace id starts with: the first few, so the operator can give more characters. */
+  | { kind: "ambiguous"; query: string; traceIds: string[] }
   | { kind: "not_found"; query: string };
 
 type Row = Record<string, any>;
@@ -382,7 +404,9 @@ type Row = Record<string, any>;
 /** The columns each table is read with. None of them holds content (see the header of this file). */
 const COLUMNS: Readonly<Record<TraceSource, string>> = {
   inbound_events: "id, agent_id, trace_id, received_at as at, status, mode, skill_id, review_reason, source_identity",
-  jobs: "id, agent_id, trace_id, created_at as at, updated_at, kind, status, attempts, max_attempts, ref_id, payload, lease_owner, lease_until, last_error",
+  jobs: `id, agent_id, trace_id, created_at as at, updated_at, kind, status, attempts, max_attempts, ref_id, payload, lease_owner, lease_until, last_error,
+         (status = 'leased' and lease_until <= now() and attempts >= max_attempts) as is_dead,
+         (status = 'leased' and lease_until <= now() and attempts < max_attempts) as is_stalled`,
   stage_attempts: "id, agent_id, trace_id, created_at as at, updated_at, job_id, stage, status, error, (usage ->> 'totalTokens') as tokens",
   decisions: "id, agent_id, trace_id, created_at as at, event_id, stage_attempt_id, mode, action, rule_id, recipient, reason",
   outbox_effects: "id, agent_id, trace_id, created_at as at, updated_at, decision_id, recipient, status",
@@ -410,7 +434,11 @@ function entryOf(source: TraceSource, row: Row): TraceEntry {
     case "jobs": {
       const settled = row.status === "done" || row.status === "failed" || row.status === "cancelled";
       const error = jobErrorOf(row.last_error);
-      return { ...base, label: row.kind, status: row.status, detail: parts(`attempt ${row.attempts}/${row.max_attempts}`, settled && seconds(row.at, row.updated_at), row.status === "leased" && row.lease_owner && `lease ${row.lease_owner}`, error && `error ${error}`) };
+      // `dead` and `stalled` as `jobs` and `status` name them: a lease that ran out on the last attempt, or with attempts left.
+      const status = row.is_dead === true ? "dead" : row.is_stalled === true ? "stalled" : row.status;
+      const leased = row.status === "leased" && row.lease_owner && (status === "leased" ? `lease ${row.lease_owner}` : `lease ${row.lease_owner} ran out`);
+      // A job without a trace id ran under its own id (the worker's fallback): that is the trace its log lines carry.
+      return { ...base, traceId: jobTrace(row as { id: string; trace_id: string | null }), label: row.kind, status, detail: parts(`attempt ${row.attempts}/${row.max_attempts}`, settled && seconds(row.at, row.updated_at), leased, error && `error ${error}`) };
     }
     case "stage_attempts":
       return { ...base, label: row.stage, status: row.status, detail: parts(`job ${short(row.job_id)}`, row.status !== "frozen" && row.status !== "dispatched" && seconds(row.at, row.updated_at), row.tokens !== null && row.tokens !== undefined && `${Math.round(Number(row.tokens))} tokens`, stageErrorOf(row.error) && `error ${stageErrorOf(row.error)}`) };
@@ -433,7 +461,17 @@ function entryOf(source: TraceSource, row: Row): TraceEntry {
   }
 }
 
-const SOURCE_ORDER = new Map<TraceSource, number>(TRACE_SOURCES.map((source, index) => [source, index]));
+/**
+ * Which of two rows stamped with the same instant comes first. The rows one transaction writes share its start time (`now()`), so the
+ * time cannot say which came first; this puts the causal order back: what a job is queued for (the event, the turn, the decision and
+ * its forward, the schedule, the notice) before the job, and a send attempt and the audit row of what happened after it. A decision's
+ * transaction writes the decision, its forward and the `outbox.send` job in that order.
+ */
+const TIE_ORDER: readonly TraceSource[] = [
+  "inbound_events", "owner_turns", "stage_attempts", "decisions", "outbox_effects", "agent_memories", "agent_schedules", "owner_notices",
+  "jobs", "effect_attempts", "audit_events",
+];
+const SOURCE_ORDER = new Map<TraceSource, number>(TIE_ORDER.map((source, index) => [source, index]));
 const byTime = (a: TraceEntry, b: TraceEntry) => a.at.localeCompare(b.at) || SOURCE_ORDER.get(a.source)! - SOURCE_ORDER.get(b.source)! || a.id.localeCompare(b.id);
 
 /** Collects rows by `${source}:${id}`, up to the cap. */
@@ -539,8 +577,8 @@ async function followKeys(db: Queryable, frontier: Map<TraceSource, Row[]>): Pro
 const jobTraces = (jobs: readonly Row[] = []): string[] => ids(jobs.filter((row) => row.trace_id === null || row.trace_id === undefined));
 
 /**
- * Everything a set of trace ids and starting rows lead to (see followKeys), as a timeline, and the job ids among the traces that matched
- * rows (a job queued before trace ids existed, whose handler wrote under its id).
+ * Everything a set of trace ids and starting rows lead to (see followKeys), as a timeline, and the ids of the jobs in it that have no
+ * trace id (queued before trace ids existed): each ran under its own id, which its handler's rows and its log lines carry.
  */
 async function gather(db: Queryable, traceIds: readonly string[], seeds: readonly { source: TraceSource; row: Row }[]): Promise<{ gathered: Gathered; jobTraceIds: string[] }> {
   const gathered = new Gathered();
@@ -568,16 +606,47 @@ async function gather(db: Queryable, traceIds: readonly string[], seeds: readonl
   for (let round = 0; round < MAX_FK_ROUNDS && frontier.size > 0 && !gathered.truncated; round++) {
     const current = frontier;
     frontier = new Map();
-    for (const traceId of await byTrace(jobTraces(current.get("jobs")))) jobTraceIds.push(traceId);
+    await byTrace(jobTraces(current.get("jobs")));
     for (const [source, rows] of await followKeys(db, current)) push(source, rows);
   }
+  // Every job without a trace id ran under its own id, which its log lines carry (job.started, job.failed) whether or not its handler
+  // wrote any row under it: `logs --trace` needs that id even for a job that failed before it wrote anything.
+  const gatheredJobs = [...gathered.rows.values()].filter((entry) => entry.source === "jobs").map((entry) => entry.row);
+  for (const traceId of jobTraces(gatheredJobs)) jobTraceIds.push(traceId);
   return { gathered, jobTraceIds };
 }
 
+/** The shortest trace prefix looked up: what the pretty log lines and the tables show. */
+export const MIN_TRACE_PREFIX = 8;
+const TRACE_PREFIX = /^[A-Za-z0-9_-]+$/;
+const MAX_PREFIX_CANDIDATES = 5;
+
+const isTracePrefix = (query: string): boolean => query.length >= MIN_TRACE_PREFIX && query.length < 64 && TRACE_PREFIX.test(query);
+
 /**
- * What one id leads to. The id may be a trace id, the id of a job, inbound event, stage attempt, decision, outbox effect, send attempt, turn,
- * memory, schedule, notice or audit event, an inbound message's Message-ID, a job's reference (`<scheduleId>:<occurrence>`), or an agent id
- * (then the agent's most recent traces, one line each). Read-only; at most MAX_TRACE_ROWS rows.
+ * The traces whose id starts with `prefix` (at most a few, enough to say it is ambiguous): trace ids in any traced table, and the ids of
+ * jobs without one (each ran under its own id). Each query stops at its first few matches.
+ */
+async function tracesByPrefix(db: Queryable, prefix: string): Promise<{ traceId: string; job?: Row }[]> {
+  const pattern = `${prefix.replace(/[\\%_]/g, (char) => `\\${char}`)}%`;
+  const found = new Map<string, { traceId: string; job?: Row }>();
+  for (const source of TRACE_SOURCES) {
+    const { rows } = await db.query<{ trace_id: string }>(`select distinct trace_id from ${source} where trace_id like $1 limit ${MAX_PREFIX_CANDIDATES}`, [pattern]);
+    for (const row of rows) found.set(row.trace_id, { traceId: row.trace_id });
+    if (found.size > MAX_PREFIX_CANDIDATES) break;
+  }
+  for (const job of await select(db, "jobs", "trace_id is null and id::text like $1", [pattern])) {
+    if (found.size > MAX_PREFIX_CANDIDATES) break;
+    found.set(job.id, { traceId: job.id, job });
+  }
+  return [...found.values()].sort((a, b) => a.traceId.localeCompare(b.traceId)).slice(0, MAX_PREFIX_CANDIDATES);
+}
+
+/**
+ * What one id leads to. The id may be a trace id or its first 8 or more characters (what the pretty log lines and the tables show), the id
+ * of a job, inbound event, stage attempt, decision, outbox effect, send attempt, turn, memory, schedule, notice or audit event, an inbound
+ * message's Message-ID, a job's reference (`<scheduleId>:<occurrence>`), or an agent id (then the agent's most recent traces, one line each).
+ * A prefix more than one trace starts with is `ambiguous`. Read-only; at most MAX_TRACE_ROWS rows.
  */
 export async function opsTrace(db: Queryable, rawQuery: string): Promise<OpsTrace> {
   const query = String(rawQuery ?? "").trim();
@@ -600,6 +669,14 @@ export async function opsTrace(db: Queryable, rawQuery: string): Promise<OpsTrac
     const { rows } = await db.query<{ found: boolean }>(`select (${TRACE_SOURCES.map((source) => `exists (select 1 from ${source} where trace_id = $1)`).join(" or ")}) as found`, [query]);
     if (rows[0]!.found) traceIds.add(query);
   }
+  if (seeds.length === 0 && traceIds.size === 0 && isTracePrefix(query)) {
+    // The pretty log lines and the tables show a trace by its first 8 characters: that is enough to look it up.
+    const candidates = await tracesByPrefix(db, query);
+    if (candidates.length > 1) return { kind: "ambiguous", query, traceIds: candidates.map((candidate) => candidate.traceId) };
+    const [only] = candidates;
+    if (only?.job !== undefined) seeds.push({ source: "jobs", row: only.job });
+    else if (only !== undefined) traceIds.add(only.traceId);
+  }
   for (const seed of seeds) if (typeof seed.row.trace_id === "string") traceIds.add(seed.row.trace_id);
   if (seeds.length === 0 && traceIds.size === 0) return { kind: "not_found", query };
 
@@ -618,7 +695,7 @@ export async function opsTrace(db: Queryable, rawQuery: string): Promise<OpsTrac
 export function traceLine(entries: readonly TraceEntry[]): { line: string; problem: boolean } {
   const steps = entries.slice(0, MAX_LINE_STEPS).map((entry) => (entry.status === null ? entry.label : `${entry.label} ${entry.status}`));
   const more = entries.length > MAX_LINE_STEPS ? ` → … (+${entries.length - MAX_LINE_STEPS})` : "";
-  const problem = entries.some((entry) => entry.status === "failed" || entry.status === "unknown" || entry.status === "dead");
+  const problem = entries.some((entry) => entry.status === "failed" || entry.status === "unknown" || entry.status === "dead" || entry.status === "stalled");
   return { line: `${steps.join(" → ")}${more}`, problem };
 }
 

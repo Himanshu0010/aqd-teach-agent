@@ -4,10 +4,13 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { test } from "node:test";
+import pg from "pg";
 import { newTraceId } from "../lib/log";
+import { migrate } from "../lib/platform/db";
 import { leaseJobs } from "../lib/platform/jobs";
 import { migrations } from "../lib/platform/migrations";
-import { codeOf, jobErrorOf, maskActor, maskHandle, maskOwner, opsAgent, opsAgents, opsJobs, opsStatus, opsTrace, redactOpsOutput, stageErrorOf, traceLine, type TraceEntry } from "../lib/platform/ops";
+import { codeOf, jobErrorOf, maskActor, maskHandle, maskOwner, opsAgent, opsAgents, opsJobs, opsStatus, opsTrace, redactOpsOutput, stageErrorOf, TRACE_MIGRATION, traceLine, type TraceEntry } from "../lib/platform/ops";
+import { formatStatus, formatTrace, runOps } from "../scripts/platform-ops";
 import { OPERATOR_ACTOR, OpsActionError, retryJob, scheduleNow } from "../lib/platform/ops-actions";
 import { sweepDueSchedules } from "../lib/platform/owner/schedules";
 import { testDatabaseUrl, withTestSchema } from "./helpers/platform-db";
@@ -94,11 +97,11 @@ test("opsStatus counts the queue by kind and status, lists running and failed or
     assert.deepEqual(status.jobs.byKind["mail.decide"], { queued: 2, leased: 1, done: 2 }, "the dead job counts as leased, the story's decision (an hour ago) as done, and the old failure is outside the window");
     assert.deepEqual(status.jobs.byKind["replay.fresh"], { failed: 1 });
     assert.deepEqual(status.jobs.byKind["summary.roll"], { cancelled: 1 });
-    assert.deepEqual(status.jobs.running.map((job) => job.id).sort(), [running, dead].sort());
+    assert.deepEqual(status.jobs.running.map((job) => job.id), [running], "running is a live lease; the dead job is listed as dead below");
+    assert.deepEqual(status.jobs.stalled, []);
     const live = status.jobs.running.find((job) => job.id === running)!;
     assert.match(live.leaseOwner ?? "", /^platform-worker:4242:/);
     assert.ok(live.leaseExpiresInMs! > 0);
-    assert.ok(status.jobs.running.find((job) => job.id === dead)!.leaseExpiresInMs! < 0);
     assert.deepEqual(
       status.jobs.failed.map((job) => [job.id, job.state, job.error]).sort(),
       [[dead, "dead", null], [failed, "failed", "DatabaseError 23505"]].sort(),
@@ -202,7 +205,8 @@ test("opsTrace follows foreign keys for rows written before trace ids: an email'
       const result = await opsTrace(pool, id);
       assert.equal(result.kind, "trace");
       if (result.kind !== "trace") continue;
-      assert.deepEqual(result.traceIds, [], "no row has a trace id");
+      // No row has a trace id; each job ran under its own id, which is what its log lines carry.
+      assert.deepEqual(new Set(result.traceIds), new Set([mail.decideJobId, mail.sendJobId]));
       assert.deepEqual(
         new Set(result.entries.map((entry) => entry.id)),
         new Set([mail.eventId, mail.decideJobId, mail.attemptId, mail.decisionId, mail.effectId, mail.sendJobId, mail.sendAttemptId, mail.auditId]),
@@ -411,5 +415,149 @@ test("schedule-now makes only an active system schedule due now, never a paused,
     assert.equal(job.kind, "schedule.run");
     assert.ok(String(job.ref_id).startsWith(`${digest}:`));
     assert.ok((await pool.query("select next_run_at > now() as later from agent_schedules where id = $1", [digest])).rows[0].later, "the schedule moved on to its next time");
+  });
+});
+
+// ---------------------------------------------------------------------------------------------------------------
+// A half-deployed or stopped platform, and looking traces up as the logs show them
+
+/** A pool on a fresh schema next to `parent`'s, migrated only as far as `upTo` migrations. */
+async function withSchemaUpTo(parent: pg.Pool, upTo: number, fn: (pool: pg.Pool) => Promise<void>): Promise<void> {
+  const schema = `t_partial_${randomUUID().replaceAll("-", "")}`;
+  await parent.query(`create schema ${schema}`);
+  const pool = new pg.Pool({ connectionString: testDatabaseUrl(), options: `-c search_path=${schema}` });
+  try {
+    await migrate(pool, migrations.slice(0, upTo));
+    await fn(pool);
+  } finally {
+    await pool.end();
+    await parent.query(`drop schema ${schema} cascade`);
+  }
+}
+
+test("status and jobs read a schema whose trace migration is still pending: the jobs show their own ids, and status names what is pending and what to do", { skip }, async () => {
+  await withTestSchema(async (parent) => {
+    await withSchemaUpTo(parent, migrations.findIndex((migration) => migration.name === TRACE_MIGRATION), async (pool) => {
+      const agent = (await pool.query<{ id: string }>("insert into personal_agents (owner_id, display_name) values ($1, 'Agent') returning id", [`owner-${randomUUID()}`])).rows[0]!.id;
+      const failed = (await pool.query<{ id: string }>(
+        "insert into jobs (kind, agent_id, ref_id, payload, status, attempts, last_error) values ('mail.decide', $1, $2, $3::jsonb, 'failed', 5, 'DatabaseError 40001') returning id",
+        [agent, randomUUID(), JSON.stringify({ eventId: randomUUID() })],
+      )).rows[0]!.id;
+
+      const status = await opsStatus(pool);
+      assert.deepEqual(status.migrations.pending, [TRACE_MIGRATION]);
+      assert.deepEqual(status.jobs.failed.map((job) => [job.id, job.traceId]), [[failed, failed]], "a job is shown under its own id, the trace the worker logged it under");
+      const text = formatStatus(redactOpsOutput(status));
+      assert.match(text, /pending 007_trace_ids$/m);
+      assert.match(text, /run npm run platform:migrate, or read the worker's worker\.start_failed line/);
+      assert.deepEqual((await opsJobs(pool)).map((job) => [job.id, job.traceId]), [[failed, failed]]);
+
+      // What cannot read such a schema says so, by the code alone, instead of a bare SQLSTATE.
+      const out: string[] = [];
+      assert.equal(await runOps({ name: "trace", id: failed, json: false }, { write: (line) => out.push(line), pool }), 1);
+      assert.match(out.join("\n"), /^database: the schema is behind this code \(42703: a column or table it reads is missing\)\. Run npm run platform:migrate/);
+    });
+  });
+});
+
+test("a stopped worker shows in the alerts: overdue schedules, stalled leases and dead jobs; a job whose lease ran out is listed as stalled, not running", { skip }, async () => {
+  await withTestSchema(async (pool) => {
+    const agentId = (await newAgent(pool)).id;
+    // Nothing queued; one dead job (5/5, lease ran out 30 minutes ago), one with attempts left whose lease ran out as long ago, and a
+    // system schedule 40 minutes overdue: the picture of a worker that is not running.
+    const dead = await seedJob(pool, agentId, { status: "leased", attempts: 5, maxAttempts: 5, leaseMs: -30 * 60_000 });
+    const stalled = await seedJob(pool, agentId, { status: "leased", attempts: 2, maxAttempts: 5, leaseMs: -30 * 60_000 });
+    const running = await seedJob(pool, agentId, { status: "leased", attempts: 1, leaseMs: 50_000 });
+    await pool.query(
+      "insert into agent_schedules (agent_id, kind, status, repeat, local_time, created_by, next_run_at) values ($1, 'daily_digest', 'active', 'weekdays', 540, 'system', now() - interval '40 minutes')",
+      [agentId],
+    );
+
+    const status = await opsStatus(pool);
+    assert.deepEqual([status.health.overdueSchedules, status.health.stalledJobs, status.health.deadJobs], [1, 1, 1]);
+    const alerts = status.health.alerts.join("\n");
+    assert.match(alerts, /1 schedule\(s\) overdue by more than 5 min: the worker is not sweeping/);
+    assert.match(alerts, /1 job\(s\) stalled, their lease ran out over 60 s ago: the worker holding them is gone or stuck/);
+    assert.match(alerts, /1 job\(s\) dead, their lease ran out on the last attempt and no worker has failed them/);
+    assert.deepEqual(status.jobs.running.map((job) => job.id), [running]);
+    assert.deepEqual(status.jobs.stalled.map((job) => job.id), [stalled]);
+    assert.deepEqual(status.jobs.failed.map((job) => [job.id, job.state]), [[dead, "dead"]]);
+    const text = formatStatus(redactOpsOutput(status));
+    assert.doesNotMatch(text, /^Alerts {6}none$/m);
+    assert.match(text, /^Stalled: lease ran out, the worker holding it is gone or stuck \(1\)$/m);
+    assert.match(text, new RegExp(`^${stalled} .* 30m0\\ds ago$`, "m"));
+    assert.match(text, /^Running \(1\)$/m);
+
+    // A lease that ran out a moment ago is only the gap between two leases: no alert yet.
+    await pool.query("update jobs set lease_until = now() - interval '5 seconds' where id in ($1, $2)", [dead, stalled]);
+    await pool.query("update agent_schedules set next_run_at = now() - interval '1 minute'");
+    assert.deepEqual((await opsStatus(pool)).health.alerts, []);
+  });
+});
+
+test("a trace is found by the first 8 characters the logs and tables show; a prefix two traces share is ambiguous; a job without a trace by its own id's", { skip }, async () => {
+  await withTestSchema(async (pool) => {
+    const seed = await seedLiveSkill(pool);
+    const trace = newTraceId();
+    const story = await seedMailStory(pool, seed, { traceId: trace, base: BASE });
+    const prefix = trace.slice(0, 8);
+    const found = await opsTrace(pool, prefix);
+    assert.equal(found.kind, "trace");
+    if (found.kind === "trace") {
+      assert.deepEqual(found.traceIds, [trace]);
+      assert.equal(found.entries.length, 8);
+      assert.ok(found.entries.some((entry) => entry.id === story.eventId));
+    }
+    assert.equal((await opsTrace(pool, trace.slice(0, 7))).kind, "not_found", "fewer than 8 characters is not looked up");
+
+    const twin = `${prefix}${"0".repeat(24)}`;
+    await seedJob(pool, seed.agent.id, { status: "done", traceId: twin });
+    const ambiguous = await opsTrace(pool, prefix);
+    assert.deepEqual(ambiguous, { kind: "ambiguous", query: prefix, traceIds: [trace, twin].sort() });
+    assert.equal((await opsTrace(pool, trace.slice(0, 12))).kind, "trace", "more characters settle it");
+    assert.match(formatTrace(ambiguous), /^More than one trace starts with .*: .*\. Give more of the id\.$/);
+
+    // A job queued before trace ids is shown (and logged) under its own id: its first 8 characters find it too.
+    const old = await seedJob(pool, seed.agent.id, { status: "failed", attempts: 5, traceId: null });
+    const byJob = await opsTrace(pool, old.slice(0, 8));
+    assert.ok(byJob.kind === "trace" && byJob.entries.some((entry) => entry.id === old) && byJob.traceIds.includes(old), JSON.stringify(byJob));
+    // A LIKE wildcard in what was typed matches only itself.
+    assert.equal((await opsTrace(pool, `${prefix.slice(0, 7)}_`)).kind, "not_found");
+  });
+});
+
+test("a dead job shows as dead in a trace and in the agent's recent traces, marked as a problem; a stalled one as stalled", { skip }, async () => {
+  await withTestSchema(async (pool) => {
+    const agentId = (await newAgent(pool)).id;
+    const deadTrace = newTraceId();
+    const dead = await seedJob(pool, agentId, { status: "leased", attempts: 5, maxAttempts: 5, leaseMs: -30 * 60_000, traceId: deadTrace });
+    const stalledTrace = newTraceId();
+    await seedJob(pool, agentId, { status: "leased", attempts: 2, maxAttempts: 5, leaseMs: -30 * 60_000, traceId: stalledTrace });
+    const trace = await opsTrace(pool, dead);
+    assert.equal(trace.kind, "trace");
+    if (trace.kind === "trace") {
+      assert.deepEqual(trace.entries.map((entry) => [entry.id, entry.status]), [[dead, "dead"]]);
+      assert.match(trace.entries[0]!.detail, /attempt 5\/5 · lease platform-worker:4242:\w+ ran out/);
+    }
+    const agent = await opsTrace(pool, agentId);
+    assert.equal(agent.kind, "agent");
+    if (agent.kind === "agent") {
+      const line = (traceId: string) => agent.traces.find((entry) => entry.traceId === traceId)!;
+      assert.deepEqual([line(deadTrace).line, line(deadTrace).problem], ["mail.decide dead", true]);
+      assert.deepEqual([line(stalledTrace).line, line(stalledTrace).problem], ["mail.decide stalled", true]);
+    }
+  });
+});
+
+test("a job without a trace id that wrote nothing under its own id is still followed by that id, the trace its log lines carry", { skip }, async () => {
+  await withTestSchema(async (pool) => {
+    const agentId = (await newAgent(pool)).id;
+    const failed = await seedJob(pool, agentId, { status: "failed", attempts: 5, traceId: null, lastError: "DatabaseError 40001" });
+    const trace = await opsTrace(pool, failed);
+    assert.equal(trace.kind, "trace");
+    if (trace.kind !== "trace") return;
+    assert.deepEqual(trace.traceIds, [failed], "the heading names it for logs --trace");
+    assert.deepEqual(trace.entries.map((entry) => [entry.id, entry.traceId]), [[failed, failed]], "and the entry shows it, as the jobs list does");
+    assert.match(formatTrace(redactOpsOutput(trace)), new RegExp(`^Trace for ${failed}: 1 row\\(s\\), trace ${failed}$`, "m"));
   });
 });

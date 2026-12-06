@@ -1,11 +1,13 @@
 // `npm run platform:ops` (scripts/platform-ops.ts): argument parsing, the human tables, the logs reader (lib/log-view.ts), reading a deployed
 // instance with --url, and the commands run end to end against a seeded schema.
 import assert from "node:assert/strict";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { spawn } from "node:child_process";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { Readable } from "node:stream";
 import { test } from "node:test";
+import pg from "pg";
 import { captureLogs, errorFields, formatPrettyLine, log, newTraceId, withLogContext } from "../lib/log";
 import { matchesLogFilter, parseLogLine, parseSince, renderLogLine } from "../lib/log-view";
 import type { OpsStatus } from "../lib/platform/ops";
@@ -81,10 +83,11 @@ test("duration, when and table make compact aligned output", () => {
 test("formatStatus prints the health line, the job table and one line per area", () => {
   const status: OpsStatus = {
     at: "2026-12-06T10:04:05.000Z",
-    health: { queued: 3, oldestQueuedAgeMs: 2000, unknownEffects: 0, unknownNotices: 0, failedJobs: 1, inFlight: 1, alerts: ["1 job(s) failed for good in the last 24 hours"] },
+    health: { queued: 3, oldestQueuedAgeMs: 2000, unknownEffects: 0, unknownNotices: 0, failedJobs: 1, inFlight: 1, overdueSchedules: 0, stalledJobs: 0, deadJobs: 0, alerts: ["1 job(s) failed for good in the last 24 hours"] },
     jobs: {
       byKind: { "mail.decide": { queued: 1, done: 12, failed: 1 }, "outbox.send": { done: 4 } },
       running: [{ id: JOB, kind: "mail.decide", agentId: JOB, attempt: 1, maxAttempts: 5, leaseOwner: "platform-worker:812:a1b2c3", ageMs: 4000, leaseExpiresInMs: 56_000, traceId: null }],
+      stalled: [],
       failed: [{ id: JOB, kind: "replay.fresh", agentId: JOB, state: "failed", attempts: 5, maxAttempts: 5, error: "DatabaseError 23505", at: "2026-12-06T09:30:00.000Z", traceId: null }],
     },
     effects: { sent: 4 },
@@ -117,7 +120,7 @@ test("the logs reader filters JSON log lines, prints them readably after redacti
   assert.equal(parseLogLine("▲ Next.js 16.4.6"), null);
   assert.equal(parseLogLine('{"not":"a log record"}'), null);
 
-  assert.equal(renderLogLine("plain text line", { level: "error" }), "plain text line", "a line that is not a log record passes through unchanged");
+  assert.equal(renderLogLine("plain text line", {}), "plain text line", "a line that is not a log record passes through unchanged when nothing is filtered");
   assert.equal(
     renderLogLine(line({ traceId: trace, kind: "mail.decide", outcome: "done", durationMs: 41 }), {}),
     `09:59:00.000 INFO    worker job.settled [${trace.slice(0, 8)}] kind=mail.decide outcome=done durationMs=41`,
@@ -166,7 +169,7 @@ test("the logs reader reads back exactly what lib/log.ts writes: each record who
     assert.deepEqual(JSON.parse(renderLogLine(written, { traceId: trace.slice(0, 8) }, { json: true })!), record, `${record.event}: redacting again changes nothing`);
     assert.equal(renderLogLine(`Dec 06 10:04:05 vm node[812]: ${written}`, {}), formatPrettyLine(record), `${record.event}: the line AQD_LOG_FORMAT=pretty writes`);
   }
-  assert.deepEqual(capture.records[1]!.error, { name: "Error", code: "55P03", message: 'relation "jobs" could not be locked' });
+  assert.deepEqual(capture.records[1]!.error, { name: "Error", code: "55P03", message: 'relation "…" could not be locked' });
   assert.deepEqual(capture.records[2]!.error, { name: "Error", code: "ECONNRESET" });
   assert.deepEqual([capture.records[3]!.from, capture.records[3]!.phone], ["b…@example.com", "+91…3321"]);
   assert.equal(renderLogLine(capture.lines[0]!, { traceId: newTraceId() }), null);
@@ -185,14 +188,15 @@ test("logs reads a file or stdin and tail follows stdin, printing what passes th
   };
   const tailed = await run(parseOpsArgs(["tail", "--trace", trace]), input);
   assert.equal(tailed.code, 0);
-  assert.deepEqual(tailed.out.map((text) => /^\S+ \S+ +\S+ (\S+)/.exec(text)?.[1] ?? text), ["job.started", "not json", "job.settled"]);
+  assert.deepEqual(tailed.out.map((text) => /^\S+ \S+ +\S+ (\S+)/.exec(text)?.[1] ?? text), ["job.started", "job.settled"], "a line that is not a record cannot match a filter");
+  assert.deepEqual((await run(parseOpsArgs(["tail"]), input)).out.length, 4, "with no filter every line passes");
 
   const dir = await mkdtemp(path.join(tmpdir(), "aqd-ops-logs-"));
   try {
     const file = path.join(dir, "worker.log");
     await writeFile(file, input);
     const filed = await run(parseOpsArgs(["logs", "--file", file, "--level", "warn", "--json"]));
-    assert.deepEqual(filed.out.map((text) => (text.startsWith("{") ? JSON.parse(text).event : text)), ["not json", "job.settled"]);
+    assert.deepEqual(filed.out.map((text) => JSON.parse(text).event), ["job.settled"]);
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
@@ -236,6 +240,101 @@ test("--url reads status, trace and agent from the ops routes with the token fro
   const noToken = await run(["status", "--url", "https://agent.example.com"], answer(200, {}) as typeof fetch, {});
   assert.equal(noToken.code, 2);
   assert.match(noToken.text, /needs the instance's ops token in AQD_OPS_TOKEN/);
+  const bare = await run(["status", "--url", "https://agent.example.com"], (async () => new Response(null, { status: 404 })) as typeof fetch);
+  assert.match(bare.text, /they are off on that instance/, "what the routes answer while off: a bare 404");
+});
+
+test("--url and database failures say what failed: an instance that cannot be reached, a page that is not the ops routes, an unconfigured instance, the database's problem by its code", async () => {
+  const token = "t".repeat(40);
+  const run = async (argv: string[], io: Partial<Parameters<typeof runOps>[1]>) => {
+    const out: string[] = [];
+    const code = await runOps(parseOpsArgs(argv), { write: (text) => out.push(text), env: { AQD_OPS_TOKEN: token }, ...io });
+    return { code, text: out.join("\n") };
+  };
+  const refusedConnection = (async () => {
+    throw new TypeError("fetch failed", { cause: Object.assign(new Error("connect ECONNREFUSED 127.0.0.1:55498"), { code: "ECONNREFUSED" }) });
+  }) as typeof fetch;
+  assert.deepEqual(await run(["status", "--url", "http://127.0.0.1:55498"], { fetch: refusedConnection }), { code: 1, text: "Could not reach http://127.0.0.1:55498: ECONNREFUSED." });
+  const timedOut = (async () => {
+    throw new DOMException("The operation was aborted due to timeout", "TimeoutError");
+  }) as typeof fetch;
+  assert.match((await run(["trace", "abc", "--url", "https://agent.example.com"], { fetch: timedOut })).text, /^Could not reach https:\/\/agent\.example\.com: TimeoutError\.$/);
+
+  const accessPage = (async () => new Response("<html>Sign in with Cloudflare Access</html>", { status: 200, headers: { "content-type": "text/html" } })) as typeof fetch;
+  const page = await run(["status", "--url", "https://agent.example.com"], { fetch: accessPage });
+  assert.equal(page.code, 1);
+  assert.match(page.text, /answered 200 with something that is not the ops routes \(an Access or WAF page in front of them, or another app\?\)/);
+  assert.ok(!page.text.includes("Sign in"), "the page itself is not printed");
+  const unconfigured = (async () => Response.json({ error: "not_configured" }, { status: 503 })) as typeof fetch;
+  assert.match((await run(["status", "--url", "https://agent.example.com"], { fetch: unconfigured })).text, /503 not_configured: the instance has no platform database/);
+  const asJson = await run(["status", "--url", "http://127.0.0.1:55498", "--json"], { fetch: refusedConnection });
+  assert.deepEqual(JSON.parse(asJson.text), { error: "remote", reason: "Could not reach http://127.0.0.1:55498: ECONNREFUSED." }, "--json output stays JSON");
+
+  // The database's problem, by its code: never the error's message, which can quote a row.
+  const failing = (code: string) => ({ query: async () => { throw Object.assign(new pg.DatabaseError(`password authentication failed for user "SECRET-USER"`, 0, "error"), { code }); } }) as unknown as pg.Pool;
+  const wrongPassword = await run(["status"], { pool: failing("28P01") });
+  assert.deepEqual(wrongPassword, { code: 1, text: "database: the user or password was refused (28P01). Check AQD_PLATFORM_DATABASE_URL." });
+  assert.match((await run(["jobs"], { pool: failing("3D000") })).text, /^database: that database does not exist \(3D000\)/);
+  assert.match((await run(["agents"], { pool: failing("42P01") })).text, /^database: the schema is behind this code \(42P01.*Run npm run platform:migrate/);
+  const unreachable = { query: async () => { throw Object.assign(new Error("connect ECONNREFUSED 127.0.0.1:5432"), { code: "ECONNREFUSED" }); } } as unknown as pg.Pool;
+  assert.match((await run(["status"], { pool: unreachable })).text, /^database: could not connect \(ECONNREFUSED\)\. Is PostgreSQL running/);
+  assert.deepEqual(JSON.parse((await run(["status", "--json"], { pool: failing("28P01") })).text).error, "database");
+});
+
+test("logs and tail --json are JSON Lines: a line that is not a log record is wrapped as {raw}, masked; --since without a zone is UTC", () => {
+  const trace = newTraceId();
+  const lines = [line({ traceId: trace }), "  at Object.<anonymous> (/opt/app/x.js:1:1) sam@client.example", "▲ Next.js 16.4.6"];
+  const out = lines.map((text) => renderLogLine(text, {}, { json: true })!);
+  for (const text of out) assert.doesNotThrow(() => JSON.parse(text), text);
+  assert.deepEqual(JSON.parse(out[1]!), { raw: "  at Object.<anonymous> (/opt/app/x.js:1:1) s…@client.example" });
+  assert.equal(renderLogLine(lines[1]!, { since: new Date(0) }, { json: true }), null, "with a filter set, a line with no time or level cannot pass it");
+
+  const zone = process.env.TZ;
+  process.env.TZ = "Asia/Kolkata";
+  try {
+    assert.deepEqual(parseSince("2026-12-06T10:00", NOW), new Date("2026-12-06T10:00:00Z"), "the time a pretty line shows, read back as UTC");
+    assert.deepEqual(parseSince("2026-12-06 10:00:30", NOW), new Date("2026-12-06T10:00:30Z"));
+    assert.deepEqual(parseSince("2026-12-06T10:00:00.5", NOW), new Date("2026-12-06T10:00:00.500Z"));
+    assert.deepEqual(parseSince("2026-12-06", NOW), new Date("2026-12-06T00:00:00Z"));
+    assert.deepEqual(parseSince("2026-12-06T10:00+05:30", NOW), new Date("2026-12-06T04:30:00Z"), "an offset given is kept");
+  } finally {
+    if (zone === undefined) delete process.env.TZ;
+    else process.env.TZ = zone;
+  }
+});
+
+test("logs piped into a reader that stops early (| head) ends quietly with exit 0, not an EPIPE stack trace", { timeout: 60_000 }, async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), "aqd-ops-epipe-"));
+  try {
+    const file = path.join(dir, "big.log");
+    await writeFile(file, Array.from({ length: 40_000 }, (_, i) => line({ traceId: newTraceId(), durationMs: i })).join("\n"));
+    const child = spawn(process.execPath, ["--import", "tsx", path.join(process.cwd(), "scripts/platform-ops.ts"), "logs", "--file", file], { stdio: ["ignore", "pipe", "pipe"], env: { ...process.env, NODE_NO_WARNINGS: "1" } });
+    let stderr = "";
+    child.stderr.on("data", (chunk: Buffer) => {
+      stderr += chunk.toString();
+    });
+    const exited = new Promise<number | null>((resolve) => child.on("exit", (code) => resolve(code)));
+    // Read the first lines, then close the pipe as `head -2` does.
+    await new Promise<void>((resolve) => child.stdout.once("data", () => resolve()));
+    child.stdout.destroy();
+    assert.equal(await exited, 0, stderr);
+    assert.doesNotMatch(stderr, /EPIPE|Unhandled 'error' event/);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("the runbook and the tool name the units the pilot VM runs, and say its logs are journald only", async () => {
+  const runbook = await readFile(path.join(process.cwd(), "docs/platform/PILOT_RUNBOOK.md"), "utf8");
+  const cli = await readFile(path.join(process.cwd(), "scripts/platform-ops.ts"), "utf8");
+  const architecture = await readFile(path.join(process.cwd(), "docs/platform/ARCHITECTURE.md"), "utf8");
+  for (const [name, text] of [["PILOT_RUNBOOK.md", runbook], ["scripts/platform-ops.ts", cli], ["ARCHITECTURE.md", architecture]] as const) {
+    assert.doesNotMatch(text, /-u aqd-(worker|app)\b/, `${name} names a unit the VM does not have`);
+  }
+  assert.match(runbook, /-u aqd-platform-worker/);
+  assert.match(runbook, /journald only/);
+  assert.match(architecture, /journald only/);
+  assert.doesNotMatch(architecture, /Cloud Logging reads/);
 });
 
 // ---------------------------------------------------------------------------------------------------------------

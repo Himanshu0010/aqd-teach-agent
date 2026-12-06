@@ -35,10 +35,10 @@ async function call(route: "status" | "trace" | "agent", options: { id?: string;
   const response = route === "status" ? await status.GET(request) : route === "trace" ? await trace.GET(request, context as never) : await agents.GET(request, context as never);
   const text = await response.text();
   traces.push(response.headers.get("x-aqd-trace-id"));
-  return { status: response.status, headers: response.headers, body: JSON.parse(text), text };
+  return { status: response.status, headers: response.headers, body: text === "" ? null : JSON.parse(text), text };
 }
 
-test("the ops routes are off (404) without AQD_OPS_TOKEN or with one shorter than 32 characters, whatever the request carries", { skip }, async () => {
+test("the ops routes are off without AQD_OPS_TOKEN or with one shorter than 32 characters: a bare 404 that names nothing, and no line", { skip }, async () => {
   await withTestSchema(async (pool) => {
     const capture = captureLogs({ level: "debug" });
     for (const token of [undefined, "", "x".repeat(31)]) {
@@ -48,15 +48,18 @@ test("the ops routes are off (404) without AQD_OPS_TOKEN or with one shorter tha
             for (const authorization of [null, `Bearer ${token ?? ""}`, `Bearer ${TOKEN}`]) {
               const reply = await call(route, { authorization });
               assert.equal(reply.status, 404, `${route} with token ${JSON.stringify(token)}`);
-              assert.deepEqual(reply.body, { error: "not_found" });
+              // What Next answers for a route handler that calls notFound(): no body, no JSON, no trace, nothing saying the platform is there.
+              assert.equal(reply.text, "", "no body");
+              assert.equal(reply.headers.get("content-type"), null, "no content type");
+              assert.equal(reply.headers.get("x-aqd-trace-id"), null, "no trace header");
+              assert.equal(reply.headers.get("cache-control"), null);
+              assert.deepEqual([...reply.headers.keys()], [], "no header of its own at all");
             }
           }
         }),
       );
     }
-    const requests = capture.named("http.request");
-    assert.equal(requests.length, 27);
-    assert.ok(requests.every((record) => record.severity === "DEBUG" && record.enabled === false), "a scanner probing a disabled route is never more than a debug line");
+    assert.deepEqual(capture.records, [], "a scanner probing a disabled route writes nothing");
   });
 });
 

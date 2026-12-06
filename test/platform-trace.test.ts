@@ -7,9 +7,11 @@ import { test } from "node:test";
 import pg from "pg";
 import { captureLogs, currentLogContext, log, newTraceId, TRACE_HEADER, withLogContext, type LogFields } from "../lib/log";
 import { audit } from "../lib/platform/audit";
-import { closePlatformPool, migrate } from "../lib/platform/db";
+import { closePlatformPool, getPlatformPool, migrate } from "../lib/platform/db";
 import { enqueueJob } from "../lib/platform/jobs";
 import { migrations } from "../lib/platform/migrations";
+import { opsTrace } from "../lib/platform/ops";
+import { reconcileStalledEffects } from "../lib/platform/outbox";
 import { insertNotice } from "../lib/platform/owner/notices";
 import { createOwnerReminder } from "../lib/platform/owner/reminders";
 import { sweepDueSchedules } from "../lib/platform/owner/schedules";
@@ -278,4 +280,125 @@ test("one trace id follows an email from the signed ingress request to its event
       }
     }),
   );
+});
+
+/**
+ * Runs fn against a schema with one real email taken all the way: the signed ingress request under `traceId`, the worker's decision with
+ * the real decide transaction (decision, forward and send job written together) and the fake transport's send.
+ */
+async function withForwardedEmail(fn: (pool: pg.Pool, story: { traceId: string; eventId: string; agentId: string; effectId: string }) => Promise<void>): Promise<void> {
+  await withIngressEnv(() =>
+    withTestSchema(async (pool) => {
+      const schema = (await pool.query<{ schema: string }>("select current_schema() as schema")).rows[0]!.schema;
+      const url = new URL(testDatabaseUrl()!);
+      url.searchParams.set("options", `-c search_path=${schema}`);
+      const previous = process.env.AQD_PLATFORM_DATABASE_URL;
+      process.env.AQD_PLATFORM_DATABASE_URL = url.toString();
+      try {
+        const { POST } = await import("../app/api/platform/ingress/email/route");
+        const feed = await seedFeed(pool, { mode: "live", manual: deterministicManualFixture() });
+        // The Worker's receipt time is its own clock's; a few seconds back, so a test database whose clock runs behind this one's cannot put
+        // the event after the job its admission queued.
+        const mail = feed.mail({ messageId: `<${randomUUID()}@vendor.example.com>`, subject: "Invoice INV-4001", text: "Please find invoice INV-4001." });
+        const signed = await ingressRequest(ingressBody(mail, { receivedAt: new Date(Date.now() - 5_000).toISOString() }));
+        const traceId = newTraceId();
+        const headers = new Headers(signed.headers);
+        headers.set(TRACE_HEADER, traceId);
+        const response = await POST(new Request(signed.url, { method: "POST", headers, body: await signed.text() }));
+        assert.equal(response.status, 200);
+        const { eventId } = (await response.json()) as { eventId: string };
+        const worker = testWorker(pool);
+        await settle(worker);
+        assert.equal(worker.transport.accepted.length, 1, "the invoice was forwarded");
+        const effect = (await pool.query<{ id: string }>("select e.id from outbox_effects e join decisions d on d.id = e.decision_id where d.event_id = $1", [eventId])).rows[0]!;
+        await fn(pool, { traceId, eventId, agentId: feed.agent.id, effectId: effect.id });
+      } finally {
+        await closePlatformPool();
+        if (previous === undefined) delete process.env.AQD_PLATFORM_DATABASE_URL;
+        else process.env.AQD_PLATFORM_DATABASE_URL = previous;
+      }
+    }),
+  );
+}
+
+test("the trace timeline of a real decision puts the decision and its forward before the send job their transaction queued", { skip }, async () => {
+  await withForwardedEmail(async (pool, story) => {
+    // The decide transaction stamps the decision, the forward and the outbox.send job with one instant (now() is the transaction's).
+    const stamps = (
+      await pool.query<{ source: string; at: Date }>(
+        `select 'decision' as source, created_at as at from decisions where trace_id = $1
+         union all select 'forward', created_at from outbox_effects where trace_id = $1
+         union all select 'send job', created_at from jobs where trace_id = $1 and kind = 'outbox.send'`,
+        [story.traceId],
+      )
+    ).rows;
+    assert.equal(new Set(stamps.map((row) => row.at.toISOString())).size, 1, `one instant: ${JSON.stringify(stamps)}`);
+
+    const trace = await opsTrace(pool, story.traceId);
+    assert.equal(trace.kind, "trace");
+    if (trace.kind !== "trace") return;
+    const order = trace.entries.map((entry) => `${entry.source}:${entry.label}`);
+    const at = (step: string) => order.indexOf(step);
+    assert.ok(at("inbound_events:inbound") < at("jobs:mail.decide"), order.join(" → "));
+    assert.ok(at("decisions:decision") < at("outbox_effects:forward"), order.join(" → "));
+    assert.ok(at("outbox_effects:forward") < at("jobs:outbox.send"), `the send job comes after the forward that queued it: ${order.join(" → ")}`);
+    assert.ok(at("jobs:outbox.send") < at("effect_attempts:send attempt"), order.join(" → "));
+    const agent = await opsTrace(pool, story.agentId);
+    assert.equal(agent.kind, "agent");
+    if (agent.kind === "agent") assert.match(agent.traces[0]!.line, /decision forward → forward sent → outbox\.send done/);
+  });
+});
+
+test("a send the stalled-send sweep makes unknown is logged and audited under its message's trace, and a one-off reminder's sweep lines under the reminder's", { skip }, async () => {
+  await withForwardedEmail(async (pool, story) => {
+    // The worker died mid-send an hour ago: the effect is still authorized and its attempt started.
+    await pool.query("update outbox_effects set status = 'authorized', updated_at = now() - interval '1 hour' where id = $1", [story.effectId]);
+    await pool.query("update effect_attempts set status = 'started', finished_at = null, started_at = now() - interval '1 hour' where effect_id = $1", [story.effectId]);
+    const logs = captureLogs();
+    assert.equal(await logs.run(() => reconcileStalledEffects(pool, 0)), 1);
+    const unknown = logs.named("outbox.unknown");
+    assert.deepEqual(unknown.map((line) => [line.effectId, line.reason, line.traceId, line.agentId]), [[story.effectId, "stalled_after_start", story.traceId, story.agentId]]);
+    const audits = (await pool.query<{ trace_id: string | null }>("select trace_id from audit_events where operation = 'outbox.unknown' and target = $1", [story.effectId])).rows;
+    assert.deepEqual(audits, [{ trace_id: story.traceId }], "the audit row carries the message's trace too");
+
+    // A one-off reminder: the sweep that makes it due logs schedule.due and job.enqueued under the turn's trace.
+    const now = new Date();
+    const reminder = await withLogContext({ traceId: "reminder-turn-trace" }, () =>
+      createOwnerReminder(pool, { agentId: story.agentId, at: "in 2h", note: "call Sam", message: "remind me to call Sam in 2h", now }),
+    );
+    const sweep = captureLogs();
+    await sweep.run(() => sweepDueSchedules(pool, { now: new Date(now.getTime() + 3 * 60 * 60 * 1000) }));
+    const due = sweep.named("schedule.due").filter((line) => line.scheduleId === reminder.reminder.id);
+    assert.deepEqual(due.map((line) => line.traceId), ["reminder-turn-trace"]);
+    const queued = sweep.named("job.enqueued").filter((line) => line.queuedKind === "schedule.run");
+    assert.ok(queued.length >= 1 && queued.every((line) => typeof line.traceId === "string"), "every occurrence queued is logged under a trace");
+    assert.ok(queued.some((line) => line.traceId === "reminder-turn-trace"));
+  });
+});
+
+test("a pool error is logged outside any context, not under the trace and job of whatever first opened the connection", { skip }, async () => {
+  await withTestSchema(async (pool) => {
+    const schema = (await pool.query<{ schema: string }>("select current_schema() as schema")).rows[0]!.schema;
+    const url = new URL(testDatabaseUrl()!);
+    url.searchParams.set("options", `-c search_path=${schema}`);
+    const previous = process.env.AQD_PLATFORM_DATABASE_URL;
+    process.env.AQD_PLATFORM_DATABASE_URL = url.toString();
+    const logs = captureLogs();
+    try {
+      // A job opens the pooled connection; it goes back to the pool idle.
+      const pid = await logs.run(() =>
+        withLogContext({ traceId: "job-trace-0001", jobId: "job-A", kind: "mail.decide" }, async () => (await getPlatformPool().query<{ pid: number }>("select pg_backend_pid() as pid")).rows[0]!.pid),
+      );
+      // Later, and nothing to do with that job, the server drops it.
+      await pool.query("select pg_terminate_backend($1)", [pid]);
+      for (let i = 0; i < 200 && logs.named("db.pool_error").length === 0; i++) await new Promise((resolve) => setTimeout(resolve, 10));
+    } finally {
+      await closePlatformPool();
+      if (previous === undefined) delete process.env.AQD_PLATFORM_DATABASE_URL;
+      else process.env.AQD_PLATFORM_DATABASE_URL = previous;
+    }
+    const [line] = logs.named("db.pool_error");
+    assert.ok(line, "the dropped connection was logged");
+    assert.deepEqual([line.traceId, line.jobId, line.kind, line.errorCode], [undefined, undefined, undefined, "57P01"]);
+  });
 });
