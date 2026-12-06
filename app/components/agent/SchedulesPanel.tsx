@@ -2,7 +2,7 @@
 
 import { useEffect, useState } from "react";
 import { useAgentRequest } from "./api-context";
-import { timeToMinutes } from "./format";
+import { schedulesNote, timeToMinutes } from "./format";
 import { useAction } from "./hooks";
 import StatusChip from "./StatusChip";
 import { SCHEDULE_TEXT, scheduleChip, scheduleWhen, timeInputValue } from "./updates-format";
@@ -70,7 +70,7 @@ export default function SchedulesPanel({ data, onChanged }: { data: SchedulesRes
     <section className={styles.section} aria-labelledby="updates-schedules-title">
       <div className={styles.sectionHeading}>
         <h2 id="updates-schedules-title">What your agent sends on its own</h2>
-        <p>Times are in {data.zone}. They respect your quiet hours and your daily limit.</p>
+        <p>{schedulesNote(data.zone)}</p>
       </div>
       <div className={styles.panel}>
         {system.length === 0 ? (

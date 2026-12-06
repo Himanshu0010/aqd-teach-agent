@@ -27,7 +27,7 @@ The loop from the product discussion does not change: narrate, research, one bat
    - A reminder when mail is held for review.
    - A nudge when a shadow skill looks ready for live.
    - Reminders the owner asks for on WhatsApp.
-   - All of these respect quiet hours, a daily cap and an exactly-once ledger.
+   - All of these respect a daily cap and an exactly-once ledger, and the agent's own updates respect quiet hours. What the owner asked for does not wait: a reminder set for an exact time, the digest they ask to see now and the code that verifies their email. The dashboard says so (`QUIET_HOURS_NOTE` and `schedulesNote` in `format.ts`) instead of promising that nothing goes out in those hours.
 
 ## Hard boundaries (do not trade these away)
 

@@ -1028,6 +1028,19 @@ export function quietHoursText(start: number, end: number): string {
   return start === end ? "No quiet hours" : `${minutesToTime(start)} to ${minutesToTime(end)}`;
 }
 
+/**
+ * What quiet hours hold, said as it is. The agent's own updates (the daily digest, the weekly review, the reminder that mail is held,
+ * the nudge about a shadow skill) wait until they end; what the owner asked for does not: a reminder they set for an exact time is said at
+ * that time, the digest they ask to see now is sent now, and the code that verifies their email is sent at once. The note used to say that
+ * nothing went out in these hours, which an owner who asked to be reminded at 06:30 would find untrue.
+ */
+export const QUIET_HOURS_NOTE =
+  "Your agent's own updates (the daily digest, the weekly review, nudges) wait until they end. A reminder you asked for at an exact time, a digest you ask to see now, and your email verification code still arrive.";
+
+/** The line under the schedules: the zone the times are in, and what quiet hours and the daily limit do (see QUIET_HOURS_NOTE). */
+export const schedulesNote = (zone: string): string =>
+  `Times are in ${zone}. Quiet hours hold the updates your agent sends on its own, not a reminder you asked for at an exact time, and your daily limit applies to all of them.`;
+
 export type SettingsDraft = { notifyChannel: NotifyChannel; quietStart: string; quietEnd: string; weekend: Weekday[]; dailyCap: string };
 
 export function settingsDraftOf(settings: OwnerSettingsView): SettingsDraft {

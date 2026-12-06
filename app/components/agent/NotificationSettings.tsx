@@ -2,7 +2,7 @@
 
 import { useEffect, useState, type FormEvent } from "react";
 import { useAgentRequest } from "./api-context";
-import { NOTIFY_CHANNELS, quietHoursText, settingsChanges, settingsDraftOf, settingsProblem, timeToMinutes, WEEKDAY_CHOICES, type SettingsDraft } from "./format";
+import { NOTIFY_CHANNELS, QUIET_HOURS_NOTE, quietHoursText, settingsChanges, settingsDraftOf, settingsProblem, timeToMinutes, WEEKDAY_CHOICES, type SettingsDraft } from "./format";
 import { useAction } from "./hooks";
 import type { Weekday } from "@/lib/platform/contracts";
 import type { ProfileView } from "@/lib/platform/views";
@@ -81,7 +81,7 @@ export default function NotificationSettings({ profile, onSaved }: { profile: Pr
       </div>
       <p className={styles.hint}>
         {start !== null && end !== null ? `Quiet hours: ${quietHoursText(start, end)}, in ` : "Quiet hours are in "}
-        {profile.zone}{profile.zoneIsDefault ? " (the default: set your time zone above to change it)" : ""}. No message of the agent's own goes out in these hours.
+        {profile.zone}{profile.zoneIsDefault ? " (the default: set your time zone above to change it)" : ""}. {QUIET_HOURS_NOTE}
       </p>
 
       <fieldset className={styles.fieldGroup}>

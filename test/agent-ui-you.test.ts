@@ -12,7 +12,9 @@ import {
   profileDraftsOf,
   profileProblems,
   profileSourceText,
+  QUIET_HOURS_NOTE,
   quietHoursText,
+  schedulesNote,
   settingsChanges,
   settingsDraftOf,
   settingsProblem,
@@ -109,6 +111,18 @@ test("the settings are checked before they are sent: times, the cap, and email o
   assert.match(settingsProblem({ ...draft, notifyChannel: "email" }, SETTINGS) ?? "", /verified/);
   assert.equal(settingsProblem({ ...draft, notifyChannel: "email" }, { ...SETTINGS, notifyEmailVerified: true }), null);
   assert.equal(settingsProblem({ ...draft, notifyChannel: "none" }, SETTINGS), null);
+});
+
+test("the words about quiet hours say what they hold and what they do not: a reminder asked for at an exact time, the digest asked for now and the code still arrive", () => {
+  // The promise that nothing goes out in quiet hours is false: an exact reminder, "send today's digest now" and the email code are not held.
+  assert.ok(!/nothing|no message/i.test(QUIET_HOURS_NOTE), QUIET_HOURS_NOTE);
+  assert.match(QUIET_HOURS_NOTE, /own updates .* wait until they end/);
+  for (const arrives of ["reminder you asked for at an exact time", "digest you ask to see now", "email verification code"]) assert.ok(QUIET_HOURS_NOTE.includes(arrives), arrives);
+  const note = schedulesNote("Asia/Dubai");
+  assert.match(note, /^Times are in Asia\/Dubai\./);
+  assert.ok(!/respect your quiet hours/.test(note), "the schedules do not all respect quiet hours");
+  assert.match(note, /not a reminder you asked for at an exact time/);
+  assert.match(note, /daily limit applies/);
 });
 
 test("the history query leaves out what is empty, trims the search, and passes the cursor and the limit", () => {
