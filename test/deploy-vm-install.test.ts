@@ -1030,6 +1030,7 @@ test("remote-ops logs: the trace filter runs first, then --level and --json go t
       ["main 'logs' 'all' '1h' '' '' 'cat' '' ''", "npm run -s platform:ops -- logs"],
       ["main 'logs' 'all' '1h' '' '' 'cat' '' '1'", "npm run -s platform:ops -- logs --json"],
       ["main 'logs' 'app' '1h' '' '1' 'cat' 'error' ''", "npm run -s platform:ops -- logs --level error"],
+      ["main 'logs' 'tunnel' '1h' '' '' 'cat' '' '1'", "npm run -s platform:ops -- logs --json"], // --json alone keeps its lines, as {"raw": ...}
     ];
     for (const [line, call] of cases) {
       reset();
@@ -1048,6 +1049,10 @@ test("remote-ops logs: the trace filter runs first, then --level and --json go t
       ["main 'logs' 'all' '1h' '' '' 'cat' 'loud' ''", /--level is debug, info, warn or error/],
       ["main 'logs' 'all' '1h' '' '' 'short' 'warn' ''", /leave out --short and --raw/],
       ["main 'logs' 'all' '1h' '' '' 'raw' '' '1'", /leave out --short and --raw/],
+      // A level drops every line that is not a JSON record, and cloudflared writes none: the answer would always be empty.
+      ["main 'logs' 'tunnel' '1h' '' '' 'cat' 'warn' ''", /--level keeps only the structured log lines, and the tunnel \(cloudflared\) writes none/],
+      ["main 'logs' 'aqd-teach-tunnel' '1h' '' '' 'cat' 'error' '1'", /the tunnel \(cloudflared\) writes none/],
+      ["main 'logs' 'teach-tunnel' '1h' '' '' 'cat' 'info' ''", /the tunnel \(cloudflared\) writes none/],
     ];
     for (const [line, message] of refused) {
       reset();

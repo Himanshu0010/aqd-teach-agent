@@ -167,8 +167,8 @@ deploy/vm/ops.sh logs                          # all four units, last 30 minutes
 deploy/vm/ops.sh logs worker --since 2h        # one unit: app, worker, whatsapp or tunnel
 deploy/vm/ops.sh logs worker -f                # follow (Ctrl-C to stop)
 deploy/vm/ops.sh logs --trace <id> --since 1d  # only lines with that id, from every unit
-deploy/vm/ops.sh logs --level warn --since 2h  # warnings and errors only (debug, info, warn or error: the lowest shown)
-deploy/vm/ops.sh logs worker --json | jq .     # one JSON object per line
+deploy/vm/ops.sh logs --level warn --since 2h  # structured lines at warn or above only (debug, info, warn or error); see below
+deploy/vm/ops.sh logs worker --json | jq .     # one JSON object per line (a plain line as {"raw": …})
 deploy/vm/ops.sh logs --short                  # with time and unit on each line
 deploy/vm/ops.sh ops trace <id>                # npm run platform:ops -- trace <id> on the VM
 deploy/vm/ops.sh install-log                   # the last deploy's or rollback's output
@@ -176,7 +176,8 @@ deploy/vm/ops.sh install-log                   # the last deploy's or rollback's
 
 - The worker writes one JSON line per event (`{"ts":…,"level":…,"event":…}` with ids such as `attemptId`, never mail content) and a `health queued=… oldest_queued_age=… unknown_effects=… failed_jobs_24h=… in_flight=…` line every minute, with `ALERT:` when something is over target.
 - When the deployed release has `npm run platform:ops` (the operations branch: `AQD_LOG_FORMAT=json` structured logs, `AQD_OPS_TOKEN`, `GET /api/ops/*`), `ops.sh logs` pipes the plain lines through `platform:ops logs` to make them readable (`--raw` skips that), `ops.sh status` adds `platform:ops status`, and `ops.sh ops <args>` runs it (`status`, `trace <id>`, `agents`, `agent <id>`, `jobs`, `logs …`). A release without it gets a note and the closest answer from systemd and the logs (`ops trace <id>` becomes a seven-day search of every unit's log for the id). `--level` and `--json` are that reader's, so they need it, and they do not combine with `--short` or `--raw`; `--trace` keeps the lines that carry the id before the reader sees them.
-- The app, the worker and the bot run with `NODE_OPTIONS=--disable-warning=ExperimentalWarning` (their units): Node 22 otherwise prints "SQLite is an experimental feature" at every start. Only that class of warning is silenced; a deprecation or any other warning still reaches the journal. `NODE_OPTIONS` in the env file would replace it (`install.sh` warns about one there).
+- `--level` and `--json` read the processes' structured lines (lib/log.ts's JSON records). `--level` keeps only those, at that level or above: it drops every other line, so the tunnel's (cloudflared's `ERR` and `WRN` lines), Node's own warnings (`(node:812) [DEP0040] DeprecationWarning: …`) and the stack trace of a crash never show with it, and an empty answer does not mean nothing went wrong. Read those with plain `ops.sh logs <unit>`, or `--raw`. `ops.sh` refuses `--level` for the tunnel alone and, for any other unit, notes on stderr what it leaves out. `--json` alone keeps every line, one that is not a record as `{"raw": …}`.
+- The app, the worker and the bot run with `NODE_OPTIONS=--disable-warning=ExperimentalWarning` (their units): Node 22 otherwise prints "SQLite is an experimental feature" at every start. Only that class of warning is silenced; a deprecation or any other warning still reaches the journal (plain `ops.sh logs` shows it; `--level` leaves it out). `NODE_OPTIONS` in the env file would replace it (`install.sh` warns about one there).
 - The database, read-only unless asked: `deploy/vm/ops.sh psql -c "select kind, status, count(*) from jobs group by 1, 2 order by 1, 2"`; `ops.sh psql` alone opens a terminal; `--write` before `-c` allows a change.
 - The measurements (decision latency, review rate, sends, model failures and cost, alerts): `deploy/vm/ops.sh report --days 7` runs `npm run platform:report` on the VM.
 
@@ -192,7 +193,7 @@ A mail or a WhatsApp message keeps one trace id (32 hex characters; the pretty l
    - `deploy/vm/ops.sh ops agent <agent id or owner id>`: the agent's recent traces, one line each, `!` marking a failure.
 
    `ops.sh ops trace` also takes a row id, a Message-ID or a job reference, and names the trace in its heading.
-2. **Its log lines**, from every unit: `deploy/vm/ops.sh logs all --since 10m --trace <first 8 characters>` (`--since` must reach back to the message). A mail shows the app's `mail.ingress.received`, `mail.ingress.verified`, `mail.ingress.routed`, `mail.ingress.stored` and `http.request`, then the worker's `job.*` and `mail.decide*` lines; a WhatsApp message `whatsapp.message_received`, `owner.turn_recorded`, `job.enqueued`, `job.started`, `stage.started` and `stage.finished`, `whatsapp.responded`, `whatsapp.reply_sent`, `memory.review_done` and `job.settled`. Add `--level warn` to see only what went wrong, `--json` for `jq`.
+2. **Its log lines**, from every unit: `deploy/vm/ops.sh logs all --since 10m --trace <first 8 characters>` (`--since` must reach back to the message). A mail shows the app's `mail.ingress.received`, `mail.ingress.verified`, `mail.ingress.routed`, `mail.ingress.stored` and `http.request`, then the worker's `job.*` and `mail.decide*` lines; a WhatsApp message `whatsapp.message_received`, `owner.turn_recorded`, `job.enqueued`, `job.started`, `stage.started` and `stage.finished`, `whatsapp.responded`, `whatsapp.reply_sent`, `memory.review_done` and `job.settled`. Add `--level warn` for only the trace's warnings and errors (every line of a trace is a structured record, so the level drops nothing else; a crash's stack trace carries no trace id, so read it with plain `ops.sh logs <unit>`), `--json` for `jq`.
 3. **Its rows**, as one timeline: `deploy/vm/ops.sh ops trace <id>` (the whole id or its first 8 or more characters).
 
 ## Secrets

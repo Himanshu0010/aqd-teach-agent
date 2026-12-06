@@ -95,6 +95,18 @@ case $command in
       echo "--level and --json read the structured lines through platform:ops logs; leave out --short and --raw" >&2
       exit 2
     fi
+    # A level keeps only the processes' JSON records: the reader drops every other line, which it cannot match.
+    if [ -n "$level" ]; then
+      case $which in
+        tunnel | aqd-teach-tunnel)
+          echo "--level keeps only the structured log lines, and the tunnel (cloudflared) writes none; read its lines with: ops.sh logs tunnel" >&2
+          exit 2
+          ;;
+        all) left_out="the tunnel's lines, Node's own warnings and crash stack traces" ;;
+        *) left_out="Node's own warnings and crash stack traces" ;;
+      esac
+      echo "NOTE: --level shows only the structured log lines; $left_out are left out (ops.sh logs $which without --level, or with --raw, shows them)" >&2
+    fi
     remote logs "$which" "$since" "$trace" "$follow" "$format" "$level" "$json"
     ;;
 

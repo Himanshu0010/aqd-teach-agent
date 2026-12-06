@@ -6,6 +6,7 @@ import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSyn
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { test } from "node:test";
+import { renderLogLine } from "../lib/log-view";
 import { defaultStopDeadlineMs } from "../lib/platform/worker";
 
 const root = path.resolve(import.meta.dirname, "..");
@@ -372,6 +373,50 @@ test("ops.sh logs hands --level and --json to the VM-side reader, and refuses th
   }
 });
 
+test("ops.sh logs --level: refused for the tunnel, and for any other unit a note on stderr names the lines it leaves out", () => {
+  // The reader keeps only JSON records once a level is set: cloudflared's lines, Node's own warnings and a crash's stack
+  // trace go, and with --json alone they stay, as {"raw": ...}. This is why ops.sh refuses and notes below.
+  const lines = [
+    "2026-12-06T10:00:00Z ERR Unable to establish connection with Cloudflare edge",
+    "(node:812) [DEP0040] DeprecationWarning: The punycode module is deprecated.",
+    "TypeError: Cannot read properties of undefined (reading 'id')",
+    JSON.stringify({ ts: "2026-12-06T10:05:08.150Z", severity: "WARNING", level: "warn", service: "worker", event: "job.failed" }),
+  ];
+  assert.deepEqual(lines.map((line) => renderLogLine(line, { level: "warn" }) !== null), [false, false, false, true]);
+  assert.deepEqual(lines.map((line) => renderLogLine(line, {}, { json: true }) !== null), [true, true, true, true]);
+
+  for (const unit of ["tunnel", "aqd-teach-tunnel"]) {
+    for (const args of [["logs", unit, "--level", "warn"], ["logs", unit, "--level=error", "--json"]]) {
+      const run = runOps(args);
+      assert.equal(run.status, 2, args.join(" "));
+      assert.match(run.stderr, /--level keeps only the structured log lines, and the tunnel \(cloudflared\) writes none; read its lines with: ops\.sh logs tunnel/, args.join(" "));
+      assert.equal(run.argv, "", `${args.join(" ")}: nothing reaches the VM`);
+      assert.equal(run.sent, "");
+    }
+  }
+  // Without a level the tunnel reads as before, plain or as JSON, and nothing is noted.
+  for (const [args, call] of [
+    [["logs", "tunnel"], "[logs]\n[tunnel]\n[30m]\n[]\n[]\n[cat]\n[]\n[]\n"],
+    [["logs", "tunnel", "--json"], "[logs]\n[tunnel]\n[30m]\n[]\n[]\n[cat]\n[]\n[1]\n"],
+  ] as const) {
+    const run = runOps([...args]);
+    assert.equal(run.status, 0, run.stderr);
+    assert.equal(mainCall(run.sent), call);
+    assert.doesNotMatch(run.stderr, /NOTE/);
+  }
+
+  const all = runOps(["logs", "--level", "warn", "--since", "2h"]);
+  assert.equal(all.status, 0, all.stderr);
+  assert.match(all.stderr, /^NOTE: --level shows only the structured log lines; the tunnel's lines, Node's own warnings and crash stack traces are left out \(ops\.sh logs all without --level, or with --raw, shows them\)$/m);
+  assert.equal(mainCall(all.sent), "[logs]\n[all]\n[2h]\n[]\n[]\n[cat]\n[warn]\n[]\n");
+  const worker = runOps(["logs", "worker", "--level", "error"]);
+  assert.equal(worker.status, 0, worker.stderr);
+  assert.match(worker.stderr, /^NOTE: --level shows only the structured log lines; Node's own warnings and crash stack traces are left out \(ops\.sh logs worker without --level, or with --raw, shows them\)$/m);
+  assert.doesNotMatch(worker.stderr, /tunnel/);
+  assert.equal(mainCall(worker.sent), "[logs]\n[worker]\n[30m]\n[]\n[]\n[cat]\n[error]\n[]\n");
+  for (const args of [["logs"], ["logs", "--json"], ["logs", "all", "--trace", "00ebf618"]]) assert.doesNotMatch(runOps(args).stderr, /NOTE/, args.join(" "));
+});
+
 test("ops.sh set-env sends the value on stdin only, never in an argument", () => {
   const secret = "s3cret-Value_with+all/allowed=chars:@%,?&!*~.";
   const { argv, sent, status } = runOps(["set-env", "AQD_EMAIL_SEND_SECRET"], `${secret}\n`);
@@ -707,5 +752,18 @@ test("the ops skill and the deploy guide name no phone number, address or token"
     for (const step of ["x-aqd-trace-id", "trace_id", "ops.sh ops agent", "ops.sh logs all --since 10m --trace", "ops.sh ops trace <id>", "AQD_VM_SSH_HOST=<user>@<the VM's external IP>"]) {
       assert.ok(section.includes(step), `${file}: "Follow one message" names ${step}`);
     }
+  }
+});
+
+test("the ops skill and the deploy guide say --level reads only the structured lines, and where the others are", () => {
+  for (const file of [".claude/skills/aqd-platform-ops/SKILL.md", "docs/platform/DEPLOY.md", "docs/platform/PILOT_RUNBOOK.md"]) {
+    // It drops the tunnel's lines, Node's warnings and stack traces (ops.sh logs --level test), so it is not all that went wrong.
+    assert.doesNotMatch(read(file), /warnings and errors only|only what went wrong/, `${file}: --level shows every warning and error`);
+  }
+  for (const file of [".claude/skills/aqd-platform-ops/SKILL.md", "docs/platform/DEPLOY.md"]) {
+    const text = read(file);
+    assert.match(text, /`--level`[^\n]*drops every other line[^\n]*the tunnel's[^\n]*Node's own warnings[^\n]*stack trace[^\n]*plain `ops\.sh logs <unit>`/, `${file}: what --level leaves out, and where it is`);
+    assert.match(text, /`ops\.sh` refuses `--level` for the tunnel/, `${file}: the tunnel refusal`);
+    assert.match(text, /`--json` alone keeps every line/, `${file}: --json drops nothing`);
   }
 });

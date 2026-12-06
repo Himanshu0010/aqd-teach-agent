@@ -111,6 +111,10 @@ logs() {
     [ "$format" = cat ] || die "--level and --json read the structured lines through platform:ops logs; leave out --short and --raw"
     has_platform_ops || die "--level and --json need platform:ops logs, which the deployed release ($(release_of "$APP_DIR")) does not have; leave them out"
   fi
+  # The reader drops every line that is not a JSON record when a level is set, and cloudflared writes none.
+  case $level:$which in
+    ?*:tunnel | ?*:teach-tunnel | ?*:aqd-teach-tunnel) die "--level keeps only the structured log lines, and the tunnel (cloudflared) writes none; leave it out" ;;
+  esac
   case $since in [0-9]*[smhdw] | [0-9]*min) since="-$since" ;; esac
   output="cat"
   [ "$format" != short ] || output=short-iso
