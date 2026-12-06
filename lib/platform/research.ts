@@ -833,6 +833,7 @@ async function runSynthesis(db: Queryable, job: Job, deps: ResearchDeps, run: Ru
   const labelled = index.filter((entry) => entry.observed.action !== null && AUTHORITATIVE_BASES.includes(entry.observed.basis)).length;
   const excluded = (await db.query<{ excluded: unknown }>("select counters -> 'excluded' as excluded from evidence_sources where id = $1 and agent_id = $2", [sourceId, agentId])).rows[0]?.excluded;
   const snapshot = await attachmentSnapshot(db, agentId, { stage: "synthesis", skillId: run.skill_id });
+  const skill = await getSkill(db, agentId, run.skill_id);
 
   const batches = run.findings?.batches ?? {};
   const findings = Object.keys(batches)
@@ -857,6 +858,8 @@ async function runSynthesis(db: Queryable, job: Job, deps: ResearchDeps, run: Ru
     previousRules: (run.proposal?.rules ?? []).map((rule) => ({ id: rule.id, priority: rule.priority, action: rule.action, ...(rule.recipientId === undefined ? {} : { recipientId: rule.recipientId }) })),
     answers: run.answers,
     recipients: run.recipients,
+    // The goal as the owner wrote it for this skill: an address in it may be proposed as theirs (manualProblem checks it word for word).
+    ...(skill === null ? {} : { goal: { text: skill.goal, ...(skill.intent.narration === undefined ? {} : { narration: skill.intent.narration }) } }),
     attachments: snapshot,
     // What the agent remembers about the owner, and the ids of the memory entries and earlier skills it shows, frozen with the
     // attempt: a question may say it remembered only what is in them (manualProblem). Context for the questions, never authority.
@@ -872,7 +875,7 @@ async function runSynthesis(db: Queryable, job: Job, deps: ResearchDeps, run: Ru
   // The evidence base the owner sees beside the rules is what the platform counted, never what the stage reported. A question that says
   // it remembered an answer keeps its preselected choice only when the source it cites supports it, and its note is written here from
   // that source, not by the model: a preselected answer is a statement about what the owner said (owner/remembered.ts).
-  const manual: ManualProposal = { ...proposal.output, coverage: input.coverage, questions: settleRemembered(input.owner, proposal.output.questions) };
+  const manual: ManualProposal = { ...proposal.output, coverage: input.coverage, questions: settleRemembered(input.owner, proposal.output.questions, input.goal) };
 
   // The proposal is stored for the replay to read, but not published: the run stays `synthesizing` until the replay is stored.
   const { rowCount } = await db.query(

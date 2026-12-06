@@ -216,6 +216,84 @@ test("synthesize accepts a historical recipient seen in the evidence, with or wi
   });
 });
 
+test("synthesize shows the model the owner's goal and its addresses, accepts the goal's destination as the owner's, and refuses one the goal does not have", { skip }, async () => {
+  await withStages(async (stages, pool) => {
+    const seed = await seedStageJob(pool, "research.synthesize");
+    // The live run: the owner typed the destination in the goal, while the history forwarded to another address.
+    const goal = { text: "Triage vendor invoices: forward ordinary ones to Owner+Finance@example.org, and bring me anything about bank details." };
+    const input = synthesisInput(seed.scope, { recipients: [], goal });
+    const named = { id: "finance-inbox", address: "owner+finance@example.org", label: "Finance inbox", source: "owner" as const };
+    const historical = { id: "finance-history", address: "finance@example.com", label: "Finance", source: "historical" as const };
+    const destination = {
+      id: "forward-destination",
+      prompt: "Where should ordinary vendor invoices go?",
+      tradeoff: "Your description names one address and the history another; until you choose, invoices wait for you.",
+      defaultOutcome: "review" as const,
+      choices: [
+        { id: "goal-address", label: "Forward to owner+finance@example.org (from your description)" },
+        { id: "historical-address", label: "Forward to finance@example.com as before" },
+        { id: "hold-review", label: "Hold for review until I choose" },
+      ],
+      affectsRules: ["invoice-to-finance"],
+    };
+    const proposal = manual({ questions: [destination, ...questionsFor().slice(0, 2)] }, [named, historical]);
+    let shown = "";
+    faux.setResponses([
+      (context) => {
+        shown = JSON.stringify(context);
+        return callTool("save_manual", proposal);
+      },
+    ]);
+    const result = await stages.synthesize(input);
+    assert.ok(result.ok, result.ok ? "" : result.detail);
+    assert.deepEqual(result.value.recipients, [named, historical]);
+    assert.equal(result.value.rules.find((rule) => rule.action === "forward")!.recipientId, "finance-inbox");
+    assert.deepEqual(result.value.questions[0]!.choices.map((choice) => choice.id), ["goal-address", "historical-address", "hold-review"]);
+    assert.ok(shown.includes("bring me anything about bank details"), "the goal reaches the model");
+    // The goal writes it "Owner+Finance@..."; the lower-case form is what the code found in it.
+    assert.ok(shown.includes("goalAddresses") && shown.includes("owner+finance@example.org"), "with the addresses the code found in it");
+
+    // An address the goal does not have word for word is refused, whatever source the model claims.
+    const completed = manual({}, [{ ...named, id: "finance", address: "owner+finance@example.org.uk" }]);
+    faux.setResponses([callTool("save_manual", completed)]);
+    const refused = await stages.synthesize(synthesisInput(seed.scope, { recipients: [], goal }));
+    assert.ok(!refused.ok);
+    assert.match(refused.detail, /recipient "finance" is neither an approved recipient nor an address the owner wrote in the goal/);
+  });
+});
+
+test("a later pass may rename a rule whose scope an answer widened, while the rules no answer touched keep their ids", { skip }, async () => {
+  await withStages(async (stages, pool) => {
+    const seed = await seedStageJob(pool, "research.synthesize");
+    const known = manual();
+    const previousRules = known.rules.map((rule) => ({ id: rule.id, priority: rule.priority, action: rule.action, ...(rule.recipientId === undefined ? {} : { recipientId: rule.recipientId }) }));
+    const input = synthesisInput(seed.scope, {
+      revision: 2,
+      previousQuestions: [{ id: "new-vendors", prompt: "Should invoices from vendors not seen before be forwarded?", choices: [{ id: "any", label: "Any vendor, including new ones" }, { id: "known", label: "Only known vendors" }] }],
+      answers: { "new-vendors": "any" },
+      previousRules,
+    });
+    // The answer widened "invoice-to-finance" (known vendors) to any vendor: it is a different rule now, under a name that says so.
+    const widened = manual({
+      questions: [],
+      rules: known.rules.map((rule) =>
+        rule.id === "invoice-to-finance"
+          ? { ...rule, id: "any-vendor-invoice-to-finance", all: rule.all.filter((predicate) => predicate.type !== "from_domain"), rationale: "The owner widened this from known vendors to any vendor." }
+          : rule,
+      ),
+    });
+    faux.setResponses([callTool("save_manual", widened)]);
+    const result = await stages.synthesize(input);
+    assert.ok(result.ok, result.ok ? "" : result.detail);
+    assert.deepEqual(result.value.rules.map((rule) => rule.id), ["bank-change", "any-vendor-invoice-to-finance", "auto-reports"]);
+    assert.deepEqual(
+      result.value.rules.filter((rule) => rule.id !== "any-vendor-invoice-to-finance"),
+      known.rules.filter((rule) => rule.id !== "invoice-to-finance").map((rule) => ({ ...rule, support: rule.evidenceIds.length })),
+      "untouched rules keep their ids and wording (support is the platform's count)",
+    );
+  });
+});
+
 test("a result the platform has already settled is returned for the same input without another model call", { skip }, async () => {
   await withStages(async (stages, pool, events) => {
     const seed = await seedStageJob(pool);

@@ -753,6 +753,15 @@ const LIVE_CHECK_TEXT: Record<string, string> = {
   no_activation: "The skill is not switched on, so it was held instead of sent.",
 };
 
+/** Why the safety screen held a forward (`safety:<signal>`), whatever the rules said. The agent never forwards such mail. */
+const SAFETY_TEXT: Record<string, string> = {
+  payment_change: "Held for you: it announces a change of bank or payment details. Check it with the sender on a number you already know before anyone pays.",
+  credentials: "Held for you: it asks for a password, a one-time code or login details, or contains one.",
+  instruction_to_agent: "Held for you: it contains instructions aimed at the agent, not at you. The agent never follows them; read it before acting on it.",
+  // The brief's topics are the owner's words and the ones the model inferred from their description; the owner approved them all.
+  sensitive_topic: "Held for you: it touches one of the sensitive topics in this skill’s brief.",
+};
+
 /**
  * Why the agent decided what it did, in a sentence for the owner. The engine records stable codes (`no_rule`,
  * `live_check:recipient_is_source`, `conflict:a,b`); this turns each into words and never shows the code itself, except for a
@@ -783,6 +792,8 @@ export function describeReason(reason: string): string {
       return `The rule “${ruleName(detail)}” needs the agent to recognise the kind of mail, and it could not tell, so it was held for you.`;
     case "live_check":
       return LIVE_CHECK_TEXT[detail] ?? "A last check before sending failed, so it was held instead of sent.";
+    case "safety":
+      return SAFETY_TEXT[detail] ?? "Held for you: a safety check stopped it from being forwarded.";
     case "decide_failed":
       return "The agent could not decide on this message because of an internal error, so it was held for you.";
     default:

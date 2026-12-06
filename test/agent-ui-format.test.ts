@@ -539,6 +539,24 @@ test("describeReason turns every engine code into a sentence and never shows the
   assert.equal(ruleName(""), "");
 });
 
+test("describeReason says in plain words why the safety screen held a forward, for every signal, and never shows the code", () => {
+  const cases: [string, string][] = [
+    ["safety:payment_change", "Held for you: it announces a change of bank or payment details. Check it with the sender on a number you already know before anyone pays."],
+    ["safety:credentials", "Held for you: it asks for a password, a one-time code or login details, or contains one."],
+    ["safety:instruction_to_agent", "Held for you: it contains instructions aimed at the agent, not at you. The agent never follows them; read it before acting on it."],
+    // The brief holds topics the model inferred as well as the owner's own, so the sentence does not say the owner named it.
+    ["safety:sensitive_topic", "Held for you: it touches one of the sensitive topics in this skill’s brief."],
+    // A signal added later, or none, still reads as a sentence rather than as a code.
+    ["safety:a_signal_added_later", "Held for you: a safety check stopped it from being forwarded."],
+    ["safety", "Held for you: a safety check stopped it from being forwarded."],
+  ];
+  for (const [code, sentence] of cases) {
+    const text = describeReason(code);
+    assert.equal(text, sentence, code);
+    assert.ok(!/safety:|_/.test(text), `${code} leaks into ${text}`);
+  }
+});
+
 test("describeFeedScope says what a feed will and will not match, so a one-sender feed is never mistaken for a whole group", () => {
   const sender = describeFeedScope("sender:boss@example.test");
   assert.match(sender, /Only mail sent by boss@example\.test reaches this skill/);
