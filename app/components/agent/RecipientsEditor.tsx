@@ -1,6 +1,6 @@
 "use client";
 
-import { blankRecipientRow, missingDestinationsText, offeredDestinations, rowFromKnown, suggestRecipientId, MAX_RECIPIENTS, type RecipientErrors, type RecipientRow } from "./format";
+import { blankRecipientRow, destinationsEmptied, missingDestinationsText, offeredDestinations, rowFromKnown, suggestRecipientId, toRecipientInput, MAX_RECIPIENTS, type RecipientErrors, type RecipientRow } from "./format";
 import type { KnownDestination } from "@/lib/platform/views";
 import styles from "./skill-page.module.css";
 
@@ -21,7 +21,7 @@ export default function RecipientsEditor({
   errors: RecipientErrors[];
   /** Ids that rules forward to but that are not in the list. */
   missing: string[];
-  /** Where the list is edited: with answers that rewrite the rules (`draft`, the hint only informs) or before approval (it blocks). */
+  /** Where the list is edited: with answers that rewrite the rules (`draft`, the hint only informs unless the list is empty) or before approval (it blocks). */
   missingWhen?: "draft" | "approval";
   /** Destinations approved in the owner's other skills: one-click "add" chips. Never added by themselves. */
   suggestions?: readonly KnownDestination[];
@@ -32,7 +32,10 @@ export default function RecipientsEditor({
   const taken = (except: string) => new Set(rows.filter((row) => row.key !== except).map((row) => row.id.trim()));
   const nextKey = () => `new-${Date.now().toString(36)}-${rows.length}`;
   const offered = offeredDestinations(suggestions, rows);
-  const missingHint = missingDestinationsText(missing, missingWhen);
+  const listed = toRecipientInput(rows).length;
+  const missingHint = missingDestinationsText(missing, missingWhen, listed);
+  // While answering, the hint only informs, unless the list was emptied under a forward rule: then nothing can be sent yet.
+  const missingBlocks = missingWhen === "approval" || destinationsEmptied(listed, missing);
 
   return (
     <fieldset className={styles.recipients}>
@@ -126,7 +129,7 @@ export default function RecipientsEditor({
         })}
       </ul>
       {missingHint && (
-        <p className={missingWhen === "draft" ? styles.hint : "notice warn"} role={missingWhen === "draft" ? "status" : "alert"}>
+        <p className={missingBlocks ? "notice warn" : styles.hint} role={missingBlocks ? "alert" : "status"}>
           {missingHint}
         </p>
       )}

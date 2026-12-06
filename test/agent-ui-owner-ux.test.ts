@@ -8,6 +8,7 @@ import {
   cancelRunLabel,
   canSubmitAnswers,
   capturedMessageText,
+  destinationsEmptied,
   importResultText,
   manualRewriteFailed,
   missingDestinations,
@@ -39,20 +40,26 @@ test("answers can be sent after the owner removes the destination the history su
   assert.equal(validation.ok, true);
   assert.deepEqual(missingDestinations(rules, recipients), ["finance-example"], "the draft still names the removed id");
   // Live run: Submit stayed disabled with "6 answers ready." until the new row took the old id.
-  assert.equal(canSubmitAnswers({ status: "needs_answers", answered: 6, recipients: recipients.length, recipientsValid: validation.ok }), true);
+  assert.equal(canSubmitAnswers({ status: "needs_answers", answered: 6, recipients: recipients.length, recipientsValid: validation.ok, missing: missingDestinations(rules, recipients) }), true);
 });
 
 test("sending answers still needs something to send, valid destinations, and a run that is waiting for answers", () => {
-  const ok = { status: "needs_answers" as const, answered: 1, recipients: 0, recipientsValid: true };
+  const ok = { status: "needs_answers" as const, answered: 1, recipients: 0, recipientsValid: true, missing: [] as string[] };
   assert.equal(canSubmitAnswers(ok), true);
   assert.equal(canSubmitAnswers({ ...ok, answered: 0, recipients: 1 }), true, "a destination alone is something to send");
   assert.equal(canSubmitAnswers({ ...ok, answered: 0 }), false, "nothing to send");
   assert.equal(canSubmitAnswers({ ...ok, recipientsValid: false }), false, "a destination row with a problem");
   for (const status of ResearchStatus.options.filter((candidate) => candidate !== "needs_answers")) assert.equal(canSubmitAnswers({ ...ok, status }), false, status);
   assert.equal(canSubmitAnswers({ ...ok, status: undefined }), false);
+  // Review D2: the list emptied while a draft rule forwards (the platform would keep the removed destinations).
+  assert.equal(canSubmitAnswers({ ...ok, answered: 6, missing: ["finance"] }), false, "no destinations listed, a rule forwards");
+  assert.equal(canSubmitAnswers({ ...ok, answered: 6, recipients: 1, missing: ["finance"] }), true, "a replacement listed");
+  assert.equal(destinationsEmptied(0, ["finance"]), true);
+  assert.equal(destinationsEmptied(1, ["finance"]), false);
+  assert.equal(destinationsEmptied(0, []), false, "no rule forwards");
 });
 
-test("the hint about a destination a rule names informs while answering and blocks only before approval", () => {
+test("the hint about a destination a rule names informs while answering, unless no destination is listed, and blocks before approval", () => {
   assert.equal(missingDestinationsText([], "draft"), null);
   assert.equal(missingDestinationsText([], "approval"), null);
   const draft = missingDestinationsText(["finance-example"], "draft")!;
@@ -61,6 +68,13 @@ test("the hint about a destination a rule names informs while answering and bloc
   assert.doesNotMatch(draft, /cannot be approved/);
   assert.equal(missingDestinationsText(["finance-example"], "approval"), "A rule forwards to “finance-example”, which is not in this list. Add a destination with that id, or the manual cannot be approved.");
   assert.match(missingDestinationsText(["a", "b"], "approval")!, /^Rules forward to “a” and “b”, which are not in this list\./);
+  // With a replacement listed the draft hint informs; with none listed it says why nothing can be sent yet.
+  assert.equal(missingDestinationsText(["finance-example"], "draft", 1), draft);
+  const emptied = missingDestinationsText(["finance"], "draft", 0)!;
+  assert.equal(emptied, "A rule in the draft manual forwards to “finance”, and no destinations are listed. Add the destination this mail should go to before you send this: an empty list does not clear the destinations, so the agent would keep the ones it had before.");
+  assert.doesNotMatch(emptied, /You can still send this|these destinations/);
+  assert.match(missingDestinationsText(["a", "b"], "draft", 0)!, /^Rules in the draft manual forward to “a” and “b”, and no destinations are listed\./);
+  assert.equal(missingDestinationsText(["finance"], "approval", 0), missingDestinationsText(["finance"], "approval"), "before approval it always blocks");
 });
 
 // ---------------------------------------------------------------------------------------------------------------

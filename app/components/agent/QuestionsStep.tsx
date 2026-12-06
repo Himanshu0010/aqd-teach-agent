@@ -48,9 +48,10 @@ export default function QuestionsStep({
   const answered = Object.keys(answers).length;
   const validation = useMemo(() => validateRecipients(rows), [rows]);
   const recipients = toRecipientInput(rows);
-  // Shown as information only: the answers rewrite the rules, and approval checks every forward has its destination.
+  // Shown as information only: the answers rewrite the rules, and approval checks every forward has its destination. An
+  // emptied list under a forward rule is the exception: the platform would keep the destinations removed here.
   const missing = research?.proposal ? missingDestinations(research.proposal.rules, recipients) : [];
-  const canSubmit = canSubmitAnswers({ status: research?.status, answered, recipients: recipients.length, recipientsValid: validation.ok });
+  const canSubmit = canSubmitAnswers({ status: research?.status, answered, recipients: recipients.length, recipientsValid: validation.ok, missing });
 
   useEffect(() => onDirtyChange?.(touched), [touched, onDirtyChange]);
   useEffect(() => () => onDirtyChange?.(false), [onDirtyChange]);

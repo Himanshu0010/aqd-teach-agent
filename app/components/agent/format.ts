@@ -776,23 +776,38 @@ export function missingDestinations(rules: readonly Pick<Rule, "action" | "recip
 }
 
 /**
+ * The destination list was emptied while a draft rule still forwards. The platform keeps the run's earlier destinations when
+ * none are sent (submitAnswers: an empty list never replaces them), so an empty list cannot stand for "none here": sending it
+ * would rewrite the rules with the destinations the owner just removed, while the page shows none. Answers and changes wait
+ * until a destination is listed.
+ */
+export function destinationsEmptied(recipients: number, missing: readonly string[]): boolean {
+  return recipients === 0 && missing.length > 0;
+}
+
+/**
  * Whether the batch of answers can be sent. Destinations the draft rules forward to are not required here: the answers and
  * the destinations sent with them rewrite the rules, so an owner may remove a destination the history suggested and add
  * their own under a new id. Whether every forward has its destination is checked where it matters, before approval (the
- * Manual step), which also shows `missingDestinationsText(..., "approval")`.
+ * Manual step), which also shows `missingDestinationsText(..., "approval")`. An emptied list under a forward rule is the
+ * exception (`destinationsEmptied`): the platform would keep the destinations the owner removed.
  */
-export function canSubmitAnswers(input: { status: ResearchStatus | undefined; answered: number; recipients: number; recipientsValid: boolean }): boolean {
-  return input.status === "needs_answers" && (input.answered > 0 || input.recipients > 0) && input.recipientsValid;
+export function canSubmitAnswers(input: { status: ResearchStatus | undefined; answered: number; recipients: number; recipientsValid: boolean; missing: readonly string[] }): boolean {
+  return input.status === "needs_answers" && (input.answered > 0 || input.recipients > 0) && input.recipientsValid && !destinationsEmptied(input.recipients, input.missing);
 }
 
 /**
  * The hint under the destinations when a rule forwards to an id that is not listed. While answering (`draft`) it is only
- * information, since the rules are about to be rewritten; before approval it is what blocks approving.
+ * information, since the rules are about to be rewritten, unless no destination is listed at all (`listed`, the rows that
+ * will be sent): then it says why nothing can be sent yet (`destinationsEmptied`). Before approval it is what blocks approving.
  */
-export function missingDestinationsText(missing: readonly string[], when: "draft" | "approval"): string | null {
+export function missingDestinationsText(missing: readonly string[], when: "draft" | "approval", listed?: number): string | null {
   if (missing.length === 0) return null;
   const ids = joinWords(missing.map((id) => `“${id}”`), "and");
   const rule = missing.length === 1 ? "A rule in the draft manual forwards" : "Rules in the draft manual forward";
+  if (when === "draft" && listed === 0) {
+    return `${rule} to ${ids}, and no destinations are listed. Add the destination this mail should go to before you send this: an empty list does not clear the destinations, so the agent would keep the ones it had before.`;
+  }
   if (when === "draft") {
     return `${rule} to ${ids}, which is not in this list. You can still send this: the agent rewrites the rules from your answers and these destinations, and before you approve, every rule that forwards must have its destination here.`;
   }

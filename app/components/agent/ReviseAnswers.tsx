@@ -6,6 +6,7 @@ import { skillPath } from "./client";
 import {
   answerLabel,
   changedAnswers,
+  destinationsEmptied,
   humanizeId,
   initialRecipientRows,
   missingDestinations,
@@ -50,6 +51,8 @@ function ReviseForm({ skillId, research, reload, onCancel }: { skillId: string; 
   const destinationsChanged = recipientsChanged(research.recipients, recipients);
   const missing = research.proposal ? missingDestinations(research.proposal.rules, recipients) : [];
   const changed = Object.keys(answers).length > 0 || destinationsChanged;
+  // An emptied list is sent as "keep the approved destinations", so it cannot go out while a draft rule forwards.
+  const emptied = destinationsEmptied(recipients.length, missing);
 
   async function submit() {
     const sent = await action.run(() =>
@@ -85,7 +88,7 @@ function ReviseForm({ skillId, research, reload, onCancel }: { skillId: string; 
       {validation.message && <p className="notice bad" role="alert">{validation.message}</p>}
       {action.error && <p className="notice bad" role="alert">{action.error}</p>}
       <div className={styles.actions}>
-        <button className="btn" onClick={() => void submit()} disabled={!changed || !validation.ok || action.busy}>
+        <button className="btn" onClick={() => void submit()} disabled={!changed || !validation.ok || emptied || action.busy}>
           {action.busy ? "Sending…" : "Send changes"}
         </button>
         <button className="btn secondary" onClick={onCancel} disabled={action.busy}>Cancel</button>
