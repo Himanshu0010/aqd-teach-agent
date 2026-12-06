@@ -27,8 +27,10 @@ import type { IncomingMessage, MessageTarget, WhatsAppMessenger } from "./contra
 // structured events (docs/platform/ARCHITECTURE.md, "Logs and traces"): `whatsapp.connecting`, `whatsapp.qr_ready` (pairing needed),
 // `whatsapp.connected`, `whatsapp.disconnected` (with Baileys' status code and what happens next), `whatsapp.reconnect_scheduled`
 // (attempt n, delay), `whatsapp.logged_out` and `whatsapp.rejected` (both stop the process), and `whatsapp.message_ignored` (at debug:
-// a message that is not a private text, by its content type only).
-const logger = pino({ level: "silent" });
+// a message that is not a private text, by its content type only). libsignal, under Baileys, writes to the console itself; the process
+// drops its session lines before they print (lib/whatsapp/console-filter.ts, installed by scripts/whatsapp.ts).
+export const baileysLogger = pino({ level: "silent" });
+const logger = baileysLogger;
 const MAX_MESSAGE_LENGTH = 4_096;
 const MAX_QUOTES = 512;
 const FORWARD_LOOKUP_INTERVAL_MS = 60_000;
