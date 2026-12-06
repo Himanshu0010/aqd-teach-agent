@@ -27,6 +27,7 @@ import type {
   ConnectionView,
   EmailSkillDetail,
   ForgetResponse,
+  ImportResultView,
   KnownDestination,
   OwnerSettingsView,
   ProfileFieldView,
@@ -496,6 +497,31 @@ export const EXCLUSION_TEXT: Record<ImportExclusionReason, string> = {
   limit: "Over the limit for one import",
   unsupported: "Only .eml files and one .csv can be imported",
 };
+
+/** The same reasons for one row of a CSV import, which reports rows (`row 14`), not files. */
+const CSV_ROW_EXCLUSION_TEXT: Record<ImportExclusionReason, string> = {
+  ...EXCLUSION_TEXT,
+  empty: "The row is empty",
+  oversize: "The row is too long",
+  malformed: "Could not be read",
+};
+
+/**
+ * What one upload kept and left out, in words. A CSV import leaves out rows and an .eml import leaves out files, so the
+ * count says which (`1 row left out`), and each line names the row or file with its reason. At most `shown` lines; `more`
+ * counts the rest.
+ */
+export function importResultText(result: Pick<ImportResultView, "kind" | "accepted" | "excluded">, shown = 8): { added: string; leftOut: string | null; lines: string[]; more: number } {
+  const csv = result.kind === "csv";
+  const reasons = csv ? CSV_ROW_EXCLUSION_TEXT : EXCLUSION_TEXT;
+  const listed = result.excluded.slice(0, shown);
+  return {
+    added: `${plural(result.accepted, "example")} added.`,
+    leftOut: result.excluded.length > 0 ? `${plural(result.excluded.length, csv ? "row" : "file")} left out:` : null,
+    lines: listed.map((entry) => `${entry.name}: ${reasons[entry.reason]}${entry.detail ? ` (${entry.detail})` : ""}`),
+    more: result.excluded.length - listed.length,
+  };
+}
 
 export const IMPORT_MAX_EML_FILES = 200;
 export const IMPORT_MAX_BYTES = 10 * 1024 * 1024;

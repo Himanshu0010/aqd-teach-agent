@@ -6,6 +6,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
   canSubmitAnswers,
+  importResultText,
   missingDestinations,
   missingDestinationsText,
   toRecipientInput,
@@ -64,4 +65,22 @@ test("messages the loop guard decided are reported as skipped, the rest of the u
   ]);
   assert.deepEqual(undecidedText({}), []);
   assert.deepEqual(undecidedText({ loop: 0, no_rule: Number.NaN }), [], "nothing counted, nothing said");
+});
+
+// ---------------------------------------------------------------------------------------------------------------
+// D10: CSV rows
+
+test("a CSV import counts the rows it left out, an .eml import the files", () => {
+  // Live run: "29 examples added. 1 file left out: row 14: Already added".
+  const csv = importResultText({ kind: "csv", accepted: 29, excluded: [{ name: "row 14", reason: "duplicate" }] });
+  assert.deepEqual(csv, { added: "29 examples added.", leftOut: "1 row left out:", lines: ["row 14: Already added"], more: 0 });
+  const rows = importResultText({ kind: "csv", accepted: 1, excluded: [{ name: "row 3", reason: "empty" }, { name: "row 9", reason: "malformed", detail: "The date column is missing or is not a date." }] });
+  assert.equal(rows.leftOut, "2 rows left out:");
+  assert.deepEqual(rows.lines, ["row 3: The row is empty", "row 9: Could not be read (The date column is missing or is not a date.)"]);
+  const eml = importResultText({ kind: "eml", accepted: 0, excluded: [{ name: "a.eml", reason: "malformed" }] });
+  assert.deepEqual(eml, { added: "0 examples added.", leftOut: "1 file left out:", lines: ["a.eml: Could not be read as an email"], more: 0 });
+  assert.equal(importResultText({ kind: "csv", accepted: 3, excluded: [] }).leftOut, null);
+  const many = importResultText({ kind: "csv", accepted: 0, excluded: Array.from({ length: 11 }, (_, index) => ({ name: `row ${index + 2}`, reason: "duplicate" as const })) });
+  assert.equal(many.lines.length, 8);
+  assert.equal(many.more, 3);
 });
