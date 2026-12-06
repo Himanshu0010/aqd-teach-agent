@@ -1,0 +1,32 @@
+# The WhatsApp bot: one paired account, talking to the app over the loopback RPC (/api/internal/whatsapp). Its pairing
+# lives in $AQD_RUNS_DIR/.whatsapp/auth.sqlite, which no deploy or rollback touches. Installed by deploy/vm/install.sh.
+[Unit]
+Description=aqd-teach-agent: WhatsApp bot
+After=network-online.target postgresql.service aqd-teach-agent.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=aqd-teach
+Group=aqd-teach
+WorkingDirectory=/opt/aqd-teach-agent
+Environment=PATH=/opt/aqd-node/bin:/usr/bin:/bin
+Environment=NODE_ENV=production
+Environment=HOME=/var/lib/aqd-teach-agent
+Environment=AQD_RUNS_DIR=/var/lib/aqd-teach-agent/runs
+EnvironmentFile=/etc/aqd-teach-agent.env
+ExecStart=/opt/aqd-node/bin/node --import tsx /opt/aqd-teach-agent/scripts/whatsapp.ts
+# A clean exit is deliberate (the pairing ended and must be redone by hand), so only a failure restarts it.
+Restart=on-failure
+RestartSec=8
+TimeoutStopSec=20
+SyslogIdentifier=aqd-teach-whatsapp
+# Writes the pairing, QR image and chat state under the runs dir (/var/lib) and its private /tmp.
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=full
+ProtectHome=true
+
+[Install]
+WantedBy=multi-user.target

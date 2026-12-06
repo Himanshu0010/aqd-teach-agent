@@ -1,0 +1,36 @@
+# The platform worker: leased PostgreSQL jobs (research stages, mail decisions, outbox sends, replay, memory review) and its
+# own Flue runtime (docs/platform/ARCHITECTURE.md, "Worker"). Installed by deploy/vm/install.sh from the release it deploys.
+[Unit]
+Description=aqd-teach-agent: platform worker
+After=network-online.target postgresql.service aqd-teach-agent.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=aqd-teach
+Group=aqd-teach
+WorkingDirectory=/opt/aqd-teach-agent
+Environment=PATH=/opt/aqd-node/bin:/usr/bin:/bin
+Environment=NODE_ENV=production
+Environment=HOME=/var/lib/aqd-teach-agent
+Environment=AQD_RUNS_DIR=/var/lib/aqd-teach-agent/runs
+EnvironmentFile=/etc/aqd-teach-agent.env
+# What `npm run platform:worker` runs, without npm in the process tree: SIGTERM reaches the worker itself, once.
+ExecStart=/opt/aqd-node/bin/node --import tsx /opt/aqd-teach-agent/scripts/platform-worker.ts
+Restart=always
+RestartSec=10
+# SIGTERM stops leasing and waits up to 60 s (defaultStopDeadlineMs: a 45 s send plus 15 s) for running jobs, then stops
+# Flue and closes the pool; a second signal exits at once. Give it more than that before the kill, or a send the
+# provider is still answering is cut off and left for an operator.
+KillMode=mixed
+TimeoutStopSec=90
+SyslogIdentifier=aqd-platform-worker
+# Writes the Flue journal in the runs dir (/var/lib) and tsx's cache in its private /tmp.
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=full
+ProtectHome=true
+
+[Install]
+WantedBy=multi-user.target
