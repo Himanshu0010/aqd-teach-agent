@@ -18,10 +18,11 @@
 // instrumentation.ts, "worker" in scripts/platform-worker.ts, "whatsapp" in scripts/whatsapp.ts).
 import { AsyncLocalStorage } from "node:async_hooks";
 import { randomBytes } from "node:crypto";
-import { assignRedacted, maskContacts, newWalk, redactForLog, serializeError, type SerializedError } from "./redact";
+import { assignRedacted, lengthBucket, maskContacts, maskPhoneNumber, newWalk, redactForLog, serializeError, type SerializedError } from "./redact";
 
-// What the sink applies, for code that prints values outside a log line (an ops report showing a row).
-export { maskContacts, redactForLog, serializeError, type SerializedError };
+// What the sink applies, for code that prints values outside a log line (an ops report showing a row), and the helpers callers use
+// for what the sink cannot recognise by itself (a phone written without its `+`, a length that should not be exact).
+export { lengthBucket, maskContacts, maskPhoneNumber, redactForLog, serializeError, type SerializedError };
 
 export type LogLevel = "debug" | "info" | "warn" | "error";
 /** Cloud Logging's names for the four levels. */
@@ -79,6 +80,16 @@ export function logService(): string {
 
 // ---------------------------------------------------------------------------------------------------------------
 // Trace ids and context
+
+/**
+ * An error as two log fields, its class and its code (`{ errorName: "DatabaseError", errorCode: "23505" }`), and never its message.
+ * For the hot paths whose errors come from places that quote what they refused (a database row, a provider's answer about a prompt):
+ * the sink would keep a short, masked message under `error`, and these call sites do not want even that.
+ */
+export function errorFields(error: unknown): { errorName: string; errorCode?: string | number } {
+  const { name, code } = serializeError(error ?? {});
+  return code === undefined ? { errorName: name } : { errorName: name, errorCode: code };
+}
 
 /** A new trace id: 32 hex characters (the shape of a W3C and Cloud Trace trace id). */
 export function newTraceId(): string {

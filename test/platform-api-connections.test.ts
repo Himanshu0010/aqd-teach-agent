@@ -3,6 +3,7 @@
 // revoking stops the research that was reading through it.
 import { PHONES, send, testDatabaseUrl, withApi as withApiBase, withEnv, worker, type Api, type Reply } from "./helpers/platform-api";
 import assert from "node:assert/strict";
+import { captureLogs } from "../lib/log";
 import { test } from "node:test";
 import * as connectionRoute from "../app/api/agent/connections/[id]/route";
 import * as connectionsRoute from "../app/api/agent/connections/route";
@@ -195,21 +196,18 @@ test("a Composio failure is a 502 that names neither the key nor the provider's 
     const agent = await api.agentOf(alice);
     const pending = await createConnection(pool, agent.id, { vendor: "composio_connect", accountLabel: "Gmail" }, ACTOR);
     const failing = { override: () => new Response("upstream says: key ck_test_1234567890abcdef is bad", { status: 500 }) };
-    const logged: string[] = [];
-    const original = console.error;
-    console.error = (...args: unknown[]) => void logged.push(args.join(" "));
-    try {
-      await withComposio(failing, async () => {
+    const logs = captureLogs();
+    await logs.run(() =>
+      withComposio(failing, async () => {
         const refresh = await send(connectionRoute.GET, alice, "GET", `/api/agent/connections/${pending.id}`, { id: pending.id });
         assert.deepEqual([refresh.status, refresh.body.code], [502, "composio_unavailable"]);
         assert.ok(!refresh.text.includes(TEST_KEY) && !refresh.text.includes("upstream"));
         const start = await send(connectionsRoute.POST, alice, "POST", "/api/agent/connections");
         assert.deepEqual([start.status, start.body.code], [502, "composio_unavailable"]);
-      });
-    } finally {
-      console.error = original;
-    }
-    assert.deepEqual(logged, ["Owner API: Composio failed (http).", "Owner API: Composio failed (http)."], "the log names the failure's class, not its text");
+      }),
+    );
+    assert.deepEqual(logs.named("api.composio_failed").map((record) => record.reason), ["http", "http"], "the log names the failure's class, not its text");
+    assert.ok(!logs.lines.join("\n").includes("upstream") && !logs.lines.join("\n").includes(TEST_KEY));
     assert.equal((await pool.query("select count(*)::int as n from connections")).rows[0].n, 1, "a failed start leaves no new connection");
     assert.equal((await pool.query("select status from connections where id = $1", [pending.id])).rows[0].status, "pending");
   });

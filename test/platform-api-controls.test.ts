@@ -1,6 +1,7 @@
 // Settling a send whose outcome is unknown, and the operator's global outbound stop, through the owner APIs.
 import { send, testDatabaseUrl, withApi, withEnv } from "./helpers/platform-api";
 import assert from "node:assert/strict";
+import { captureLogs } from "../lib/log";
 import { test } from "node:test";
 import type pg from "pg";
 import * as controlsRoute from "../app/api/agent/controls/outbound/route";
@@ -108,18 +109,14 @@ test("only an operator can flip the global outbound stop, and the environment st
 test("a malformed operator list makes nobody an operator", { skip }, async () => {
   await withApi(
     async (api) => {
-      const errors: string[] = [];
-      const original = console.error;
-      console.error = (...args: unknown[]) => void errors.push(args.join(" "));
-      try {
+      const logs = captureLogs();
+      await logs.run(async () => {
         const reply = await send(controlsRoute.POST, api.bob, "POST", "/api/agent/controls/outbound", { body: { disabled: true } });
         assert.deepEqual([reply.status, reply.body.code], [403, "forbidden"]);
         assert.equal(((await send(agentRoute.GET, api.bob, "GET", "/api/agent")).body as AgentView).platform.isOperator, false);
-      } finally {
-        console.error = original;
-      }
-      assert.ok(errors.some((line) => line.includes("AQD_PLATFORM_OPERATOR_PHONES is not valid")));
-      assert.ok(!errors.join("\n").includes("12025550101"), "the value is never logged");
+      });
+      assert.ok(logs.named("config.invalid").some((record) => record.variable === "AQD_PLATFORM_OPERATOR_PHONES"));
+      assert.ok(!logs.lines.join("\n").includes("12025550101"), "the value is never logged");
       assert.equal(await isOutboundDisabled(api.pool), false);
     },
     { env: { AQD_PLATFORM_OPERATOR_PHONES: "+12025550101, 5550101" } },
