@@ -2,7 +2,7 @@
 # Operate aqd-teach-agent on its VM from the operator's machine (docs/platform/DEPLOY.md, "Operating it"):
 #
 #   deploy/vm/ops.sh status                       units, deployed commit, /api/health, env names missing, platform:ops status
-#   deploy/vm/ops.sh logs [app|worker|whatsapp|tunnel|all] [--since 30m] [--trace <id>] [-f] [--short|--raw]
+#   deploy/vm/ops.sh logs [app|worker|whatsapp|tunnel|all] [--since 30m] [--trace <id>] [--level warn] [--json] [-f] [--short|--raw]
 #   deploy/vm/ops.sh ops <args...>                npm run platform:ops -- <args> on the VM (status, trace <id>, agents, ...)
 #   deploy/vm/ops.sh psql                         interactive psql on aqd_platform as aqd-teach
 #   deploy/vm/ops.sh psql [--write] -c <sql>      one statement, read-only unless --write
@@ -69,20 +69,33 @@ case $command in
     ;;
 
   logs)
-    which=all since=30m trace="" follow="" format=cat
+    which=all since=30m trace="" follow="" format=cat level="" json=""
     while [ $# -gt 0 ]; do
       case $1 in
         --since) [ $# -ge 2 ] || usage; since=$2; shift 2 ;;
         --since=*) since=${1#--since=}; shift ;;
         --trace) [ $# -ge 2 ] || usage; trace=$2; shift 2 ;;
         --trace=*) trace=${1#--trace=}; shift ;;
+        --level) [ $# -ge 2 ] || usage; level=$2; shift 2 ;;
+        --level=*) level=${1#--level=}; shift ;;
+        --json) json=1; shift ;;
         -f | --follow) follow=1; shift ;;
         --short) format=short; shift ;;
         --raw) format=raw; shift ;;
         *) unit_arg "$1" || usage; which=$1; shift ;;
       esac
     done
-    remote logs "$which" "$since" "$trace" "$follow" "$format"
+    case $level in '' | debug | info | warn | warning | error) ;; *)
+      echo "--level is debug, info, warn or error (the lowest level shown)" >&2
+      exit 2
+      ;;
+    esac
+    # Both are the VM-side reader's (platform:ops logs), which --short and --raw leave out.
+    if [ -n "$level$json" ] && [ "$format" != cat ]; then
+      echo "--level and --json read the structured lines through platform:ops logs; leave out --short and --raw" >&2
+      exit 2
+    fi
+    remote logs "$which" "$since" "$trace" "$follow" "$format" "$level" "$json"
     ;;
 
   ops)

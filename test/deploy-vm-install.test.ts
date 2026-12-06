@@ -1002,6 +1002,74 @@ test("remote-ops restart all restarts the units that are installed, and a named 
   });
 });
 
+test("remote-ops logs: the trace filter runs first, then --level and --json go to platform:ops logs, and only where it runs", () => {
+  withVm((vm) => {
+    const TRACE = "00ebf61808f8a59cd7336b5c6653ab2e";
+    const record = (severity: string, event: string, traceId: string) =>
+      JSON.stringify({ ts: "2026-12-06T10:05:08.150Z", severity, level: severity.toLowerCase(), service: "worker", event, traceId });
+    const journal = [record("INFO", "job.started", TRACE), record("WARNING", "job.failed", "ffffeeee000011112222333344445555"), "plain start-up line"];
+    writeFileSync(vm.p("journal.txt"), `${journal.join("\n")}\n`);
+    writeExecutable(vm.p("stub-bin/journalctl"), `printf '%s\\n' "$*" >> "${vm.root}/journalctl.log"\ncat "${vm.root}/journal.txt"`);
+    // The reader: what it was asked (node.log) and the lines it was given (reader-input).
+    writeExecutable(vm.p("opt/aqd-node/bin/node"), `printf 'node %s\\n' "$*" >> "${vm.root}/node.log"\ncat >> "${vm.root}/reader-input"`);
+    mkdirSync(vm.p("opt/aqd-teach-agent"), { recursive: true });
+    writeFileSync(vm.p("opt/aqd-teach-agent/package.json"), '{"scripts":{"platform:ops":"tsx scripts/platform-ops.ts"}}\n');
+    const readerCalls = () => (existsSync(vm.p("node.log")) ? readFileSync(vm.p("node.log"), "utf8").trim().split("\n").map((line) => line.replace(/^.*\/npm /, "npm ")) : []);
+    const reset = () => {
+      for (const file of ["node.log", "reader-input", "journalctl.log"]) rmSync(vm.p(file), { force: true });
+    };
+
+    const traced = vm.remoteOps("main 'logs' 'worker' '30m' '00ebf618' '' 'cat' 'warn' '1'");
+    assertOk(traced, "logs --trace --level --json");
+    assert.equal(readFileSync(vm.p("journalctl.log"), "utf8"), "--no-pager -o cat --since -30m -u aqd-platform-worker.service\n");
+    assert.deepEqual(readerCalls(), ["npm run -s platform:ops -- logs --level warn --json"]);
+    assert.equal(readFileSync(vm.p("reader-input"), "utf8"), `${journal[0]}\n`, "the reader gets only the trace's lines");
+
+    const cases: [string, string][] = [
+      ["main 'logs' 'all' '1h' '' '' 'cat'", "npm run -s platform:ops -- logs"], // as the fallback of `ops` calls it
+      ["main 'logs' 'all' '1h' '' '' 'cat' '' ''", "npm run -s platform:ops -- logs"],
+      ["main 'logs' 'all' '1h' '' '' 'cat' '' '1'", "npm run -s platform:ops -- logs --json"],
+      ["main 'logs' 'app' '1h' '' '1' 'cat' 'error' ''", "npm run -s platform:ops -- logs --level error"],
+    ];
+    for (const [line, call] of cases) {
+      reset();
+      assertOk(vm.remoteOps(line), line);
+      assert.deepEqual(readerCalls(), [call], line);
+      assert.equal(readFileSync(vm.p("reader-input"), "utf8"), `${journal.join("\n")}\n`, line);
+    }
+    // --short and --raw skip the reader, as before.
+    reset();
+    const short = vm.remoteOps("main 'logs' 'all' '1h' '' '' 'short' '' ''");
+    assertOk(short, "logs --short");
+    assert.equal(short.stdout, `${journal.join("\n")}\n`);
+    assert.deepEqual(readerCalls(), []);
+
+    const refused: [string, RegExp][] = [
+      ["main 'logs' 'all' '1h' '' '' 'cat' 'loud' ''", /--level is debug, info, warn or error/],
+      ["main 'logs' 'all' '1h' '' '' 'short' 'warn' ''", /leave out --short and --raw/],
+      ["main 'logs' 'all' '1h' '' '' 'raw' '' '1'", /leave out --short and --raw/],
+    ];
+    for (const [line, message] of refused) {
+      reset();
+      const run = vm.remoteOps(line);
+      assert.equal(run.status, 2, line);
+      assert.match(run.stderr, message, line);
+      assert.ok(!existsSync(vm.p("journalctl.log")), `${line}: journalctl did not run`);
+    }
+
+    // A release without platform:ops: plain lines still pass through; --level and --json say why they cannot.
+    writeFileSync(vm.p("opt/aqd-teach-agent/package.json"), '{"scripts":{}}\n');
+    reset();
+    const plain = vm.remoteOps("main 'logs' 'all' '1h' '' '' 'cat' '' ''");
+    assertOk(plain, "logs on a release without platform:ops");
+    assert.equal(plain.stdout, `${journal.join("\n")}\n`);
+    assert.deepEqual(readerCalls(), []);
+    const old = vm.remoteOps("main 'logs' 'all' '1h' '' '' 'cat' 'warn' ''");
+    assert.equal(old.status, 2);
+    assert.match(old.stderr, /--level and --json need platform:ops logs, which the deployed release \(legacy \(no \.deployed-source\)\) does not have/);
+  });
+});
+
 // --- the parsers, on their own -------------------------------------------------------------------------------------
 
 /** One shell function of install.sh, run on its own with the given stdin. */

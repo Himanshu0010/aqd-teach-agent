@@ -68,17 +68,23 @@ deploy/vm/ops.sh logs                              # all four units, last 30 min
 deploy/vm/ops.sh logs worker --since 2h --short    # one unit, with time and unit on each line
 deploy/vm/ops.sh logs app -f                       # follow
 deploy/vm/ops.sh logs --trace <id> --since 1d      # every unit's lines that carry the id
+deploy/vm/ops.sh logs --level warn --since 2h      # warnings and errors only; --json for one JSON object per line
 deploy/vm/ops.sh ops trace <id>                    # npm run platform:ops -- trace <id> on the VM
 deploy/vm/ops.sh ops jobs                          # (and status, agents, agent <id>) when the release has platform:ops
 deploy/vm/ops.sh psql -c "select kind, status, count(*) from jobs group by 1, 2 order by 1, 2"
 ```
 
-`ops.sh psql -c` is read-only unless `--write` comes first. Locally the same lines are in the terminals of `npm run dev` and `npm run platform:worker`; search them for the id.
+`ops.sh psql -c` is read-only unless `--write` comes first. `--level` and `--json` go to the VM-side reader (`platform:ops logs`), so not with `--short` or `--raw`. Locally the same lines are in the terminals of `npm run dev` and `npm run platform:worker`; search them for the id.
 
-Finding the id of one message:
+### Follow one message
 
-- With the operations branch deployed, every structured log line of a mail or a WhatsApp turn carries its trace id; take it from the first line that mentions the message (the ingress line for mail, the WhatsApp turn for a chat message) and run `ops.sh ops trace <id>`.
-- Without it, use the database ids. For mail: `ops.sh psql -c "select id, status, mode, review_reason, received_at from inbound_events order by received_at desc limit 5"`, then `ops.sh psql -c "select action, rule_id, reason, created_at from decisions where event_id = '<id>'"` and `ops.sh psql -c "select kind, status, attempts, last_error from jobs where ref_id = '<id>'"`, and `ops.sh logs --trace <id> --since 1d` for the worker's lines about it.
+One trace id (32 hex characters; logs and tables show the first 8) follows a mail or a WhatsApp message through every log line (`traceId`) and every row (`trace_id`). When gcloud wants a reauthentication, prefix each command with `AQD_VM_SSH_HOST=<user>@<the VM's external IP>` (from the operator's local memory, never written here).
+
+1. Get the trace id: the `x-aqd-trace-id` header on any answer from the app; or the `trace_id` columns, newest first (`ops.sh psql -c "select id, status, trace_id, received_at from inbound_events order by received_at desc limit 5"` for mail, `ops.sh psql -c "select id, channel, kind, trace_id, created_at from owner_turns order by created_at desc limit 5"` for a WhatsApp turn); or `ops.sh ops agent <agent id or owner id>`, which lists the agent's recent traces. `ops.sh ops trace` also takes a row id or a Message-ID and names the trace in its heading.
+2. `deploy/vm/ops.sh logs all --since 10m --trace <first 8 characters>`: a mail shows `mail.ingress.received`, `.verified`, `.routed`, `.stored` and `http.request`, then the worker's `job.*` and `mail.decide*`; a WhatsApp message `whatsapp.message_received` → `owner.turn_recorded` → `job.enqueued` → `job.started` → `stage.started` / `stage.finished` → `whatsapp.responded` → `whatsapp.reply_sent` → `memory.review_done` → `job.settled`. The last line shown is where it stopped (a command such as `HELP` is answered before any model, so it has no job or stage lines); `--level warn` shows only what went wrong.
+3. `deploy/vm/ops.sh ops trace <id>`: the rows it led to, as one timeline (event, decision, forward, send attempts, jobs; turn, memory, schedules, notices).
+
+On a release without `platform:ops` (before the operations branch), use the database ids instead. For mail: `ops.sh psql -c "select id, status, mode, review_reason, received_at from inbound_events order by received_at desc limit 5"`, then `ops.sh psql -c "select action, rule_id, reason, created_at from decisions where event_id = '<id>'"` and `ops.sh psql -c "select kind, status, attempts, last_error from jobs where ref_id = '<id>'"`, and `ops.sh logs --trace <id> --since 1d` for the worker's lines about it.
 
 ## Live end-to-end checks
 

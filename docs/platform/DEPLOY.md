@@ -167,18 +167,33 @@ deploy/vm/ops.sh logs                          # all four units, last 30 minutes
 deploy/vm/ops.sh logs worker --since 2h        # one unit: app, worker, whatsapp or tunnel
 deploy/vm/ops.sh logs worker -f                # follow (Ctrl-C to stop)
 deploy/vm/ops.sh logs --trace <id> --since 1d  # only lines with that id, from every unit
+deploy/vm/ops.sh logs --level warn --since 2h  # warnings and errors only (debug, info, warn or error: the lowest shown)
+deploy/vm/ops.sh logs worker --json | jq .     # one JSON object per line
 deploy/vm/ops.sh logs --short                  # with time and unit on each line
 deploy/vm/ops.sh ops trace <id>                # npm run platform:ops -- trace <id> on the VM
 deploy/vm/ops.sh install-log                   # the last deploy's or rollback's output
 ```
 
 - The worker writes one JSON line per event (`{"ts":…,"level":…,"event":…}` with ids such as `attemptId`, never mail content) and a `health queued=… oldest_queued_age=… unknown_effects=… failed_jobs_24h=… in_flight=…` line every minute, with `ALERT:` when something is over target.
-- When the deployed release has `npm run platform:ops` (the operations branch: `AQD_LOG_FORMAT=json` structured logs, `AQD_OPS_TOKEN`, `GET /api/ops/*`), `ops.sh logs` pipes the plain lines through `platform:ops logs` to make them readable (`--raw` skips that), `ops.sh status` adds `platform:ops status`, and `ops.sh ops <args>` runs it (`status`, `trace <id>`, `agents`, `agent <id>`, `jobs`, `logs …`). A release without it gets a note and the closest answer from systemd and the logs (`ops trace <id>` becomes a seven-day search of every unit's log for the id).
+- When the deployed release has `npm run platform:ops` (the operations branch: `AQD_LOG_FORMAT=json` structured logs, `AQD_OPS_TOKEN`, `GET /api/ops/*`), `ops.sh logs` pipes the plain lines through `platform:ops logs` to make them readable (`--raw` skips that), `ops.sh status` adds `platform:ops status`, and `ops.sh ops <args>` runs it (`status`, `trace <id>`, `agents`, `agent <id>`, `jobs`, `logs …`). A release without it gets a note and the closest answer from systemd and the logs (`ops trace <id>` becomes a seven-day search of every unit's log for the id). `--level` and `--json` are that reader's, so they need it, and they do not combine with `--short` or `--raw`; `--trace` keeps the lines that carry the id before the reader sees them.
 - The app, the worker and the bot run with `NODE_OPTIONS=--disable-warning=ExperimentalWarning` (their units): Node 22 otherwise prints "SQLite is an experimental feature" at every start. Only that class of warning is silenced; a deprecation or any other warning still reaches the journal. `NODE_OPTIONS` in the env file would replace it (`install.sh` warns about one there).
 - The database, read-only unless asked: `deploy/vm/ops.sh psql -c "select kind, status, count(*) from jobs group by 1, 2 order by 1, 2"`; `ops.sh psql` alone opens a terminal; `--write` before `-c` allows a change.
 - The measurements (decision latency, review rate, sends, model failures and cost, alerts): `deploy/vm/ops.sh report --days 7` runs `npm run platform:report` on the VM.
 
 Locally the same lines are the output of `npm run dev` and `npm run platform:worker`.
+
+### Follow one message
+
+A mail or a WhatsApp message keeps one trace id (32 hex characters; the pretty lines and the tables show the first 8) from the moment it arrives: on every log line it causes (`traceId`) and on every row it leads to (`trace_id`). When gcloud wants a reauthentication, put `AQD_VM_SSH_HOST=<user>@<the VM's external IP>` in front of each command ("Reaching the VM").
+
+1. **Get the trace id**, from whichever is at hand:
+   - an answer from the app: every request's answer names its trace in the `x-aqd-trace-id` header (`curl -si`, or the browser's network panel for a dashboard call);
+   - the `trace_id` columns, newest first: `deploy/vm/ops.sh psql -c "select id, status, trace_id, received_at from inbound_events order by received_at desc limit 5"` for mail, `deploy/vm/ops.sh psql -c "select id, channel, kind, trace_id, created_at from owner_turns order by created_at desc limit 5"` for a WhatsApp or dashboard turn (`jobs`, `decisions`, `outbox_effects`, `owner_notices` and the other tables of migration 007 have it too);
+   - `deploy/vm/ops.sh ops agent <agent id or owner id>`: the agent's recent traces, one line each, `!` marking a failure.
+
+   `ops.sh ops trace` also takes a row id, a Message-ID or a job reference, and names the trace in its heading.
+2. **Its log lines**, from every unit: `deploy/vm/ops.sh logs all --since 10m --trace <first 8 characters>` (`--since` must reach back to the message). A mail shows the app's `mail.ingress.received`, `mail.ingress.verified`, `mail.ingress.routed`, `mail.ingress.stored` and `http.request`, then the worker's `job.*` and `mail.decide*` lines; a WhatsApp message `whatsapp.message_received`, `owner.turn_recorded`, `job.enqueued`, `job.started`, `stage.started` and `stage.finished`, `whatsapp.responded`, `whatsapp.reply_sent`, `memory.review_done` and `job.settled`. Add `--level warn` to see only what went wrong, `--json` for `jq`.
+3. **Its rows**, as one timeline: `deploy/vm/ops.sh ops trace <id>` (the whole id or its first 8 or more characters).
 
 ## Secrets
 

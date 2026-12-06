@@ -345,7 +345,31 @@ test("ops.sh quotes every argument for the VM's shell exactly once", () => {
   assert.match(argv, /^compute ssh aqd-teach-agent --zone=asia-south1-a --project=suomotu --quiet --command=sudo sh -s$/m);
   assert.equal(mainCall(sent), "[ops]\n[trace]\n[it's $(touch x) `id` \"q\"]\n");
   const logs = runOps(["logs", "worker", "--since", "2h", "--trace", "tr-1", "-f"]);
-  assert.equal(mainCall(logs.sent), "[logs]\n[worker]\n[2h]\n[tr-1]\n[1]\n[cat]\n");
+  assert.equal(mainCall(logs.sent), "[logs]\n[worker]\n[2h]\n[tr-1]\n[1]\n[cat]\n[]\n[]\n");
+});
+
+test("ops.sh logs hands --level and --json to the VM-side reader, and refuses them where that reader does not run", () => {
+  // The live runbook's call ("Follow one message" in DEPLOY.md), with a level and JSON out.
+  const traced = runOps(["logs", "all", "--since", "10m", "--trace", "00ebf618", "--level", "warn", "--json"]);
+  assert.equal(traced.status, 0, traced.stderr);
+  assert.equal(mainCall(traced.sent), "[logs]\n[all]\n[10m]\n[00ebf618]\n[]\n[cat]\n[warn]\n[1]\n");
+  assert.equal(mainCall(runOps(["logs", "worker", "--level=error", "-f"]).sent), "[logs]\n[worker]\n[30m]\n[]\n[1]\n[cat]\n[error]\n[]\n");
+  assert.equal(mainCall(runOps(["logs", "--json"]).sent), "[logs]\n[all]\n[30m]\n[]\n[]\n[cat]\n[]\n[1]\n");
+  assert.equal(mainCall(runOps(["logs", "app", "--level", "warning"]).sent), "[logs]\n[app]\n[30m]\n[]\n[]\n[cat]\n[warning]\n[]\n");
+  const refused: [string[], RegExp][] = [
+    [["logs", "--level", "loud"], /--level is debug, info, warn or error/],
+    [["logs", "--level", "warn;id"], /--level is debug, info, warn or error/],
+    [["logs", "--json", "--short"], /leave out --short and --raw/],
+    [["logs", "--raw", "--level", "info"], /leave out --short and --raw/],
+    [["logs", "--level"], /ops\.sh logs/],
+  ];
+  for (const [args, message] of refused) {
+    const run = runOps(args);
+    assert.equal(run.status, 2, args.join(" "));
+    assert.match(run.stderr, message, args.join(" "));
+    assert.equal(run.argv, "", `${args.join(" ")}: nothing reaches the VM`);
+    assert.equal(run.sent, "");
+  }
 });
 
 test("ops.sh set-env sends the value on stdin only, never in an argument", () => {
@@ -671,7 +695,17 @@ test("the ops skill and the deploy guide name no phone number, address or token"
     assert.doesNotMatch(text, /\b[\w.+-]+@[\w-]+(?:\.[\w-]+)*\.[A-Za-z]{2,}\b/, `${file}: an email address`);
     assert.doesNotMatch(text, /\b(sk-ant-|sk-|ste-|ck_)[A-Za-z0-9_-]{8,}/, `${file}: an API key`);
     assert.doesNotMatch(text, /TUNNEL_TOKEN=[A-Za-z0-9+/=_-]{20,}/, `${file}: a tunnel token`);
+    // The VM's address goes in AQD_VM_SSH_HOST from the operator's memory; only loopback is written down.
+    for (const [ip] of text.matchAll(/\b\d{1,3}(?:\.\d{1,3}){3}\b/g)) assert.equal(ip, "127.0.0.1", `${file}: an IP address`);
   }
   const skill = read(".claude/skills/aqd-platform-ops/SKILL.md");
   assert.match(skill, /^---\nname: aqd-platform-ops\ndescription: .+\n---\n/);
+  // "Follow one message": where the trace id comes from, then its log lines and its rows.
+  for (const file of [".claude/skills/aqd-platform-ops/SKILL.md", "docs/platform/DEPLOY.md"]) {
+    const section = /^### Follow one message\n([\s\S]*?)(?=^##)/m.exec(read(file))?.[1];
+    assert.ok(section, `${file}: a "Follow one message" section`);
+    for (const step of ["x-aqd-trace-id", "trace_id", "ops.sh ops agent", "ops.sh logs all --since 10m --trace", "ops.sh ops trace <id>", "AQD_VM_SSH_HOST=<user>@<the VM's external IP>"]) {
+      assert.ok(section.includes(step), `${file}: "Follow one message" names ${step}`);
+    }
+  }
 });
