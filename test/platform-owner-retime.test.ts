@@ -6,10 +6,10 @@ import { test } from "node:test";
 import type pg from "pg";
 import type { PersonalAgent } from "../lib/platform/agents";
 import { forgetEverything } from "../lib/platform/owner/forget";
-import { clearProfileField, setProfileField, updateProfileFromDashboard } from "../lib/platform/owner/profile";
+import { clearProfileField, setProfileField, updateOwnerSettings, updateProfileFromDashboard } from "../lib/platform/owner/profile";
 import { retimeSchedules } from "../lib/platform/owner/retime";
 import { ensureDefaultSchedules, listSchedules } from "../lib/platform/owner/schedules";
-import { localMinutes, localParts, zoneFor } from "../lib/platform/owner/time";
+import { isWeekend, localMinutes, localParts, zoneFor } from "../lib/platform/owner/time";
 import { recordOwnerTurn } from "../lib/platform/owner/turns";
 import { testDatabaseUrl, withTestSchema } from "./helpers/platform-db";
 import { newAgent } from "./helpers/platform-fixtures";
@@ -112,6 +112,59 @@ test("a zone set by a memory review, cleared, or given as the same zone again re
     const settled = await digest();
     await updateProfileFromDashboard(pool, agent.id, { role: "CFO" });
     assert.deepEqual(await digest(), settled);
+  });
+});
+
+test("changing the weekend moves the weekdays schedules and the weekly review off the days that are now the weekend, and only then", { skip }, async () => {
+  await withTestSchema(async (pool) => {
+    const zone = "Asia/Dubai";
+    const agent = await runningAgent(pool, zone);
+    const bystander = await runningAgent(pool, zone);
+    const next = async (id: string, kind: string) => (await pool.query<{ next_run_at: Date; updated_at: Date }>("select next_run_at, updated_at from agent_schedules where agent_id = $1 and kind = $2", [id, kind])).rows[0]!;
+    const KEYS = ["sun", "mon", "tue", "wed", "thu", "fri", "sat"] as const;
+    const before = { digest: await next(agent.id, "daily_digest"), reminder: await next(agent.id, "review_reminder"), weekly: await next(agent.id, "weekly_review") };
+    const bystanderBefore = await next(bystander.id, "daily_digest");
+
+    // The owner makes the day their digest and reminder were due on, and the weekly review's day, their weekend (the clock does not decide
+    // which day that is: it is read from the stored times).
+    const dayOf = (at: Date) => KEYS[localParts(at, zone).weekday]!;
+    const weekend = [...new Set([dayOf(before.digest.next_run_at), dayOf(before.reminder.next_run_at), dayOf(before.weekly.next_run_at)])];
+    await updateOwnerSettings(pool, agent.id, { weekend });
+    const after = { digest: await next(agent.id, "daily_digest"), reminder: await next(agent.id, "review_reminder"), weekly: await next(agent.id, "weekly_review") };
+    for (const kind of ["digest", "reminder", "weekly"] as const) {
+      const at = after[kind].next_run_at;
+      assert.ok(!isWeekend(at, zone, weekend), `${kind} is not on a weekend day any more`);
+      assert.ok(at.getTime() > Date.now(), `${kind} is still ahead`);
+      assert.notEqual(at.getTime(), before[kind].next_run_at.getTime(), `${kind} moved`);
+    }
+    assert.equal(wall(after.digest.next_run_at, zone), "09:00");
+    assert.equal(wall(after.reminder.next_run_at, zone), "14:00");
+    assert.equal(wall(after.weekly.next_run_at, zone), "09:30");
+    // Another owner's schedules never move.
+    assert.equal((await next(bystander.id, "daily_digest")).next_run_at.getTime(), bystanderBefore.next_run_at.getTime());
+
+    // Nothing else about the settings moves a schedule, and neither does the same weekend written again or in another order.
+    const settled = await next(agent.id, "daily_digest");
+    await updateOwnerSettings(pool, agent.id, { dailyCap: 3, quietStart: 22 * 60 });
+    await updateOwnerSettings(pool, agent.id, { weekend: [...weekend].reverse() });
+    assert.deepEqual(await next(agent.id, "daily_digest"), settled);
+    // A weekend that leaves the next day alone moves nothing either.
+    const free = KEYS.find((key) => !weekend.includes(key) && key !== dayOf(settled.next_run_at))!;
+    await updateOwnerSettings(pool, agent.id, { weekend: [...weekend, free] });
+    assert.deepEqual((await next(agent.id, "daily_digest")).next_run_at, settled.next_run_at, "a day that was not next does not move the next one");
+  });
+});
+
+test("the weekend and the re-timing are one transaction: when a schedule cannot be moved, the weekend stays as it was", { skip }, async () => {
+  await withTestSchema(async (pool) => {
+    const agent = await runningAgent(pool, "Asia/Dubai");
+    const before = (await pool.query("select weekend from owner_settings where agent_id = $1", [agent.id])).rows;
+    const digest = (await pool.query<{ next_run_at: Date }>("select next_run_at from agent_schedules where agent_id = $1 and kind = 'daily_digest'", [agent.id])).rows[0]!.next_run_at;
+    const KEYS = ["sun", "mon", "tue", "wed", "thu", "fri", "sat"] as const;
+    await pool.query("create function refuse_schedule_update() returns trigger language plpgsql as $$ begin raise exception 'no schedule updates' using errcode = 'P0001'; end $$");
+    await pool.query("create trigger refuse_schedule_update before update on agent_schedules for each row execute function refuse_schedule_update()");
+    await assert.rejects(updateOwnerSettings(pool, agent.id, { weekend: [KEYS[localParts(digest, "Asia/Dubai").weekday]!] }), /no schedule updates/);
+    assert.deepEqual((await pool.query("select weekend from owner_settings where agent_id = $1", [agent.id])).rows, before);
   });
 });
 

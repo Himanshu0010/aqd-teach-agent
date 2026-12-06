@@ -370,6 +370,7 @@ export async function updateOwnerSettings(db: Queryable, agentId: string, patch:
       }
     }
     const weekend = next.weekend === undefined ? null : [...new Set(next.weekend)].sort((a, b) => WEEKDAYS.indexOf(a) - WEEKDAYS.indexOf(b));
+    const before = weekend === null ? null : (await getOwnerSettings(tx, agentId)).weekend;
     const { rows } = await tx.query<SettingsRow>(
       `update owner_settings set
          notify_channel = coalesce($2, notify_channel), quiet_start = coalesce($3, quiet_start), quiet_end = coalesce($4, quiet_end),
@@ -377,6 +378,13 @@ export async function updateOwnerSettings(db: Queryable, agentId: string, patch:
        where agent_id = $1 returning ${SETTINGS_COLUMNS}`,
       [agentId, next.notifyChannel ?? null, next.quietStart ?? null, next.quietEnd ?? null, weekend, next.dailyCap ?? null],
     );
-    return toSettings(rows[0]!);
+    const settings = toSettings(rows[0]!);
+    // The weekdays schedules and the weekly review were worked out under the weekend the owner had. A stored next time stays on the old
+    // weekend's working days until it has fired once (the sweep works the next one out from the weekend it finds then), so a digest would
+    // still arrive on a day just marked as weekend. Move them now, in this transaction, as a change of zone does.
+    if (before !== null && before.join() !== settings.weekend.join()) {
+      await retimeSchedules(tx, { agentId, zone: await ownerZone(tx, agentId), weekend: settings.weekend });
+    }
+    return settings;
   });
 }
