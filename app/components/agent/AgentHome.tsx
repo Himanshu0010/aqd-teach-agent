@@ -9,6 +9,7 @@ import MemoryTab from "./MemoryTab";
 import PlatformNotice from "./PlatformNotice";
 import SkillsTab from "./SkillsTab";
 import SubagentsTab from "./SubagentsTab";
+import TodayCard from "./TodayCard";
 import YouTab from "./YouTab";
 import { attentionActivityFilters, type ActivityFilters, type Attention } from "./format";
 import type { Catalog } from "./useAgentCatalog";
@@ -87,6 +88,9 @@ export default function AgentHome({
       </div>
 
       <AgentSummary catalog={catalog} browserSkills={procedures?.length} onAttention={attention} onReload={onReloadCatalog} />
+
+      {/* Today (PR C): the day so far, and the last seven days, from the deterministic digest. Only once there is an email skill to report on. */}
+      {ready && emailSkills.length > 0 && <TodayCard onOpenSkill={(id) => onSelect(`email:${id}`)} />}
 
       <AgentTabs tabs={tabs} selected={tab} onChange={setTab} idPrefix="agent" label="Your agent" />
       <div className={styles.tabPanel} role="tabpanel" id="agent-panel" aria-labelledby={`agent-tab-${tab}`} tabIndex={-1}>

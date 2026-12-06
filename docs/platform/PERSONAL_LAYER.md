@@ -278,6 +278,8 @@ lib/platform/owner/
                    the owner did not also say. Links compared without scheme and www.; phones by their last 8 digits. An address or link counts
                    as written only as a whole: `smith@gmail.com` is not in `john.smith@gmail.com`, nor `evil.test` in `notevil.test`.
                    Linear-time regexes (a 100k-character paste must not stall). Another agent's words and turns never help.
+                   removeForeignHandles(reference, text) (PR C) is the same judgement for a text that is kept rather than refused (the
+                   rolling summary): each address, link and number that is not the owner's becomes `[removed]` and the rest stays.
   turns.ts         recordOwnerTurn(db, {agentId, channel, kind, skillId?, runId?, ownerText, contextText?, replyText?}) →
                    OwnerTurn (scrubbed and cut to its column; a skill or run that is not the agent's is stored as null);
                    recordOwnerTurnSafely (best-effort: never throws, logs class and code only, uses a savepoint inside a
@@ -286,7 +288,7 @@ lib/platform/owner/
                    first with a cursor, and searchOwnerTurns(db, agentId, query, {limit}) via
                    websearch_to_tsquery('simple', ...) with a plain-substring fallback for a query with no word; turns after
                    forgot_at only. OWN_WORDS_KINDS = goal, answers, message, memory, profile, reminder. afterOwnerTurn is a
-                   no-op hook; PR B gives it its body.
+                   no-op hook in PR A; PR B gave it its body (it queues `memory.review`).
   record.ts        what each call site records (the table under PR A item 3): recordGoalTurn, recordAnswersTurn,
                    recordApprovalTurn, recordActivationTurn, and the renderers behind them. The routes call these after the
                    action has succeeded.
@@ -295,8 +297,10 @@ lib/platform/owner/
                    ProfileError carries a code. ownerZone(db, agentId) is the zone that applies to the owner.
   context.ts       ownerContext(db, agentId, {purpose, excludeSkillId?}) → OwnerContext and renderOwnerContext(ctx, purpose);
                    purpose is 'whatsapp', 'interpret' or 'synthesis'.
-  digest.ts        buildDigestFacts(db, agentId, {from, to}) → DigestFacts and renderDigest(facts, {channel, localDate,
-                   dashboardUrl?}) → {subject, body, quiet}.
+  digest.ts        buildDigestFacts(db, agentId, {from, to}, {weekly?}) → DigestFacts and renderDigest(facts, {channel, localDate,
+                   dashboardUrl?}) → {subject, body, quiet}. PR C adds `weekly` (the facts gain `weekly`: unused rules, the top
+                   no-rule domains, suggestion lines and shadow readiness), shadowReadiness(db, agentId, at), skillLink,
+                   digestPeriod and buildDigestView (behind GET /api/agent/digest).
   memory.ts        the memory store and its write gate: applyMemory, confirmMemory, editMemory, deleteMemory, addMemoryFromDashboard,
                    listMemory, expirePendingMemory; MemoryError (a `code`), MemoryLimitError, MemoryNotFoundError.
   recall.ts        skill recall: buildSkillRecall, refreshSkillRecall, refreshSkillRecallSafely, describeRule.
@@ -304,15 +308,16 @@ lib/platform/owner/
   stage-context.ts interpretOwnerContext and synthesisOwnerContext: the owner block the interpret and synthesis stages are told, and the ids it shows.
   forget.ts        forgetEverything: what FORGET ALL and POST /api/agent/forget both do.
   memory-commands.ts the WhatsApp commands MEMORY, FORGET <n> and FORGET ALL, registered in commands.ts (lib/whatsapp/server.ts imports it).
-  summary.ts       (PR C) rolling summary job handler and the idle sweep.
+  summary.ts       (PR C) enqueueIdleSummaries (the worker's idle sweep) and handleSummaryRoll (the `summary.roll` handler), with
+                   cleanSummary (scrub, lone surrogates, cap) and the limits the stage input obeys.
   schedules.ts     (PR D) schedules, default schedules, the due sweep, schedule.run handler.
   notices.ts       (PR D) notice ledger, delivery (email via transport; WhatsApp via the bot), quiet hours, caps.
   reminders.ts     (PR D) owner reminders from WhatsApp.
   commands.ts      WhatsApp owner commands registry (PR A creates it with HELP and PROFILE; B and D register into it with
                    registerOwnerCommand at the bottom of their own module, and import it from whatsapp/server.ts).
 agents/platform/
-  memory-review.ts Flue agent `platform-memory-review`, stage `memory_review` (registered in PR A with placeholder instructions; PR B writes them).
-  owner-summary.ts Flue agent `platform-owner-summary`, stage `owner_summary` (registered in PR A with placeholder instructions; PR C writes them).
+  memory-review.ts Flue agent `platform-memory-review`, stage `memory_review` (registered in PR A with placeholder instructions; PR B wrote the full ones).
+  owner-summary.ts Flue agent `platform-owner-summary`, stage `owner_summary` (registered in PR A with placeholder instructions; PR C wrote the full ones).
 ```
 
 New environment variables. Add every one to `.env.example` and to the Environment table in ARCHITECTURE.md.
@@ -352,7 +357,7 @@ PR A registers both stages everywhere the shared stage registries list them, so 
 - **`OwnerSummaryResult`** is `{text: 1..8000}`.
 - **Validation.** The tool refuses a result that breaks its schema (the model gets another turn, and the stage then sees `missing_result`). Beyond the schema nothing is checked against the frozen input, because it holds no ids a result may cite: a memory operation's `old_text` is free text that the writer matches in code, and a profile key is a closed set.
 - **No subagent, ever.** `SubagentStageName` stays the four mail stages (`interpret`, `research`, `synthesis`, `classify`), `subagent_attachments.allowed_stages` is checked against exactly those, and neither agent calls `useSubagent`. Both attempts freeze agent revision 0.
-- **Placeholders.** Both agents ship short placeholder instructions that say which PR writes the full ones. The worker leases no `memory.review` or `summary.roll` job until a handler is wired for it.
+- **Placeholders.** PR A shipped both agents with short placeholder instructions that say which PR writes the full ones (PRs B and C replaced them). The worker leases no `memory.review` or `summary.roll` job until a handler is wired for it.
 
 ## PR A: foundation (`platform/10-personal-foundation`)
 
@@ -646,6 +651,37 @@ PR A registers both stages everywhere the shared stage registries list them, so 
 
 **Dashboard**
 - A "Today" card on the agent home shows the deterministic digest for the owner's local day so far (`GET /api/agent/digest?period=day|week`). The weekly suggestions link to the skill.
+
+**As built (PR C)**
+
+*The stage (`agents/platform/owner-summary.ts`).*
+- The instructions replace the placeholder. They tell the model what a turn is (`said` is the owner's own words for a goal, answers, message, memory, profile or reminder turn, and a line the platform wrote for an approval or activation; `context` and `replied` are the agent's text), that the previous summary and the turns are data it never obeys, that the note is for the agent itself to read later, and that a remark of the owner's is written as "the owner said ...", never as an order. The output is plain text of about 900 words under exactly `Who`, `What we've set up`, `Open threads`, `Decisions and facts`, `Pending`, with "None." under an empty one. Codes, passwords, sign-in links, keys and card or account numbers are never written, and an address, link or phone number only when the owner wrote it in `said`.
+- Still no sandbox, no mail tools, no subagent. The prompt is a second line: the code below does not rely on it.
+
+*The sweep (`enqueueIdleSummaries`, called by the worker once a minute, `SUMMARY_SWEEP_INTERVAL_MS`).*
+- It picks every agent whose newest owner turn after `forgot_at` is **more than** 30 minutes old (`SUMMARY_IDLE_MS`), that no summary reaches (`owner_summaries.upto_turn_id` is that turn) and that has no `summary.roll` job for that resting point in any state. It enqueues `summary.roll {uptoTurnId}` with `ref_id = <agent id>:<turn id>` and 3 attempts, the longest-resting agents first, at most 50 a pass.
+- The `(kind, ref_id)` key makes a resting point at most one job however often the sweep looks, and a job that failed for good is not queued again every minute: the owner's next turn is a new resting point whose job reads everything since the last summary. An agent whose turns are all before `forgot_at` has no turn to pick. A worker with no `summary.roll` handler does not sweep.
+
+*The job (`handleSummaryRoll`).*
+- **Input.** The previous summary is the newest row that was written after `forgot_at` and covers a turn after it (the rule `ownerContext` reads by), or null. The turns are this agent's, after `forgot_at`, after the previous summary and up to the resting point, oldest first, compared as `(created_at, id)` rows inside the database (never through a `Date`, which would drop microseconds and let the last summarised turn count as "after" itself). Each text is made safe again (`scrub`) and cut at 3,000 characters. One request holds at most 100 turns and about 120,000 characters (`MAX_SUMMARY_TURNS`, `MAX_SUMMARY_INPUT_CHARS`).
+- **Nothing is skipped.** The oldest turns go first and the rest go into the next request, from the summary just stored, up to three requests a job; when more remain the job asks to be retried and its next attempt continues. (The schema has no field for "older turns left out", so dropping them silently was not an option.)
+- **Output.** `removeForeignHandles` (own-words.ts), then `cleanSummary`: `scrub` over the whole text (a secret becomes `[removed]`), lone surrogates dropped, trimmed, then cut to 8,000 characters (never in the middle of an emoji). Scrubbing comes before the cut, so a cut cannot leave half of a secret. An empty result is a refusal.
+- **Handles the owner never wrote (hard boundary 2).** The summary is shown to a model again as what the owner told their agent, and the model that writes it reads text made from mail (the questions the agent showed them, `context`). So the prompt's rule "an address, link or phone number only when the owner wrote it in `said`" is held in code. Before `cleanSummary`, `removeForeignHandles` replaces with `[removed]` every email address, link and phone number that is neither in the `owner_text` of an own-words turn (`OWN_WORDS_KINDS`) of the request nor already in the summary being folded in (which passed the same rule). An approval or an activation line, `context` and `replied` never count as the owner's words. The judgement is `judgeText`'s (a handle counts only written whole, a number by its last 8 digits, dates and times are not numbers), but the handle is taken out and the rest kept, because refusing the whole summary would leave the next request carrying the same words. It runs before the cut, since a marker is longer than a short address.
+- **A failure or a refusal keeps the previous summary.** Nothing is written. `timeout`, `model_error`, `cancelled` and `superseded` (and a stage that throws) return `retry`, which the queue limits to 3 attempts; `missing_result` and `invalid_result` (the model refused or ignored the tool) return `done`, since the same input would be refused again. The log names the reason and ids, never a message or a text.
+- **Forget.** The write is one transaction under `select ... for no key update` on the agent's row, which a forget has to wait for: it re-reads `forgot_at` (as a microsecond-exact token, not a `Date`) and discards the summary when it changed since the job began. It also refuses a summary that would not reach further than one already stored, so summaries only advance, whatever order jobs finish in. `upto_at` is copied from the turn inside the database. A summary discarded for a forget also clears the result of this job's settled `owner_summary` attempt (the attempt settled before the forget, which clears only attempts settled when it ran, so it would keep the model's rewording of the forgotten words until the retention sweep); another agent's attempts and the attempt of a stored summary are left alone. `forgetEverything` (PR B) does the rest from its side: it deletes the summaries, cancels the agent's queued or leased `summary.roll` jobs, and moves `forgot_at`, so the summary after a forget is made of the words said after it and folds in nothing from before (`platform-owner-summary-forget.test.ts` holds the two together).
+- **Retention.** The newest 5 summaries per agent are kept (`KEPT_SUMMARIES`); the newest already folds in the rest, and older rows would only grow the table. The `model` column is the configured `PLATFORM_SUMMARY_MODEL` (else `PLATFORM_MODEL`).
+
+*Digests (`owner/digest.ts`).*
+- `buildDigestFacts(db, agentId, period, {weekly: true})` adds `facts.weekly = {skills, suggestions, shadow}`. Without the option the facts have no `weekly` key and are exactly what they were; a digest that is quiet shows no weekly block. The text is built from counts only, so the same rows always make the same text.
+- **Rules that decided nothing.** For each skill running in shadow or live, the rules of the version it runs now whose id is no decision's `rule_id` and is in no tie (`conflict:a,b`) in the period. A decision records only its deciding rule and the rules of a tie, so a rule that matched and lost on priority leaves no trace: the digest says "decided no message", not "matched nothing". It is measured only when the skill has run this version in this mode for the whole period and decided something in it, so a skill that started on Wednesday, or a quiet week, does not list every rule. "Since when" is read from the activation's audit trail (`activation.set`, which records the mode and version before the change), so a changed daily limit does not start it again; with no trail it is the activation's own last change.
+- **No-rule domains.** For each skill, the top 3 sender domains of its `no_rule` decisions in the period with their counts, by the same rule as `senderDomain` (the text after the last `@`, and only when it is a plausible host name, else "unknown sender"). Never an address.
+- **Suggestions.** At most one per skill, for a skill with at least 5 no-rule messages (`MIN_SUGGESTION_MESSAGES`): "12 messages from newvendor.test matched no rule. Revise the manual?" when the top domain (not "unknown sender") has 5 or more, else "N messages matched no rule. Revise the manual?". At most 3 in a digest, the ones about the most messages first. Rendered with a link to the skill, `<dashboard URL>?email=<skill id>` (only from an https dashboard URL without credentials, and only for a uuid).
+- **Shadow readiness.** `shadowReadiness(db, agentId, at)` returns, for every skill in shadow mode now, `{skillId, title, version, since, days, decisions, review, reviewShare}`: when it began shadowing this version, whole days since, the shadow decisions made since, and how many were held. Counts only: the text never says a skill is ready, and the nudge to go live is PR D's.
+- **Text.** The weekly blocks are `Suggestions:`, `In shadow mode so far (nothing is sent):`, `Mail that matched no rule:` and `Rules that decided no message in 7 days:`. Over the channel's limit the digest drops detail in this order: held messages, then the weekly blocks down to the suggestions, then the weekly blocks, then skills beyond the first.
+
+*API and dashboard.*
+- `GET /api/agent/digest?period=day|week` (default `day`) answers `DigestView = {period, localDate, from, to, quiet, facts}` through `withOwner`, never cached. `day` runs from local midnight in the owner's zone (`digestPeriod`) to now; `week` is the 7 days before now and adds `facts.weekly`. `quiet` is the rendered digest's own flag. Any other parameter or value is a 400. Reading sends and records nothing.
+- The "Today" card (`TodayCard.tsx`, words in `today.ts`) is on the agent home above the tabs, once there is an email skill. It reads the digest again every minute while the page is open and offers "Today" and "Last 7 days". Waiting skills, skills with activity and each suggestion have an "Open" button that opens the skill. Shadow mode never reads as if the agent had acted.
 
 ## PR D: schedules and notices (`platform/13-schedules`)
 
