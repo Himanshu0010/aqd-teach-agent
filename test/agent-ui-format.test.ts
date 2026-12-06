@@ -597,16 +597,16 @@ test("held mail and live reviews are counted for the owner and each opens Activi
   assert.deepEqual(items.map((item) => [item.key, item.target]), [["review", "activity"], ["held", "activity"]]);
   assert.match(items[0]!.text, /^1 live message flagged for you to review this week$/);
   assert.match(items[1]!.text, /^3 messages kept without a decision this week/);
-  assert.deepEqual(attentionActivityFilters("review"), { mode: "live", action: "review" });
-  assert.deepEqual(attentionActivityFilters("held"), { status: HELD_STATUS_VALUE });
-  assert.equal(activityQuery({ skill: "", mode: "", status: "", ...attentionActivityFilters("review") }), "mode=live&action=review&limit=50");
+  assert.deepEqual(attentionActivityFilters("review"), { kind: "decision", mode: "live", action: "review" });
+  assert.deepEqual(attentionActivityFilters("held"), { kind: "held" });
+  assert.equal(activityQuery({ skill: "", mode: "", status: "", ...attentionActivityFilters("review") }), "mode=live&action=review&kind=decision&limit=50");
   assert.equal(activityQuery({ skill: "", mode: "", status: "", ...attentionActivityFilters("held") }), "kind=held&limit=50");
   assert.deepEqual(parseStatusFilter(HELD_STATUS_VALUE), { kind: "held" });
   assert.ok(HELD_TEXT.arrived_while_paused.includes("does not process it") && HELD_TEXT.message_id_reused);
 });
 
 test("the sends-to-check attention opens Activity on sends of unknown outcome, and the other items open it unfiltered", () => {
-  assert.deepEqual(attentionActivityFilters("effects"), { status: "effect:unknown" });
+  assert.deepEqual(attentionActivityFilters("effects"), { kind: "decision", status: "effect:unknown" });
   assert.equal(attentionActivityFilters("awaiting"), undefined);
   assert.equal(activityQuery({ skill: "", mode: "", status: "", ...attentionActivityFilters("effects") }), "status=unknown&kind=decision&limit=50");
 });

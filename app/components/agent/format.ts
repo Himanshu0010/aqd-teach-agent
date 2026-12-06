@@ -30,6 +30,7 @@ import type {
   KnownDestination,
   OwnerSettingsView,
   ProfileFieldView,
+  ResearchItem,
   ResearchSourceView,
   ResearchView,
   SkillStage,
@@ -877,8 +878,24 @@ export function attentionItems(counts: { awaitingOwner: number; unknownEffects: 
 // ---------------------------------------------------------------------------------------------------------------
 // Activity
 
-/** What the owner narrowed Activity to. `action` is a decision's outcome (forward, review or skip); empty means any. */
-export type ActivityFilters = { skill: string; mode: string; status: string; action?: string };
+/**
+ * What the owner narrowed Activity to. `action` is a decision's outcome (forward, review or skip); `kind` is the kind of row
+ * (`decision`, `held` or `research`); empty means any.
+ */
+export type ActivityFilters = { skill: string; mode: string; status: string; action?: string; kind?: string };
+
+export type ActivityKindFilter = "" | "decision" | "held" | "research";
+
+/** The kinds of row Activity lists, for its "Show" choice. Statuses are offered only once a kind that has them is chosen. */
+export const ACTIVITY_KIND_CHOICES: readonly { value: ActivityKindFilter; label: string }[] = [
+  { value: "", label: "Everything" },
+  { value: "decision", label: "Decisions on mail" },
+  { value: "held", label: "Mail kept without a decision" },
+  { value: "research", label: "Research" },
+];
+
+/** The Status value of a research run whose manual was approved (lib/platform/activity.ts `RUN_APPROVED_STATUS`). */
+const RUN_APPROVED = "approved";
 
 /** The Status option for mail kept without a decision. It is a kind of item, not a status of one. */
 export const HELD_STATUS_VALUE = "held";
@@ -892,6 +909,53 @@ const RUN_PREFIX = "run:";
 export const effectStatusValue = (status: EffectStatus): string => `${EFFECT_PREFIX}${status}`;
 export const runStatusValue = (status: ResearchStatus): string => `${RUN_PREFIX}${status}`;
 
+/**
+ * The Status choices for a kind of row: the send statuses for decisions, the run statuses (and approved) for research, and
+ * none for held mail (it has no status) or for everything at once, where a status of one kind would say nothing of the rest.
+ */
+export function activityStatusChoices(kind: string): { value: string; label: string }[] {
+  if (kind === "decision") return EFFECT_STATUSES.map((status) => ({ value: effectStatusValue(status), label: EFFECT_TEXT[status] }));
+  if (kind === "research") {
+    return [
+      ...RESEARCH_STATUSES.map((status) => ({ value: runStatusValue(status), label: RESEARCH_TEXT[status] })),
+      { value: `${RUN_PREFIX}${RUN_APPROVED}`, label: "Approved as a version" },
+    ];
+  }
+  return [];
+}
+
+/** The kind of row the filters narrow to: the one chosen, or the one a status value implies. */
+export function activityKindOf(filters: Pick<ActivityFilters, "status" | "kind">): ActivityKindFilter {
+  const kind = filters.kind || parseStatusFilter(filters.status).kind || "";
+  return kind === "decision" || kind === "held" || kind === "research" ? kind : "";
+}
+
+/**
+ * The filters with another kind of row chosen. What does not apply to that kind is cleared: a status of another kind, the
+ * outcome (decisions only), and the mode (research runs have none).
+ */
+export function withActivityKind(filters: ActivityFilters, kind: ActivityKindFilter): ActivityFilters {
+  const statusKind = parseStatusFilter(filters.status).kind;
+  return {
+    ...filters,
+    kind,
+    status: statusKind !== undefined && statusKind === kind && activityStatusChoices(kind).some((choice) => choice.value === filters.status) ? filters.status : "",
+    action: kind === "" || kind === "decision" ? filters.action : "",
+    mode: kind === "research" ? "" : filters.mode,
+  };
+}
+
+/** The headline and chip tone of a research row: a run whose manual was approved says so, not "Ready for review". */
+export function researchActivityText(item: Pick<ResearchItem, "status" | "approvedVersion">): { title: string; tone: Tone } {
+  if (item.approvedVersion !== null) return { title: `Research: approved as version ${item.approvedVersion}`, tone: "ok" };
+  return { title: `Research: ${RESEARCH_TEXT[item.status]}`, tone: item.status === "failed" ? "bad" : "muted" };
+}
+
+/** Filters as the tab starts with them: a kind is always explicit, and the old held "status" becomes the held kind. */
+export function normalizeActivityFilters(filters: ActivityFilters): ActivityFilters {
+  return withActivityKind(filters, activityKindOf(filters));
+}
+
 /** A Status value as the route's `status` and `kind`. A bare status (no prefix) means either kind. */
 export function parseStatusFilter(value: string): { status?: string; kind?: "decision" | "research" | "held" } {
   if (value === "") return {};
@@ -903,9 +967,9 @@ export function parseStatusFilter(value: string): { status?: string; kind?: "dec
 
 /** The activity filters an attention item opens the Activity tab with: the sends to check are the effects of unknown outcome. */
 export function attentionActivityFilters(key: Attention["key"]): Partial<ActivityFilters> | undefined {
-  if (key === "effects") return { status: effectStatusValue("unknown") };
-  if (key === "review") return { mode: "live", action: "review" };
-  if (key === "held") return { status: HELD_STATUS_VALUE };
+  if (key === "effects") return { kind: "decision", status: effectStatusValue("unknown") };
+  if (key === "review") return { kind: "decision", mode: "live", action: "review" };
+  if (key === "held") return { kind: "held" };
   return undefined;
 }
 
@@ -915,9 +979,10 @@ export function activityQuery(filters: ActivityFilters, before?: string | null, 
   if (filters.skill !== "") params.set("skill", filters.skill);
   if (filters.mode !== "") params.set("mode", filters.mode);
   if (filters.action) params.set("action", filters.action);
-  const { status, kind } = parseStatusFilter(filters.status);
-  if (status !== undefined) params.set("status", status);
-  if (kind !== undefined) params.set("kind", kind);
+  const parsed = parseStatusFilter(filters.status);
+  const kind = filters.kind || parsed.kind;
+  if (parsed.status !== undefined) params.set("status", parsed.status);
+  if (kind) params.set("kind", kind);
   if (before) params.set("before", before);
   params.set("limit", String(limit));
   return params.toString();

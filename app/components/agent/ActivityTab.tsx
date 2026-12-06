@@ -5,23 +5,22 @@ import ActivityRow from "./ActivityRow";
 import { useAgentRequest } from "./api-context";
 import { errorMessage, isAbort } from "./client";
 import {
+  ACTIVITY_KIND_CHOICES,
+  activityKindOf,
   activityQuery,
-  effectStatusValue,
-  HELD_STATUS_VALUE,
-  EFFECT_STATUSES,
-  EFFECT_TEXT,
+  activityStatusChoices,
   MODE_TEXT,
-  RESEARCH_STATUSES,
-  RESEARCH_TEXT,
-  runStatusValue,
   ACTIVATION_MODES,
+  normalizeActivityFilters,
+  withActivityKind,
   type ActivityFilters,
+  type ActivityKindFilter,
 } from "./format";
 import type { EffectStatus } from "@/lib/platform/contracts";
 import type { ActivityResponse } from "@/lib/platform/views";
 import styles from "./agent.module.css";
 
-const NO_FILTERS: ActivityFilters = { skill: "", mode: "", status: "", action: "" };
+const NO_FILTERS: ActivityFilters = { skill: "", mode: "", status: "", action: "", kind: "" };
 
 /**
  * What the agent did, newest first, with filters. Unknown sends can be settled here, and settling one tells the home
@@ -37,7 +36,7 @@ export default function ActivityTab({
   onChanged: () => void;
 }) {
   const api = useAgentRequest();
-  const [filters, setFilters] = useState<ActivityFilters>({ ...NO_FILTERS, ...initialFilters });
+  const [filters, setFilters] = useState<ActivityFilters>(() => normalizeActivityFilters({ ...NO_FILTERS, ...initialFilters }));
   const [data, setData] = useState<ActivityResponse>();
   const [loading, setLoading] = useState(true);
   const [loadingMore, setLoadingMore] = useState(false);
@@ -96,7 +95,10 @@ export default function ActivityTab({
   );
 
   const change = (key: keyof ActivityFilters) => (value: string) => setFilters((current) => ({ ...current, [key]: value }));
-  const filtered = filters.skill !== "" || filters.mode !== "" || filters.status !== "" || (filters.action ?? "") !== "";
+  const filtered = filters.skill !== "" || filters.mode !== "" || filters.status !== "" || (filters.action ?? "") !== "" || (filters.kind ?? "") !== "";
+  // Each kind of row has its own statuses (a send's, a research run's); held mail and everything at once have none to offer.
+  const kind = activityKindOf(filters);
+  const statusChoices = activityStatusChoices(kind);
 
   return (
     <section className={styles.panel} aria-label="Activity">
@@ -109,15 +111,21 @@ export default function ActivityTab({
           </select>
         </div>
         <div className={styles.fieldGroup}>
+          <label htmlFor="activity-kind">Show</label>
+          <select id="activity-kind" className="input" value={kind} onChange={(event) => setFilters((current) => withActivityKind(current, event.target.value as ActivityKindFilter))}>
+            {ACTIVITY_KIND_CHOICES.map((choice) => <option key={choice.value} value={choice.value}>{choice.label}</option>)}
+          </select>
+        </div>
+        <div className={styles.fieldGroup}>
           <label htmlFor="activity-mode">Mode</label>
-          <select id="activity-mode" className="input" value={filters.mode} onChange={(event) => change("mode")(event.target.value)}>
+          <select id="activity-mode" className="input" value={filters.mode} disabled={kind === "research"} onChange={(event) => change("mode")(event.target.value)}>
             <option value="">Any mode</option>
             {ACTIVATION_MODES.map((mode) => <option key={mode} value={mode}>{MODE_TEXT[mode]}</option>)}
           </select>
         </div>
         <div className={styles.fieldGroup}>
           <label htmlFor="activity-action">Outcome</label>
-          <select id="activity-action" className="input" value={filters.action ?? ""} onChange={(event) => change("action")(event.target.value)}>
+          <select id="activity-action" className="input" value={filters.action ?? ""} disabled={kind === "research" || kind === "held"} onChange={(event) => change("action")(event.target.value)}>
             <option value="">Any outcome</option>
             <option value="forward">Forwarded</option>
             <option value="review">Flagged for review</option>
@@ -126,15 +134,16 @@ export default function ActivityTab({
         </div>
         <div className={styles.fieldGroup}>
           <label htmlFor="activity-status">Status</label>
-          <select id="activity-status" className="input" value={filters.status} onChange={(event) => change("status")(event.target.value)}>
+          <select
+            id="activity-status"
+            className="input"
+            value={filters.status}
+            disabled={statusChoices.length === 0}
+            title={statusChoices.length === 0 ? "Choose decisions on mail or research to filter by status" : undefined}
+            onChange={(event) => change("status")(event.target.value)}
+          >
             <option value="">Any status</option>
-            <option value={HELD_STATUS_VALUE}>Kept without a decision</option>
-            <optgroup label="Sending">
-              {EFFECT_STATUSES.map((status) => <option key={status} value={effectStatusValue(status)}>{EFFECT_TEXT[status]}</option>)}
-            </optgroup>
-            <optgroup label="Research">
-              {RESEARCH_STATUSES.map((status) => <option key={status} value={runStatusValue(status)}>{RESEARCH_TEXT[status]}</option>)}
-            </optgroup>
+            {statusChoices.map((choice) => <option key={choice.value} value={choice.value}>{choice.label}</option>)}
           </select>
         </div>
         {filtered && <button className="btn secondary compact" onClick={() => setFilters(NO_FILTERS)}>Clear filters</button>}

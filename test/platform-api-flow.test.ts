@@ -245,6 +245,7 @@ test("the owner APIs carry a skill from a description to a live, auditable skill
     assert.equal(items.filter((item) => item.kind === "decision").length, 2);
     const research = items.find((item) => item.kind === "research");
     assert.ok(research && research.kind === "research" && research.status === "ready_for_review" && research.revision === 2);
+    assert.equal(research.approvedVersion, 1, "the run version 1 was approved from says so");
     const decision = items.find((item) => item.kind === "decision" && item.action === "review");
     assert.ok(decision && decision.kind === "decision");
     assert.deepEqual([decision.from.address, decision.subject, decision.reason, decision.versionNumber, decision.mode, decision.skillTitle], ["accounts@vendor.example.com", "Updated bank details", "matched:bank-change", 1, "shadow", "Invoice triage"]);
@@ -259,10 +260,11 @@ test("the owner APIs carry a skill from a description to a live, auditable skill
     assert.equal(rest.body.next, null);
     assert.equal((await send(activityRoute.GET, alice, "GET", `/api/agent/activity?skill=${skillId}&mode=shadow`)).body.items.length, 2);
     assert.equal((await send(activityRoute.GET, alice, "GET", "/api/agent/activity?mode=live")).body.items.length, 0);
-    assert.equal((await send(activityRoute.GET, alice, "GET", "/api/agent/activity?status=ready_for_review")).body.items.length, 1);
+    assert.equal((await send(activityRoute.GET, alice, "GET", "/api/agent/activity?status=approved&kind=research")).body.items.length, 1);
+    assert.equal((await send(activityRoute.GET, alice, "GET", "/api/agent/activity?status=ready_for_review")).body.items.length, 0, "an approved run is no longer waiting for review");
     assert.equal((await send(activityRoute.GET, alice, "GET", "/api/agent/activity?kind=decision")).body.items.length, 2);
     assert.deepEqual((await send(activityRoute.GET, alice, "GET", "/api/agent/activity?kind=research")).body.items.map((item: { kind: string }) => item.kind), ["research"]);
-    assert.equal((await send(activityRoute.GET, alice, "GET", "/api/agent/activity?status=ready_for_review&kind=decision")).body.items.length, 0);
+    assert.equal((await send(activityRoute.GET, alice, "GET", "/api/agent/activity?status=approved&kind=decision")).body.items.length, 0);
     assert.equal((await send(activityRoute.GET, alice, "GET", "/api/agent/activity?kind=")).body.items.length, 3, "an empty kind is ignored");
     assert.equal((await send(activityRoute.GET, alice, "GET", "/api/agent/activity?kind=send")).status, 400);
     assert.equal((await send(activityRoute.GET, alice, "GET", "/api/agent/activity?skill=&mode=&status=&before=")).body.items.length, 3, "empty filters are ignored");

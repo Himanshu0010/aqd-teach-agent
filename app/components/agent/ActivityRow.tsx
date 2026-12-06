@@ -9,8 +9,8 @@ import {
   effectChip,
   formatDateTime,
   HELD_TEXT,
-  RESEARCH_TEXT,
   relativeTime,
+  researchActivityText,
   ruleName,
 } from "./format";
 import { useAction } from "./hooks";
@@ -28,15 +28,16 @@ export default function ActivityRow({ item, onEffect }: { item: ActivityItem; on
   );
 
   if (item.kind === "research") {
+    const research = researchActivityText(item);
     return (
       <li className={styles.activityRow}>
         <div className={styles.activityMain}>
-          <strong>Research: {RESEARCH_TEXT[item.status]}</strong>
+          <strong>{research.title}</strong>
           <span className={styles.activityLine}>{item.skillTitle} · revision {item.revision}</span>
           {item.error && <span className={styles.activityLine}>{item.error}</span>}
         </div>
         <div className={styles.activityAside}>
-          <StatusChip chip={{ label: "Research", tone: item.status === "failed" ? "bad" : "muted" }} />
+          <StatusChip chip={{ label: "Research", tone: research.tone }} />
           {time}
         </div>
       </li>
