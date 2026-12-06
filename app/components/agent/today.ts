@@ -6,6 +6,8 @@
 // on WhatsApp or email is made of. In shadow mode it never reads as if the agent had acted: it says what it would have done.
 import type { DecisionAction } from "@/lib/platform/contracts";
 import type { DigestPeriod, DigestSkill, DigestView, WeeklyFacts } from "@/lib/platform/owner/digest";
+// The one runtime import: a pure module with no imports of its own, so the card says what the digest says.
+import { heldHeading } from "@/lib/platform/owner/held-heading";
 import { activationChip, describeReason, plural, ruleName, type Chip } from "./format";
 
 export const DIGEST_PERIODS: readonly { value: DigestPeriod; label: string }[] = [
@@ -68,7 +70,7 @@ export function skillDigest(skill: DigestSkill): SkillDigest {
     title: skill.title,
     chip: activationChip(skill.mode === null ? null : { mode: skill.mode }),
     lines,
-    heldHeading: skill.live.review > 0 ? `Held for you (${skill.reviewCount})` : `Would have been held for you (${skill.reviewCount})`,
+    heldHeading: heldHeading({ live: skill.live.review, shadow: skill.shadow.review }),
     held: skill.review.map((item, index) => ({
       key: `${item.at}:${index}`,
       text: `"${item.subject}" from ${item.senderDomain}, ${item.local}: ${describeReason(item.reason)}${item.mode === "live" ? "" : " (shadow)"}`,

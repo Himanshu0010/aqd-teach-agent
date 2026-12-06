@@ -16,6 +16,7 @@ import * as v from "valibot";
 import { describeReason, ruleName } from "../../../app/components/agent/format";
 import { isUuid, KebabId, type ActivationMode, type DecisionAction } from "../contracts";
 import type { Queryable } from "../db";
+import { heldHeading } from "./held-heading";
 import { cutText, scrub } from "./refusals";
 import { formatLocalBrief, formatLocalDate, localParts, wallTimeToInstant } from "./time";
 import { ownerZone } from "./profile";
@@ -508,8 +509,8 @@ function skillLines(skill: DigestSkill, maxItems: number): string[] {
   if (sent + failed + unknown > 0) lines.push(`Forwards: ${sent} sent, ${failed} failed, ${unknown} outcome unknown.`);
   if (skill.noRule > 0) lines.push(`${skill.noRule} matched no rule.`);
   if (maxItems > 0 && skill.review.length > 0) {
-    const live = skill.live.review > 0;
-    lines.push(live ? `Held for you (${skill.reviewCount}):` : `Would have been held for you (${skill.reviewCount}):`);
+    // What is held for the owner is the live holds; the shadow ones are what shadow mode would have held (a period can have both).
+    lines.push(`${heldHeading({ live: skill.live.review, shadow: skill.shadow.review })}:`);
     for (const item of skill.review.slice(0, maxItems)) {
       lines.push(`- "${item.subject}" from ${item.senderDomain}, ${item.local}: ${describeReason(item.reason)}${item.mode === "live" ? "" : " (shadow)"}`);
     }

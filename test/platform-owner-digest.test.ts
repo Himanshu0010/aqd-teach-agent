@@ -16,6 +16,7 @@ import {
   type DigestFacts,
   type DigestSkill,
 } from "../lib/platform/owner/digest";
+import { heldHeading } from "../lib/platform/owner/held-heading";
 import { setProfileField } from "../lib/platform/owner/profile";
 import { transitionAuthoring } from "../lib/platform/skills";
 import { testDatabaseUrl, withTestSchema } from "./helpers/platform-db";
@@ -283,6 +284,24 @@ test("a shadow skill never reads as if it had acted: it says what it would have 
   assert.ok(body.includes("(shadow)"));
   for (const wrong of ["Live:", "Forwards:", "were forwarded", "Held for you"]) assert.ok(!body.includes(wrong), wrong);
   assert.ok(!body.includes("Open your dashboard") && !body.includes("http"), "no link when none was given");
+});
+
+test("a period with live and shadow holds says how many are held for the owner and how many shadow mode would have held, never the sum as held", () => {
+  // The skill went live on Tuesday: four messages it would have held while in shadow, and one it held for real.
+  const mixed = skillFacts({
+    mode: "live", live: { forward: 3, review: 1, skip: 0 }, shadow: { forward: 0, review: 4, skip: 0 }, total: 8, noRule: 0, effects: { sent: 3, failed: 0, unknown: 0 }, reviewCount: 5,
+    review: [
+      { at: "2026-11-10T10:05:00.000Z", local: "Tue 14:05", mode: "live", subject: "Held for real", senderDomain: "vendor.test", reason: "no_rule" },
+      ...[1, 2, 3, 4].map((n) => ({ at: `2026-11-09T10:0${n}:00.000Z`, local: "Mon 14:0" + n, mode: "shadow" as const, subject: `Shadow ${n}`, senderDomain: "vendor.test", reason: "no_rule" })),
+    ],
+  });
+  const { body } = renderDigest(factsOf({ skills: [mixed] }), options);
+  assert.ok(body.includes("Held for you (1), and shadow mode would have held 4 more:"), body);
+  assert.ok(!body.includes("Held for you (5)") && !body.includes("(5):"), "five messages are not waiting for the owner");
+  assert.equal(body.split("\n").filter((line) => line.endsWith("(shadow)")).length, 4, "the four that were never held are tagged");
+  // The pure cases keep their words.
+  assert.equal(heldHeading({ live: 3, shadow: 0 }), "Held for you (3)");
+  assert.equal(heldHeading({ live: 0, shadow: 2 }), "Would have been held for you (2)");
 });
 
 test("a digest is quiet when nothing happened and nothing waits on the owner, and not when either is so", () => {
