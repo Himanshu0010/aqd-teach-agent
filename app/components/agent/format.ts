@@ -59,7 +59,8 @@ const AUTHORING_CHIP: Record<AuthoringState, Chip> = {
  * The status chip of an email skill in a list. The five authoring states say where the skill is; a skill whose goal is
  * still being read, that is waiting for its examples, or whose research failed or was cancelled, says so instead (the
  * authoring state is `researching` for all of a run's working steps). With the newest run (`research`, on the skill's own
- * page), a manual being rewritten from the owner's answers says that rather than "Researching". Browser skills get none.
+ * page), a manual being rewritten from the owner's answers says that rather than "Researching", and a rewrite that failed
+ * says that rather than "Research failed". Browser skills get none.
  */
 export function skillStatusChip(item: {
   authoringState: AuthoringState | null;
@@ -68,6 +69,7 @@ export function skillStatusChip(item: {
 }): Chip | null {
   if (item.authoringState === null) return null;
   if (item.stage === "researching" && rewritingManual(item.research)) return { label: "Rewriting the manual", tone: "info" };
+  if (item.stage === "failed" && manualRewriteFailed(item.research)) return { label: "Rewriting the manual failed", tone: "bad" };
   switch (item.stage) {
     case "interpreting":
       return { label: "Reading your description", tone: "info" };
@@ -90,9 +92,24 @@ export function rewritingManual(research: Partial<Pick<ResearchView, "status" | 
   return research?.status === "synthesizing" && (research.revision ?? 0) > 1;
 }
 
+/**
+ * The newest run failed after the owner sent answers: a later revision only comes from answers (or destinations), and what
+ * runs after them is writing the manual, so the research and the questions were done and the manual is what failed.
+ */
+export function manualRewriteFailed(research: Partial<Pick<ResearchView, "status" | "revision">> | null | undefined): boolean {
+  return research?.status === "failed" && (research.revision ?? 0) > 1;
+}
+
 /** The line under a skill page's title: where the skill is, with a manual being rewritten from answers said as such. */
 export function stageText(stage: SkillStage, research: Pick<ResearchView, "status" | "revision"> | null | undefined): string {
-  return stage === "researching" && rewritingManual(research) ? "Rewriting the manual with your answers" : STAGE_TEXT[stage];
+  if (stage === "researching" && rewritingManual(research)) return "Rewriting the manual with your answers";
+  if (stage === "failed" && manualRewriteFailed(research)) return "Rewriting the manual with your answers failed";
+  return STAGE_TEXT[stage];
+}
+
+/** The first words of the page's notice about a failed run: the research, or the manual rewritten after the owner's answers. */
+export function runFailedText(research: Partial<Pick<ResearchView, "status" | "revision">> | null | undefined): string {
+  return manualRewriteFailed(research) ? "The manual was not rewritten with your answers" : "The research did not finish";
 }
 
 /** The page's button that stops the newest run, named for what the run is doing now, since research is only one step of it. */
@@ -413,8 +430,12 @@ export function coverageItems(coverage: CoverageInput): { key: string; label: st
   return COVERAGE_TEXT.map(([key, label, hint]) => ({ key, label, hint, value: coverage[key] }));
 }
 
-/** Where a failed run stopped: reading the goal (0 = goal), choosing examples (1), or studying them (2). */
-function failedStepIndex(research: Pick<ResearchView, "brief" | "source"> | null): number {
+/**
+ * Where a failed run stopped: reading the goal (0 = goal), choosing examples (1), studying them (2), or rewriting the manual
+ * from the owner's answers (4 = manual, `manualRewriteFailed`), when the research and the questions were already behind it.
+ */
+function failedStepIndex(research: (Pick<ResearchView, "brief" | "source"> & Partial<Pick<ResearchView, "status" | "revision">>) | null): number {
+  if (manualRewriteFailed(research)) return STEP_ORDER.indexOf("manual");
   return research?.source ? 2 : research?.brief ? 1 : 0;
 }
 
@@ -447,7 +468,8 @@ const OPERATING: readonly SkillStage[] = ["ready_to_start", "shadow", "live", "p
  * `available`; once one is, the feed step is done and the run step is the current one.
  *
  * While the newest run rewrites the manual from the owner's answers (`rewritingManual`), the research and the questions are
- * done and the manual is the current step, though the stage is `researching` again.
+ * done and the manual is the current step, though the stage is `researching` again. When that rewrite fails
+ * (`manualRewriteFailed`), the manual is the step that failed, with the research and the questions done.
  *
  * A new research run on a skill that already has an approved version moves the stage back to the research steps, but the
  * approved version keeps running. Its feed and run steps stay reachable then (`hasVersion`, `activated`), so the owner can

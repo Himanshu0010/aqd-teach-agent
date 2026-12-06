@@ -9,11 +9,13 @@ import {
   canSubmitAnswers,
   capturedMessageText,
   importResultText,
+  manualRewriteFailed,
   missingDestinations,
   missingDestinationsText,
   notifyChannelChoices,
   notifyEmailNote,
   rewritingManual,
+  runFailedText,
   skillStatusChip,
   skillSteps,
   stageText,
@@ -105,6 +107,32 @@ test("after answers are sent, the questions stay done and the manual is the step
   assert.equal(stageText("researching", rewriting), "Rewriting the manual with your answers");
   assert.equal(stageText("researching", { status: "researching", revision: 1 }), STAGE_TEXT.researching);
   assert.deepEqual(skillStatusChip({ authoringState: "researching", stage: "researching", research: rewriting }), { label: "Rewriting the manual", tone: "info" });
+});
+
+test("when rewriting the manual after answers fails, the manual is the step that failed and the research and questions stay done", () => {
+  // Review D8: a rewrite that failed (stageFailed keeps revision 2) fell back to "Research failed", with Questions and Manual
+  // "not reached yet", although the owner had answered and only writing the manual failed.
+  const brief = { objective: "x" } as NonNullable<Parameters<typeof skillSteps>[0]["research"]>["brief"];
+  const source = { kind: "import" } as NonNullable<Parameters<typeof skillSteps>[0]["research"]>["source"];
+  const failedRewrite = { brief, source, status: "failed" as const, revision: 2 };
+  assert.equal(manualRewriteFailed(failedRewrite), true);
+  assert.equal(manualRewriteFailed({ status: "failed", revision: 1 }), false, "the first manual is part of the research");
+  assert.equal(manualRewriteFailed({ status: "synthesizing", revision: 2 }), false, "still being written");
+  assert.equal(manualRewriteFailed(null), false);
+  const states = skillSteps({ stage: "failed", research: failedRewrite, feeds: 0 }).map((step) => `${step.id}:${step.state}`);
+  assert.deepEqual(states, ["goal:done", "examples:done", "research:done", "questions:done", "manual:failed", "feed:upcoming", "run:upcoming"]);
+  assert.equal(stageText("failed", failedRewrite), "Rewriting the manual with your answers failed");
+  assert.deepEqual(skillStatusChip({ authoringState: "researching", stage: "failed", research: failedRewrite }), { label: "Rewriting the manual failed", tone: "bad" });
+  assert.equal(runFailedText(failedRewrite), "The manual was not rewritten with your answers");
+  // A run that failed before any answers is still a research failure, where it stopped.
+  const firstPass = { brief, source, status: "failed" as const, revision: 1 };
+  assert.equal(skillSteps({ stage: "failed", research: firstPass, feeds: 0 }).find((step) => step.state === "failed")?.id, "research");
+  assert.equal(stageText("failed", firstPass), STAGE_TEXT.failed);
+  assert.deepEqual(skillStatusChip({ authoringState: "researching", stage: "failed", research: firstPass }), { label: "Research failed", tone: "bad" });
+  assert.equal(runFailedText(firstPass), "The research did not finish");
+  // A rerun on a skill that already runs keeps the running skill's steps reachable after a failed rewrite too.
+  const rerun = skillSteps({ stage: "failed", research: failedRewrite, feeds: 1, hasVersion: true, activated: true }).map((step) => step.state).join(",");
+  assert.equal(rerun, "done,done,done,done,failed,done,done");
 });
 
 // ---------------------------------------------------------------------------------------------------------------
