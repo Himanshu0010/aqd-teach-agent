@@ -492,7 +492,7 @@ PR A registers both stages everywhere the shared stage registries list them, so 
 
    As built:
    - `PATCH` takes `{fields?: {key: string | null}, settings?: {notifyChannel?, quietStart?, quietEnd?, weekend?, dailyCap?}}`, strict, with at least one value; a string sets a profile value and null clears it. Fields and settings are applied in one transaction, so a refused setting leaves the profile as it was. The answer is the whole `ProfileView` (`lib/platform/views.ts`): the fields with their source and time, the per-key limits, the settings, and the zone in use (`zoneIsDefault` says whether it is the deployment's default).
-   - `GET /api/agent/turns` also takes `kind`. The default page is 30 turns and the largest 100. `next` is the cursor of the last turn when the page is full. A cursor this log did not hand out, or an unknown parameter, is a 400.
+   - `GET /api/agent/turns` also takes `kind`. The default page is 30 turns and the largest 100. `next` is the cursor of the last turn when the page is full. A cursor this log did not hand out (one whose shape is right but whose time is not a real moment, `2026-02-30T...` or year 0, included: `isCursorTimestamp`), a `q` with a NUL character (which PostgreSQL cannot hold in text), or an unknown parameter, is a 400. The notices list refuses a cursor the same way. As a net, `errorResponse` answers a database data exception (SQLSTATE class 22) as a 400 and still logs its class and code.
    - A turn in the response says `ownWords`: false for an approval or an activation, which the system wrote.
 10. **Dashboard: a "You" tab.**
     - The profile fields form, each with where its value came from;

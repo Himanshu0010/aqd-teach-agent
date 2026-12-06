@@ -364,3 +364,17 @@ export function whenProblem(when: Date, now: Date, bounds: { minMs: number; maxM
   if (ahead > bounds.maxMs) return "too_far";
   return null;
 }
+
+/**
+ * Whether the time of a paging cursor (`2026-11-10T10:00:00.123456Z`: what `to_char(created_at at time zone 'UTC', ...)` writes) is a
+ * real moment that PostgreSQL will take back: not month 13, not 30 February, not hour 25, not year 0. A cursor is checked by its shape
+ * first, and a hand-made one can have the shape and still fail in the `::timestamptz` cast, which is a 500 and not the 400 it deserves.
+ */
+export function isCursorTimestamp(text: string): boolean {
+  const match = /^(\d{4})-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{6}Z$/.exec(text);
+  if (match === null || Number(match[1]) < 1) return false;
+  const seconds = text.slice(0, 19);
+  const parsed = new Date(`${seconds}.000Z`);
+  // A date that JavaScript normalises (30 February becomes 2 March) is not the date that was written.
+  return !Number.isNaN(parsed.getTime()) && parsed.toISOString().startsWith(seconds);
+}

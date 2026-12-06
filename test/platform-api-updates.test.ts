@@ -238,6 +238,11 @@ test("the notices are the owner's own, newest first, with where they went hidden
     assert.deepEqual(second.items.map((item) => item.body), ["Oldest"]);
     assert.equal(second.next, null);
     for (const query of ["before=nope", "limit=0", "limit=101", "limit=x", "unknown=1"]) assert.equal((await getNotices(api, query)).status, 400, query);
+    // The right shape with a date that does not exist is refused here, not by the database's cast (which answered 500).
+    const uuid = "11111111-1111-4111-8111-111111111111";
+    for (const time of ["9999-99-99T99:99:99.000000Z", "2026-02-30T00:00:00.000000Z", "0000-01-01T00:00:00.000000Z", "2026-13-01T00:00:00.000000Z"]) {
+      assert.equal((await getNotices(api, `before=${encodeURIComponent(`${time}|${uuid}`)}`)).status, 400, time);
+    }
     assert.deepEqual(((await getNotices(api, "", "bob")).body as NoticesResponse).items.map((item) => item.body), ["Bob's secret digest"]);
   });
 });

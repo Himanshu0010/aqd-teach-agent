@@ -202,6 +202,21 @@ test("the log refuses what it did not hand out, and bounds its page", { skip }, 
   });
 });
 
+test("a search with a NUL character, and a cursor with the right shape and a date that does not exist, are a 400 and not a 500", { skip }, async () => {
+  await withApi(async (api) => {
+    const uuid = "11111111-1111-4111-8111-111111111111";
+    const impossible = ["9999-99-99T99:99:99.000000Z", "2026-02-30T00:00:00.000000Z", "0000-01-01T00:00:00.000000Z", "2026-13-01T00:00:00.000000Z", "2026-11-10T25:00:00.000000Z", "2026-11-10T10:61:00.000000Z"];
+    for (const query of ["q=%00", "q=a%00b", "kind=goal&q=%00", ...impossible.map((time) => `before=${encodeURIComponent(`${time}|${uuid}`)}`)]) {
+      const reply = await getTurns(api, query);
+      assert.equal(reply.status, 400, query);
+      assert.equal(reply.body.code, "invalid_request", query);
+    }
+    // A cursor this log really handed out, and a search with other control characters, still work.
+    assert.equal((await getTurns(api, `before=${encodeURIComponent(`2026-11-10T10:00:00.123456Z|${uuid}`)}`)).status, 200);
+    assert.equal((await getTurns(api, "q=a%01b")).status, 200);
+  });
+});
+
 test("the log marks which turns are the owner's own words and which the system wrote, and skips what came before a forget", { skip }, async () => {
   await withApi(async (api) => {
     const alice = await api.agentOf(api.alice);

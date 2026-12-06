@@ -30,7 +30,7 @@ import { MAX_ERROR_LENGTH, deadline, describeError, type MailTransport, type Sen
 import { findUserById } from "../../auth";
 import { getOwnerSettings, ownerZone } from "./profile";
 import { cutText } from "./refusals";
-import { afterQuietHours, isQuiet, localParts, wallTimeToInstant } from "./time";
+import { afterQuietHours, isCursorTimestamp, isQuiet, localParts, wallTimeToInstant } from "./time";
 
 export type NoticeKind = "daily_digest" | "weekly_review" | "review_reminder" | "shadow_check" | "reminder" | "email_code";
 /** The kinds that come from a schedule: they respect quiet hours and the daily cap. */
@@ -270,15 +270,20 @@ export async function getOwnerNotice(db: Queryable, agentId: string, noticeId: s
 
 const CURSOR_FORMAT = `'YYYY-MM-DD"T"HH24:MI:SS.US"Z"'`;
 const CURSOR = /^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{6}Z)\|([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/;
+/** The parts of a cursor this module handed out (its time and its notice id), or null for anything else: a time that is not a real one fails in the query's cast. */
+const cursorOf = (value: string): RegExpExecArray | null => {
+  const match = CURSOR.exec(value);
+  return match !== null && isCursorTimestamp(match[1]!) ? match : null;
+};
 /** True for a cursor this module handed out, so a route can refuse anything else before it reaches a query. */
-export const isNoticeCursor = (value: string): boolean => CURSOR.test(value);
+export const isNoticeCursor = (value: string): boolean => cursorOf(value) !== null;
 
 export type ListedNotice = OwnerNotice & { cursor: string };
 
 /** The agent's notices, newest first, with a cursor for the next page. Another agent's are never in it. */
 export async function listOwnerNotices(db: Queryable, agentId: string, options: { limit: number; before?: string }): Promise<ListedNotice[]> {
   const limit = Math.min(Math.max(Math.trunc(options.limit), 1), 100);
-  const cursor = options.before === undefined ? null : CURSOR.exec(options.before);
+  const cursor = options.before === undefined ? null : cursorOf(options.before);
   if (options.before !== undefined && cursor === null) throw new RangeError("The cursor is not one this list handed out.");
   const { rows } = await db.query<NoticeRow & { cursor: string }>(
     `select ${COLUMNS}, to_char(created_at at time zone 'UTC', ${CURSOR_FORMAT}) || '|' || id::text as cursor

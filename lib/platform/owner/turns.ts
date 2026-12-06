@@ -15,6 +15,7 @@ import { isUuid, type OwnerChannel, type OwnerTurnKind } from "../contracts";
 import type { Queryable } from "../db";
 import { enqueueJob } from "../jobs";
 import { cutText, scrub } from "./refusals";
+import { isCursorTimestamp } from "./time";
 
 /** The kinds whose `owner_text` is the owner's own words: what they wrote, chose or said. Approvals and activations are rendered by the system. */
 export const OWN_WORDS_KINDS: readonly OwnerTurnKind[] = ["goal", "answers", "message", "memory", "profile", "reminder"];
@@ -80,8 +81,13 @@ type TurnRow = {
 
 const CURSOR_FORMAT = `'YYYY-MM-DD"T"HH24:MI:SS.US"Z"'`;
 const CURSOR = /^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{6}Z)\|([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/;
+/** The parts of a cursor this module handed out (its time and its turn id), or null for anything else: a time that is not a real one fails in the query's cast. */
+const cursorOf = (value: string): RegExpExecArray | null => {
+  const match = CURSOR.exec(value);
+  return match !== null && isCursorTimestamp(match[1]!) ? match : null;
+};
 /** True for a cursor this module handed out, so the route can refuse anything else before it reaches a query. */
-export const isTurnCursor = (value: string): boolean => CURSOR.test(value);
+export const isTurnCursor = (value: string): boolean => cursorOf(value) !== null;
 
 const COLUMNS = `t.id, t.agent_id, t.channel, t.kind, t.skill_id, s.title as skill_title, t.run_id, t.owner_text, t.context_text, t.reply_text, t.created_at,
   to_char(t.created_at at time zone 'UTC', ${CURSOR_FORMAT}) || '|' || t.id::text as cursor`;
@@ -266,7 +272,7 @@ const escapeLike = (text: string) => text.replace(/[\\%_]/g, (character) => `\\$
  */
 export async function listOwnerTurns(db: Queryable, agentId: string, options: ListTurnsOptions): Promise<OwnerTurn[]> {
   const limit = Math.min(Math.max(Math.trunc(options.limit), 1), MAX_LIMIT);
-  const cursor = options.before === undefined ? null : CURSOR.exec(options.before);
+  const cursor = options.before === undefined ? null : cursorOf(options.before);
   if (options.before !== undefined && cursor === null) throw new RangeError("The cursor is not one this log handed out.");
   const query = options.query?.trim().slice(0, MAX_QUERY) || null;
   const { rows } = await db.query<TurnRow>(

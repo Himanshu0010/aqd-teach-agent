@@ -11,6 +11,7 @@ import {
   formatLocalBrief,
   formatLocalDate,
   formatMinutes,
+  isCursorTimestamp,
   isIanaZone,
   isQuiet,
   isWeekend,
@@ -348,4 +349,11 @@ test("bounds say a moment is past, too soon, too far, or fine", () => {
   assert.equal(whenProblem(parseWhen("in 3m", { now: NOW, zone: DUBAI })!, NOW, bounds), "too_soon");
   assert.equal(whenProblem(parseWhen("in 400d", { now: NOW, zone: DUBAI })!, NOW, bounds), "too_far");
   assert.equal(whenProblem(parseWhen("tomorrow 9am", { now: NOW, zone: DUBAI })!, NOW, bounds), null);
+});
+
+test("the time of a paging cursor must be a real moment, not only have the shape of one", () => {
+  for (const ok of ["2026-11-10T10:00:00.123456Z", "2024-02-29T23:59:59.999999Z", "0001-01-01T00:00:00.000000Z", "9999-12-31T23:59:59.000001Z"]) assert.equal(isCursorTimestamp(ok), true, ok);
+  for (const bad of ["9999-99-99T99:99:99.000000Z", "2026-02-30T00:00:00.000000Z", "2025-02-29T00:00:00.000000Z", "0000-01-01T00:00:00.000000Z", "2026-13-01T00:00:00.000000Z", "2026-00-10T00:00:00.000000Z", "2026-11-31T00:00:00.000000Z", "2026-11-10T24:00:00.000000Z", "2026-11-10T10:60:00.000000Z", "2026-11-10T10:00:60.000000Z", "2026-11-10T10:00:00Z", "2026-11-10 10:00:00.000000Z", "", "nope"]) {
+    assert.equal(isCursorTimestamp(bad), false, bad);
+  }
 });
