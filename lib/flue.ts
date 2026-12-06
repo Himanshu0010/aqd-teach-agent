@@ -10,6 +10,7 @@ import { mkdir } from "node:fs/promises";
 import { Compiler } from "../agents/compiler";
 import { Runner } from "../agents/runner";
 import { SkillSelector } from "../agents/skill-selector";
+import { errorFields, log } from "./log";
 import { removeFlueStore } from "./platform/flue-store";
 import { RUNS_DIR } from "./store";
 
@@ -43,7 +44,7 @@ export function ensureFlue(): Promise<void> {
     // needed (see legacyFlueDb), so when this runtime no longer uses it, it goes, with its -wal and -shm. Failing to delete is no reason to not boot.
     if (!process.env.FLUE_DB) {
       await removeFlueStore(OLD_JOURNAL()).catch((error) => {
-        console.warn(`The old Flue journal could not be deleted: ${error instanceof Error ? error.name : "Error"}${typeof (error as { code?: unknown }).code === "string" ? ` ${(error as { code: string }).code}` : ""}.`);
+        log.warn("flue.legacy_journal_delete_failed", errorFields(error));
       });
     }
     // FLUE_DB overrides the database path. Scripts use ":memory:" so they never fight the dev server over the SQLite file.

@@ -6,9 +6,36 @@
 // A transport returns `rejected` only when it can prove nothing was accepted. Anything doubtful is `unknown`. The one
 // exception is a rejection with `acceptedByProvider: true`: the provider took the request and then reported this
 // recipient as bounced or suppressed. That outcome is always permanent, and the outbox keeps the daily-cap unit for it.
+import { log } from "../../log";
 import type { MailTransportKind } from "../config";
 
 export type { MailTransportKind };
+
+/**
+ * One `mail.transport.response` line per provider call (docs/platform/ARCHITECTURE.md, "Logs and traces"): the transport, the outcome,
+ * the HTTP status or why there was none (`timeout`, `aborted`, `network`, `invalid_body`), a provider's numeric error code, and how long
+ * it took. Never the recipient, the message, or the provider's error text (it can quote the request).
+ */
+export type TransportLogFields = {
+  outcome: SendOutcome["status"];
+  httpStatus?: number;
+  failure?: "timeout" | "aborted" | "network" | "invalid_body";
+  providerErrorCode?: number;
+  durationMs: number;
+};
+
+export function logTransportResponse(transport: MailTransportKind, fields: TransportLogFields): void {
+  const line = { transport, ...fields };
+  if (fields.outcome === "accepted") log.info("mail.transport.response", line);
+  else log.warn("mail.transport.response", line);
+}
+
+/** Why a request ended without an answer, as a code for the log line (see describeRequestFailure for the stored text). */
+export function requestFailureCode(timeoutSignal: AbortSignal, callerSignal: AbortSignal): "timeout" | "aborted" | "network" {
+  if (timeoutSignal.aborted) return "timeout";
+  if (callerSignal.aborted) return "aborted";
+  return "network";
+}
 
 /** One outbound message. The effect key correlates it with the outbox row and travels as the `X-AQD-Effect` header. */
 export type MailMessage = {

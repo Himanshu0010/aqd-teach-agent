@@ -1,5 +1,6 @@
 // PostgreSQL access for the personal agent platform: a lazy process-wide pool, transactions, and the migration runner.
 import pg from "pg";
+import { errorFields, log } from "../log";
 import { platformDatabaseUrl } from "./config";
 import { migrations, type Migration } from "./migrations";
 
@@ -27,8 +28,9 @@ export function getPlatformPool(): pg.Pool {
   if (holder?.url !== url) {
     const previous = holder;
     const pool = new pg.Pool({ connectionString: url, max: 10, connectionTimeoutMillis: 10_000 });
-    // An idle client dropped by the server must not crash the process; the pool replaces it.
-    pool.on("error", (error) => console.error(`Platform database pool error: ${error.message}`));
+    // An idle client dropped by the server must not crash the process; the pool replaces it. The class and code only: a database
+    // error's message can quote the row it refused.
+    pool.on("error", (error) => log.error("db.pool_error", errorFields(error)));
     holder = g.__aqdPlatformPool = { url, pool };
     void previous?.pool.end().catch(() => undefined);
   }

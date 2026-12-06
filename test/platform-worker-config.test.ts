@@ -1,7 +1,7 @@
 // AQD_TRUSTED_LIST_RELAY_DOMAINS: how it is parsed, and that the ingress route passes it to admission, so a list identity
 // can be offered for a configured relay (and only then).
 import assert from "node:assert/strict";
-import { format } from "node:util";
+import { captureLogs } from "../lib/log";
 import { test } from "node:test";
 import type pg from "pg";
 import { enrollBinding, enrollmentCode, EnrollmentProofError } from "../lib/platform/activations";
@@ -82,19 +82,20 @@ async function withRoute(fn: (pool: pg.Pool) => Promise<void>, logs: string[] = 
       const schema = (await pool.query<{ schema: string }>("select current_schema() as schema")).rows[0]!.schema;
       const url = new URL(testDatabaseUrl()!);
       url.searchParams.set("options", `-c search_path=${schema}`);
-      const original = { error: console.error, warn: console.warn };
-      console.error = (...args: unknown[]) => void logs.push(format(...args));
-      console.warn = (...args: unknown[]) => void logs.push(format(...args));
+      // The warnings and errors the route logs, as the JSON lines it prints.
+      const capture = captureLogs();
       try {
-        await withEnv({ AQD_PLATFORM_DATABASE_URL: url.toString() }, async () => {
-          try {
-            await fn(pool);
-          } finally {
-            await closePlatformPool();
-          }
-        });
+        await capture.run(() =>
+          withEnv({ AQD_PLATFORM_DATABASE_URL: url.toString() }, async () => {
+            try {
+              await fn(pool);
+            } finally {
+              await closePlatformPool();
+            }
+          }),
+        );
       } finally {
-        Object.assign(console, original);
+        logs.push(...capture.lines.filter((_, index) => capture.records[index]!.severity !== "INFO" && capture.records[index]!.severity !== "DEBUG"));
       }
     }),
   );

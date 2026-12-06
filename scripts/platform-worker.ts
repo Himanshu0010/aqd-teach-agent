@@ -91,11 +91,8 @@ export async function startWorkerProcess(logger: WorkerLogger = log): Promise<Wo
   const worker = createPlatformWorker({
     flueStore: { state: (now) => flueStoreState(flueDb, now), rotate: (now) => rotatePlatformFlue(now) },
     pool,
-    stages: createPlatformStages({
-      db: pool,
-      // Timings and outcomes only, never content.
-      onStage: (event) => logger.info("stage.finished", { stage: event.stage, attemptId: event.attemptId, outcome: event.outcome, reattached: event.reattached, durationMs: event.durationMs }),
-    }),
+    // The runner logs `stage.started` and `stage.finished` itself (model, tokens, cost, duration), under each job's trace.
+    stages: createPlatformStages({ db: pool }),
     transport,
     gmailFor,
     owner: "platform-worker",
