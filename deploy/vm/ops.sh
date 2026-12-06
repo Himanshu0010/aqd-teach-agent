@@ -115,9 +115,14 @@ case $command in
     [ $# -eq 1 ] || usage
     valid_name "$1"
     if [ -t 0 ]; then
-      printf 'Value for %s (not shown): ' "$1" >&2
+      # Echo goes off before the prompt shows, so nothing typed or pasted as soon as it appears is echoed.
       stty -echo
-      trap 'stty echo' EXIT INT TERM
+      # Ctrl-C (or a TERM) ends set-env: echo comes back and nothing is sent. Without the exit, bash (macOS's sh)
+      # carries on reading after the trap, with echo on, so the next value typed or pasted shows and is sent.
+      trap 'stty echo' EXIT
+      trap 'stty echo; printf "\n" >&2; exit 130' INT
+      trap 'stty echo; printf "\n" >&2; exit 143' TERM
+      printf 'Value for %s (not shown): ' "$1" >&2
       IFS= read -r value || true
       stty echo
       trap - EXIT INT TERM

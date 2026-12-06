@@ -35,6 +35,8 @@ UNIT_DIR=/etc/systemd/system
 LOG=/var/log/aqd-teach-install.log
 LOCK=/run/lock/aqd-teach-install.lock
 SELF=/usr/local/sbin/aqd-teach-install
+# Where deploy.sh leaves the release: $RELEASE_DIR/aqd-teach-agent-<commit>.tgz.
+RELEASE_DIR=/tmp
 PUBLIC_URL=https://app.suomoto.law/
 DATABASE=aqd_platform
 DATABASE_URL="postgresql://$APP_USER@/$DATABASE?host=/var/run/postgresql"
@@ -78,6 +80,19 @@ if [ "${AQD_INSTALL_DETACHED:-}" != 1 ]; then
   exit "$status"
 fi
 
+# Temp files that hold env values: each is renamed into place when complete, and removed if the install stops first.
+ENV_TEMPS=""
+remove_env_temps() {
+  for env_temp in $ENV_TEMPS; do rm -f "$env_temp"; done
+}
+trap remove_env_temps EXIT
+
+# A new temp file beside the env file, root's and 0600 (mktemp), named in $env_temp.
+new_env_temp() {
+  env_temp=$(mktemp "$ENV_FILE.XXXXXX")
+  ENV_TEMPS="$ENV_TEMPS $env_temp"
+}
+
 # ---------------------------------------------------------------------------------------------------------------------
 # Helpers
 
@@ -89,16 +104,22 @@ is_reserved() {
   return 1
 }
 
-valid_key() {
-  case $1 in [A-Za-z_]*) ;; *) return 1 ;; esac
-  case $1 in *[!A-Za-z0-9_]*) return 1 ;; esac
-  return 0
-}
-
-# The release a tree holds: the commit in its .deployed-source, or "legacy" for the hand-deployed tree. Safe as a name.
+# The release a tree holds: the commit its .deployed-source names, or "legacy" for the hand-deployed tree, which has no
+# such file. The tree is the app user's, so the file is untrusted: never read through a symlink or from anything but a
+# regular file (either is "unknown"), and cut down to a safe directory name ("unknown" when nothing usable is left).
 release_id() {
-  id=$(head -n 1 "$1/.deployed-source" 2>/dev/null | tr -cd 'A-Za-z0-9._-' | cut -c 1-64 || true)
-  printf '%s\n' "${id:-legacy}"
+  id_file=$1/.deployed-source
+  if [ -L "$id_file" ]; then
+    id=unknown
+  elif [ ! -e "$id_file" ]; then
+    id=legacy
+  elif [ ! -f "$id_file" ]; then
+    id=unknown
+  else
+    id=$(head -n 1 "$id_file" 2>/dev/null | tr -cd 'A-Za-z0-9._-' | cut -c 1-64 || true)
+    case $id in *[!.]*) ;; *) id=unknown ;; esac
+  fi
+  printf '%s\n' "$id"
 }
 
 # Runs a command as the app user in a directory, with a clean environment (never the env file unless the command
@@ -152,7 +173,7 @@ preflight() {
     fail "$TUNNEL_ENV has no TUNNEL_TOKEN: create it first (from the operator's machine: deploy/vm/ops.sh set-env TUNNEL_TOKEN)"
   chown root:root "$TUNNEL_ENV"
   chmod 0600 "$TUNNEL_ENV"
-  free_kb=$(df -Pk /opt | awk 'NR == 2 { print $4 }')
+  free_kb=$(df -Pk "${APP_DIR%/*}" | awk 'NR == 2 { print $4 }')
   [ "$free_kb" -ge "$MIN_FREE_KB" ] ||
     fail "only $((free_kb / 1024)) MB free on /opt; a release needs about 1 GB (ops.sh cleanup removes old /opt/aqd-teach-agent.pre-* trees)"
   say "free on /opt: $((free_kb / 1024)) MB"
@@ -216,67 +237,166 @@ ensure_swap() {
   fi
 }
 
-# Appends the KEY=VALUE lines of an env file whose KEY the target does not have yet. Never prints a value.
-merge_env_file() {
+# The carry-over, once, into one env file. Sources in order of precedence, each adding only the names the file does not
+# have yet (a name in an earlier source keeps its value, and a later source with another value gets a NOTE):
+#   1. the names already in $ENV_FILE (ops.sh set-env before the first deploy)
+#   2. the hand deploy's .env, then $LEGACY_WHATSAPP_ENV
+#   3. per old unit (the app's, then the bot's): the files it names with EnvironmentFile=, the last named first, then its
+#      Environment= lines (systemd's own order: EnvironmentFile= wins over Environment=, a later file over an earlier)
+# Within one source the last value of a name counts, as dotenv, node --env-file and systemd read it.
+
+# The assignments of an env file, as the readers above see them: "+KEY=VALUE" per name with its last value, "~KEY" for a
+# name set more than once; without comments, blank lines, a leading "export " or a CR. Values as written.
+env_file_items() {
+  awk '
+    { sub(/\r$/, ""); sub(/^[ \t]+/, "") }
+    /^export[ \t]/ { sub(/^export[ \t]+/, "") }
+    /^$/ || /^#/ { next }
+    {
+      eq = index($0, "=")
+      key = substr($0, 1, eq - 1)
+      if (eq < 2 || key !~ /^[A-Za-z_][A-Za-z0-9_]*$/) next
+      if (key in last) repeated[key] = 1
+      last[key] = NR
+      text[NR] = $0
+      name[NR] = key
+    }
+    END {
+      for (i = 1; i <= NR; i++) if ((i in text) && last[name[i]] == i) print "+" text[i]
+      for (key in repeated) print "~" key
+    }
+  ' "$1"
+}
+
+# The assignments of Environment= values on stdin (a unit file's lines, then its drop-ins'), split into words and
+# unquoted as systemd does (Environment="A=one two" B='x y' C=z): "+KEY=VALUE" per name with its last value. An empty
+# Environment= clears what came before. A line with a backslash or a % (escapes and specifiers, which this does not
+# expand) or an open quote, and a value an env file cannot hold as written (a quote, a #, blanks at either end), is not
+# carried over: its names come out as "!KEY" (a lone "!" when none can be told), for the operator to set by hand.
+environment_items() {
+  awk '
+    BEGIN { sq = sprintf("%c", 39); dq = "\""; seq = 0 }
+    function note(key, item) { item_of[key] = item; at[++seq] = key; order[key] = seq }
+    function refuse(s,    n, i, words, eq, key, named) {
+      gsub(dq, " ", s)
+      gsub(sq, " ", s)
+      gsub(/\\/, " ", s)
+      n = split(s, words, /[ \t]+/)
+      named = 0
+      for (i = 1; i <= n; i++) {
+        eq = index(words[i], "=")
+        key = substr(words[i], 1, eq - 1)
+        if (eq > 1 && key ~ /^[A-Za-z_][A-Za-z0-9_]*$/) { note(key, "!" key); named = 1 }
+      }
+      if (!named) unnamed = 1
+    }
+    function take(w,    eq, key, value) {
+      eq = index(w, "=")
+      key = substr(w, 1, eq - 1)
+      value = substr(w, eq + 1)
+      if (eq < 2 || key !~ /^[A-Za-z_][A-Za-z0-9_]*$/) return
+      if (index(value, dq) || index(value, sq) || index(value, "#") || value ~ /^[ \t]/ || value ~ /[ \t]$/) note(key, "!" key)
+      else note(key, "+" w)
+    }
+    {
+      s = $0
+      if (s ~ /^[ \t]*$/) { split("", item_of); split("", order); split("", at); seq = 0; unnamed = 0; next }
+      if (index(s, "\\") || index(s, "%")) { refuse(s); next }
+      n = 0; word = ""; inword = 0; quote = ""
+      for (i = 1; i <= length(s); i++) {
+        c = substr(s, i, 1)
+        if (quote != "") {
+          if (c == quote) quote = ""
+          else word = word c
+        } else if (c == dq || c == sq) {
+          quote = c; inword = 1
+        } else if (c == " " || c == "\t") {
+          if (inword) { words[++n] = word; word = ""; inword = 0 }
+        } else {
+          word = word c; inword = 1
+        }
+      }
+      if (quote != "") { refuse(s); next }
+      if (inword) words[++n] = word
+      for (j = 1; j <= n; j++) take(words[j])
+    }
+    END {
+      for (i = 1; i <= seq; i++) if (order[at[i]] == i) print item_of[at[i]]
+      if (unnamed) print "!"
+    }
+  '
+}
+
+# Appends to $2 the "+KEY=VALUE" items on stdin whose name $2 does not have yet; $1 names the source in what it says.
+# Never prints a value, and never puts one in a command's arguments.
+merge_items() {
   src=$1
   dst=$2
-  [ -f "$src" ] || return 0
-  [ "$src" != "$ENV_FILE" ] || return 0
-  added=""
-  quoted=""
-  differs=""
-  cr=$(printf '\r')
-  while IFS= read -r line || [ -n "$line" ]; do
-    line=${line%"$cr"}
-    line=${line#"${line%%[![:space:]]*}"}
-    case $line in 'export '*) line=${line#export } ;; esac
-    case $line in '' | '#'*) continue ;; esac
+  added="" skipped="" differs="" repeated="" quoted="" refused=""
+  while IFS= read -r item; do
+    case $item in
+      '~'*) repeated="$repeated ${item#?}"; continue ;;
+      '!'*)
+        key=${item#?}
+        if [ -z "$key" ]; then refused="$refused (a line without a name this could read)"; continue; fi
+        is_reserved "$key" || has_key "$key" "$dst" || refused="$refused $key"
+        continue
+        ;;
+      '+'*) line=${item#?} ;;
+      *) continue ;;
+    esac
     key=${line%%=*}
-    [ "$key" != "$line" ] || continue
-    valid_key "$key" || continue
     if is_reserved "$key"; then
-      say "  skipped $key from $src (the units set it)"
+      skipped="$skipped $key"
       continue
     fi
     if has_key "$key" "$dst"; then
-      grep -qxF -- "$line" "$dst" || differs="$differs $key"
+      kept=$(grep "^$key=" "$dst" | tail -n 1)
+      [ "$kept" = "$line" ] || differs="$differs $key"
       continue
     fi
     printf '%s\n' "$line" >>"$dst"
     added="$added $key"
     case ${line#*=} in *[\$\"\'\\]*) quoted="$quoted $key" ;; esac
-  done <"$src"
+  done
   [ -z "$added" ] || say "  from $src:$added"
-  [ -z "$differs" ] || say "  NOTE: $src has other values for$differs; the values read earlier are kept"
+  [ -z "$skipped" ] || say "  skipped from $src (the units set them):$skipped"
+  [ -z "$repeated" ] || say "  NOTE: $src sets$repeated more than once; the last value is the one carried over, as the old units read it"
+  [ -z "$differs" ] || say "  NOTE: $src has other values for$differs; the values carried over before it are kept"
   [ -z "$quoted" ] || warn "these values from $src hold quotes, \$ or backslashes, which dotenv and systemd read differently; check them:$quoted"
+  [ -z "$refused" ] || warn "not carried over from $src, whose quoting, escapes or specifiers an env file cannot hold as written:$refused (set each with deploy/vm/ops.sh set-env NAME)"
+  return 0
+}
+
+merge_env_file() {
+  [ -f "$1" ] || return 0
+  [ "$1" != "$ENV_FILE" ] || return 0
+  env_file_items "$1" | merge_items "$1" "$2"
 }
 
 # The hand-deployed units may set variables with Environment= or name other env files; carry both over.
 merge_legacy_units() {
   dst=$1
   for unit in aqd-teach-agent aqd-teach-whatsapp; do
+    # The unit file, then its drop-ins in systemd's (lexical) order. Our own units point at $ENV_FILE only: nothing
+    # to carry over from them.
+    unit_files=""
     for file in "$UNIT_DIR/$unit.service" "$UNIT_DIR/$unit.service.d"/*.conf; do
       [ -f "$file" ] || continue
-      # Our own units point at $ENV_FILE only: nothing to carry over from them.
       grep -q "^EnvironmentFile=-\{0,1\}$ENV_FILE\$" "$file" && continue
-      sed -n 's/^[[:space:]]*EnvironmentFile=-\{0,1\}//p' "$file" | while IFS= read -r envfile; do
-        # The two known files were merged already.
+      unit_files="$unit_files$file
+"
+    done
+    [ -n "$unit_files" ] || continue
+    # The files it names, the last named first (an empty EnvironmentFile= clears the list); the two known files were
+    # merged already.
+    printf '%s' "$unit_files" | while IFS= read -r file; do sed -n 's/^[[:space:]]*EnvironmentFile=//p' "$file"; done |
+      awk '{ sub(/^[ \t]+/, ""); sub(/[ \t]+$/, "") } /^$/ { n = 0; next } { sub(/^-/, ""); list[++n] = $0 } END { for (i = n; i >= 1; i--) print list[i] }' |
+      while IFS= read -r envfile; do
         [ "$envfile" = "$LEGACY_WHATSAPP_ENV" ] || [ "$envfile" = "$LEGACY_APP_ENV" ] || merge_env_file "$envfile" "$dst"
       done
-      added=""
-      set -f
-      for assignment in $(sed -n 's/^[[:space:]]*Environment=//p' "$file" | tr -d '"'); do
-        key=${assignment%%=*}
-        [ "$key" != "$assignment" ] || continue
-        valid_key "$key" || continue
-        is_reserved "$key" && continue
-        has_key "$key" "$dst" && continue
-        printf '%s\n' "$assignment" >>"$dst"
-        added="$added $key"
-      done
-      set +f
-      [ -z "$added" ] || say "  from $file:$added"
-    done
+    printf '%s' "$unit_files" | while IFS= read -r file; do sed -n 's/^[[:space:]]*Environment=//p' "$file"; done |
+      environment_items | merge_items "Environment= of $unit.service" "$dst"
   done
 }
 
@@ -285,12 +405,13 @@ ensure_key() {
   key=$1
   value=$2
   has_value "$key" "$ENV_FILE" && return 0
-  tmp=$(mktemp "$ENV_FILE.XXXXXX")
-  grep -v "^$key=" "$ENV_FILE" >"$tmp" || true
-  printf '%s=%s\n' "$key" "$value" >>"$tmp"
-  chown root:"$APP_USER" "$tmp"
-  chmod 0640 "$tmp"
-  mv -f "$tmp" "$ENV_FILE"
+  new_env_temp
+  # grep -v answers 1 when it keeps no line; anything else is a failed write, which must not replace the env file.
+  grep -v "^$key=" "$ENV_FILE" >"$env_temp" || [ $? -eq 1 ]
+  printf '%s=%s\n' "$key" "$value" >>"$env_temp"
+  chown root:"$APP_USER" "$env_temp"
+  chmod 0640 "$env_temp"
+  mv -f "$env_temp" "$ENV_FILE"
   say "  set $key to its default"
 }
 
@@ -300,8 +421,10 @@ prepare_env() {
     # Once: one env file for every unit, from the hand deploy's .env, the WhatsApp env file and the units' own
     # Environment= lines. Additive: a name already in $ENV_FILE (set with ops.sh set-env before the first deploy) keeps
     # its value. Built aside and renamed into place, and marked done only afterwards, so a failure here leaves no
-    # half-made file and the next run simply merges again.
-    tmp=$(mktemp "$ENV_FILE.XXXXXX")
+    # half-made file and the next run simply merges again. Every file on the way is a mktemp file (0600): until the
+    # chmod below, only root can read the secrets in it.
+    new_env_temp
+    tmp=$env_temp
     if [ -f "$ENV_FILE" ]; then
       cat "$ENV_FILE" >"$tmp"
     else
@@ -316,9 +439,10 @@ prepare_env() {
     merge_legacy_units "$tmp"
     # The quick tunnel's address dies with the quick tunnel; the named tunnel's hostname replaces it.
     if sed -n 's/^AQD_PUBLIC_URL=//p' "$tmp" | grep -q 'trycloudflare\.com'; then
-      grep -v '^AQD_PUBLIC_URL=' "$tmp" >"$tmp.url" || true
-      printf 'AQD_PUBLIC_URL=%s\n' "$PUBLIC_URL" >>"$tmp.url"
-      mv -f "$tmp.url" "$tmp"
+      new_env_temp
+      grep -v '^AQD_PUBLIC_URL=' "$tmp" >"$env_temp" || [ $? -eq 1 ]
+      printf 'AQD_PUBLIC_URL=%s\n' "$PUBLIC_URL" >>"$env_temp"
+      mv -f "$env_temp" "$tmp"
       say "  AQD_PUBLIC_URL: the quick tunnel's address is replaced by $PUBLIC_URL"
     fi
     chown root:"$APP_USER" "$tmp"
@@ -367,6 +491,14 @@ unpack() {
   done
   rm -rf "$STATE_DIR/units/$VERSION"
   mv "$STATE_DIR/units/$VERSION.new" "$STATE_DIR/units/$VERSION"
+  # The release id, written now for the same reason: once the app user owns the tree, root writes nothing in it (npm's
+  # install scripts, next build and the running app could leave a symlink where root would write). A mktemp file
+  # renamed into place, so not even a .deployed-source in the archive can redirect the write.
+  [ ! -d "$NEXT_DIR/.deployed-source" ] || fail "the release has a directory named .deployed-source"
+  id_temp=$(mktemp "$NEXT_DIR/.deployed-source.XXXXXX")
+  printf '%s\n' "$VERSION" >"$id_temp"
+  chmod 0644 "$id_temp"
+  mv -f "$id_temp" "$NEXT_DIR/.deployed-source"
   chown -R "$APP_USER:$APP_USER" "$NEXT_DIR"
 }
 
@@ -376,8 +508,9 @@ build() {
   step "npm run build"
   # No env file here: nothing secret belongs in a build, and route handlers read their configuration at run time.
   as_app "$NEXT_DIR" env NODE_OPTIONS="--max-old-space-size=$BUILD_HEAP_MB" npm run build
-  printf '%s\n' "$VERSION" >"$NEXT_DIR/.deployed-source"
-  chmod 0644 "$NEXT_DIR/.deployed-source"
+  # Read only, and through release_id (no symlink is followed): what the build left must still name this release.
+  [ "$(release_id "$NEXT_DIR")" = "$VERSION" ] ||
+    fail "$NEXT_DIR/.deployed-source no longer names $VERSION after npm ci and next build; refusing to install this release"
 }
 
 ensure_database() {
@@ -428,7 +561,8 @@ stop_units() {
 }
 
 # Installs the recorded units of a release: each unit it has is installed, enabled and started; a unit it does not have
-# (the worker, for the hand-deployed release) is stopped, disabled and removed.
+# (the worker, for the hand-deployed release) is stopped, disabled and removed. Every step that matters checks its own
+# result: swap_releases calls this from an `if`, where set -e does nothing.
 activate_units() {
   id=$1
   src=$STATE_DIR/units/$id
@@ -436,15 +570,18 @@ activate_units() {
   present=""
   for unit in $UNITS; do
     if [ -f "$src/$unit.service" ]; then
-      install -m 0644 -o root -g root "$src/$unit.service" "$UNIT_DIR/$unit.service"
+      install -m 0644 -o root -g root "$src/$unit.service" "$UNIT_DIR/$unit.service" ||
+        fail "could not install $UNIT_DIR/$unit.service of release $id, the release now in $APP_DIR; its units are only partly installed and stopped"
       present="$present $unit"
     elif [ -f "$UNIT_DIR/$unit.service" ]; then
       systemctl disable --now "$unit.service" 2>/dev/null || true
-      rm -f "$UNIT_DIR/$unit.service"
+      rm -f "$UNIT_DIR/$unit.service" ||
+        fail "could not remove $UNIT_DIR/$unit.service, which release $id (now in $APP_DIR) does not have; its units are only partly installed and stopped"
       say "removed $unit.service (release $id has none)"
     fi
   done
-  systemctl daemon-reload
+  systemctl daemon-reload ||
+    fail "systemctl daemon-reload failed after installing the units of release $id (now in $APP_DIR); its units are stopped"
   for unit in $present; do
     systemctl reset-failed "$unit.service" 2>/dev/null || true
     systemctl enable --quiet "$unit.service" || warn "could not enable $unit.service"
@@ -497,16 +634,25 @@ prune_units() {
 record_history() { printf '%s %s %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$1" "$2" >>"$STATE_DIR/history"; }
 
 # Swaps $APP_DIR and $PREV_DIR, trees and units, and restarts on the release that comes back. Used by --rollback and
-# by a deploy whose release failed its health check. Returns non-zero when the app does not come back healthy.
+# by a deploy whose release failed its health check. Returns 0 when that release answers /api/health, 1 when it does
+# not, and stops the install (fail) when the swap itself cannot be done. It is only ever called from an `if`, where
+# set -e does nothing, so every step checks its own result.
 swap_releases() {
+  [ -d "$APP_DIR" ] || fail "there is no release in $APP_DIR to swap out"
   [ -d "$PREV_DIR" ] || fail "there is no previous release in $PREV_DIR to swap back to"
   target=$(release_id "$PREV_DIR")
   [ -d "$STATE_DIR/units/$target" ] || fail "no units are recorded for the previous release ($target)"
   step "swap back to release $target"
   stop_units
-  mv "$APP_DIR" "$SWAP_DIR"
-  mv "$PREV_DIR" "$APP_DIR"
-  mv "$SWAP_DIR" "$PREV_DIR"
+  mv "$APP_DIR" "$SWAP_DIR" ||
+    fail "could not move $APP_DIR aside, so nothing was swapped; its units are stopped (ops.sh restart)"
+  if ! mv "$PREV_DIR" "$APP_DIR"; then
+    mv "$SWAP_DIR" "$APP_DIR" ||
+      fail "could not move $PREV_DIR to $APP_DIR, nor $SWAP_DIR back; the install puts a release back in $APP_DIR when it runs again"
+    fail "could not move $PREV_DIR to $APP_DIR; $APP_DIR is as it was, with its units stopped (ops.sh restart)"
+  fi
+  # The release to run is in place; a $SWAP_DIR left over becomes $PREV_DIR on the next install or rollback.
+  mv "$SWAP_DIR" "$PREV_DIR" || warn "could not move $SWAP_DIR to $PREV_DIR; the next install or rollback does"
   activate_units "$target"
   if healthy; then
     say "release $target is back and healthy"
@@ -579,9 +725,12 @@ deploy() {
     current=$(release_id "$PREV_DIR")
   fi
   if [ -n "$current" ]; then
-    swap_releases || true
-    record_history rolled-back-to "$current"
-    fail "$VERSION was not healthy; release $current is running again and $VERSION is kept in $PREV_DIR"
+    if swap_releases; then
+      record_history rolled-back-to "$current"
+      fail "$VERSION was not healthy; release $current is running again and $VERSION is kept in $PREV_DIR"
+    fi
+    record_history rolled-back-unhealthy "$current"
+    fail "$VERSION was not healthy, and release $current, swapped back in, does not answer $HEALTH_URL either (ops.sh logs app); $VERSION is kept in $PREV_DIR"
   fi
   fail "$VERSION was not healthy and there is no previous release to go back to"
 }
@@ -605,7 +754,7 @@ case ${1:-} in
     VERSION=$1
     case $VERSION in *[!0-9a-f]*) fail "the version must be a commit id in hex: $VERSION" ;; esac
     [ "${#VERSION}" -ge 7 ] && [ "${#VERSION}" -le 40 ] || fail "the version must be a commit id of 7 to 40 characters"
-    TARBALL=/tmp/aqd-teach-agent-$VERSION.tgz
+    TARBALL=$RELEASE_DIR/aqd-teach-agent-$VERSION.tgz
     deploy
     ;;
 esac

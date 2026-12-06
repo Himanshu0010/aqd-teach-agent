@@ -14,6 +14,7 @@ TUNNEL_ENV=/etc/aqd-teach-tunnel.env
 STATE_DIR=/var/lib/aqd-teach-deploy
 INSTALLER=/usr/local/sbin/aqd-teach-install
 INSTALL_LOG=/var/log/aqd-teach-install.log
+UNIT_DIR=/etc/systemd/system
 HEALTH_URL=http://127.0.0.1:4310/api/health
 DATABASE=aqd_platform
 UNITS="aqd-teach-agent aqd-platform-worker aqd-teach-whatsapp aqd-teach-tunnel"
@@ -36,9 +37,13 @@ units_for() {
   esac
 }
 
+# The commit a tree's .deployed-source names. The tree is the app user's: never read through a symlink, and only the
+# characters a commit id can have are shown.
 release_of() {
-  if [ -f "$1/.deployed-source" ]; then
-    head -n 1 "$1/.deployed-source"
+  if [ -L "$1/.deployed-source" ]; then
+    echo "unknown (.deployed-source is a symlink)"
+  elif [ -f "$1/.deployed-source" ]; then
+    head -n 1 "$1/.deployed-source" | tr -cd 'A-Za-z0-9._-' | cut -c 1-64
   elif [ -d "$1" ]; then
     echo "legacy (no .deployed-source)"
   else
@@ -66,7 +71,7 @@ status() {
   done
   printf '%-22s %s\n' health "$(curl -sS --max-time 5 "$HEALTH_URL" 2>&1 || true)"
   for unit in $UNITS; do
-    [ ! -d "/etc/systemd/system/$unit.service.d" ] || echo "NOTE: /etc/systemd/system/$unit.service.d overrides parts of $unit"
+    [ ! -d "$UNIT_DIR/$unit.service.d" ] || echo "NOTE: $UNIT_DIR/$unit.service.d overrides parts of $unit"
   done
   missing=""
   for key in $REQUIRED_KEYS; do grep -q "^$key=..*" "$ENV_FILE" 2>/dev/null || missing="$missing $key"; done
@@ -143,11 +148,23 @@ psql_platform() {
   (cd / && runuser -u "$APP_USER" -- env PGOPTIONS="$readonly" psql -X -v ON_ERROR_STOP=1 -h /var/run/postgresql -d "$DATABASE" -c "$2")
 }
 
+# A unit named on its own must be installed. `all` restarts the units that are: the hand-deployed release, rolled back
+# to, has no worker unit, and the app, bot and tunnel must still restart then.
 restart() {
-  units=$(units_for "${1:-all}")
-  for unit in $units; do
-    [ -f "/etc/systemd/system/$unit.service" ] || die "$unit.service is not installed"
+  which=${1:-all}
+  # An assignment, so an unknown name stops here (set -e) with units_for's message.
+  named=$(units_for "$which")
+  units=""
+  for unit in $named; do
+    if [ -f "$UNIT_DIR/$unit.service" ]; then
+      units="$units $unit"
+    elif [ "$which" = all ]; then
+      echo "NOTE: $unit.service is not installed (the release in $APP_DIR has none); not restarting it"
+    else
+      die "$unit.service is not installed"
+    fi
   done
+  [ -n "$units" ] || die "none of the units is installed"
   for unit in $units; do
     systemctl reset-failed "$unit.service" 2>/dev/null || true
     systemctl restart "$unit.service"
@@ -190,7 +207,8 @@ target_of() {
 rewrite_env() {
   key=$1 file=$2 owner=$3 mode=$4
   tmp=$(mktemp "$file.XXXXXX")
-  if [ -f "$file" ]; then grep -v "^$key=" "$file" >"$tmp" || true; fi
+  # grep -v answers 1 when it keeps no line; anything else is a failed write, which must not replace the env file.
+  if [ -f "$file" ]; then grep -v "^$key=" "$file" >"$tmp" || [ $? -eq 1 ]; fi
   cat >>"$tmp"
   chown "$owner" "$tmp"
   chmod "$mode" "$tmp"
