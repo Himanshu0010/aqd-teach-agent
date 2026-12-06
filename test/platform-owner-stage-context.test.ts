@@ -5,6 +5,7 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { test } from "node:test";
+import { captureLogs } from "../lib/log";
 import type { SkillRecall } from "../lib/platform/contracts";
 import { idsInOwnerContext, MAX_OWNER_CONTEXT_CHARS, OWNER_CONTEXT_HEADER, renderOwnerContext, type OwnerContext } from "../lib/platform/owner/context";
 import { addMemoryFromDashboard, applyMemory, listMemory } from "../lib/platform/owner/memory";
@@ -119,19 +120,15 @@ test("an owner the agent knows nothing about, or another owner's memory, gives n
 });
 
 test("when the owner's context cannot be read research goes on without it, and the failure is logged by class and code", async () => {
-  const lines: string[] = [];
-  const original = console.warn;
-  console.warn = (...args: unknown[]) => void lines.push(args.map(String).join(" "));
-  try {
+  const logs = captureLogs();
+  await logs.run(async () => {
     const failing = { query: async () => { throw Object.assign(new Error("password hunter22 is in the row"), { code: "57P01" }); } } as never;
     assert.deepEqual(await interpretOwnerContext(failing, randomUUID(), randomUUID()), {});
     assert.deepEqual(await synthesisOwnerContext(failing, randomUUID(), randomUUID()), {});
-  } finally {
-    console.warn = original;
-  }
-  assert.equal(lines.length, 2);
-  for (const line of lines) {
-    assert.match(line, /Error 57P01/);
-    assert.ok(!line.includes("hunter22"));
-  }
+  });
+  assert.deepEqual(logs.records.map((record) => [record.event, record.stage, record.errorName, record.errorCode]), [
+    ["owner.context_unavailable", "interpret", "Error", "57P01"],
+    ["owner.context_unavailable", "synthesis", "Error", "57P01"],
+  ]);
+  for (const line of logs.lines) assert.ok(!line.includes("hunter22"));
 });

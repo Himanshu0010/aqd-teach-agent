@@ -123,6 +123,28 @@ export function maskContacts(text: string): string {
   return out;
 }
 
+/**
+ * A phone number as a log line may name it, whatever form it came in (`+919876543321`, `919876543321`, a WhatsApp JID
+ * `919876543321@s.whatsapp.net`): the first two digits and the last four, `+91…3321`. The sink only recognises numbers written
+ * with a leading `+`, so code that holds a phone in any other form masks it with this before logging it. A value with fewer than
+ * seven digits is not a phone number anyone could be found by, and becomes `…`.
+ */
+export function maskPhoneNumber(value: unknown): string {
+  if (typeof value !== "string") return "…";
+  const digits = value.split("@")[0]!.replace(/\D/g, "");
+  return digits.length < 7 ? "…" : `+${digits.slice(0, 2)}…${digits.slice(-4)}`;
+}
+
+/** A length as a coarse bucket (`0`, `1-20`, `21-100`, `101-500`, `501-2000`, `2000+`): enough to tell a one-word reply from an essay, never enough to fingerprint one. */
+export function lengthBucket(length: number): string {
+  if (!Number.isFinite(length) || length <= 0) return "0";
+  if (length <= 20) return "1-20";
+  if (length <= 100) return "21-100";
+  if (length <= 500) return "101-500";
+  if (length <= 2000) return "501-2000";
+  return "2000+";
+}
+
 /** A string as a log line may carry it: masked, then cut to 300 characters (marked with a trailing `…`). */
 export function safeString(text: string): string {
   const masked = maskContacts(text);

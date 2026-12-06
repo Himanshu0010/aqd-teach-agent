@@ -8,7 +8,19 @@
 import * as v from "valibot";
 import { SendBody } from "../contracts";
 import { signRequest } from "../mail/signing";
-import { deadline, describeError, describeRequestFailure, MAX_ERROR_LENGTH, parseJson, readResponseText, type MailMessage, type MailTransport, type SendOutcome } from "./types";
+import {
+  deadline,
+  describeError,
+  describeRequestFailure,
+  logTransportResponse,
+  MAX_ERROR_LENGTH,
+  parseJson,
+  readResponseText,
+  requestFailureCode,
+  type MailMessage,
+  type MailTransport,
+  type SendOutcome,
+} from "./types";
 
 const DEFAULT_TIMEOUT_MS = 30_000;
 
@@ -40,9 +52,14 @@ export class CloudflareWorkerTransport implements MailTransport {
   }
 
   async send(message: MailMessage, signal: AbortSignal): Promise<SendOutcome> {
+    const started = performance.now();
+    const elapsed = () => Math.round(performance.now() - started);
     const body = v.safeParse(SendBody, { v: 1, ...message });
     // A message the Worker would refuse anyway is refused here, before any request leaves.
-    if (!body.success) return { status: "rejected", permanent: true, error: `the message is not a valid send body: ${body.issues.map((issue) => v.getDotPath(issue) ?? "body").join(", ")}` };
+    if (!body.success) {
+      logTransportResponse(this.kind, { outcome: "rejected", failure: "invalid_body", durationMs: elapsed() });
+      return { status: "rejected", permanent: true, error: `the message is not a valid send body: ${body.issues.map((issue) => v.getDotPath(issue) ?? "body").join(", ")}` };
+    }
     const payload = JSON.stringify(body.output);
 
     const timeout = deadline(this.timeoutMs);
@@ -59,11 +76,14 @@ export class CloudflareWorkerTransport implements MailTransport {
       });
       text = await readResponseText(response);
     } catch (error) {
+      logTransportResponse(this.kind, { outcome: "unknown", failure: requestFailureCode(timeout.signal, signal), durationMs: elapsed() });
       return { status: "unknown", error: describeRequestFailure(error, timeout.signal, signal) };
     } finally {
       timeout.clear();
     }
-    return interpret(response.status, text);
+    const outcome = interpret(response.status, text);
+    logTransportResponse(this.kind, { outcome: outcome.status, httpStatus: response.status, durationMs: elapsed() });
+    return outcome;
   }
 }
 

@@ -13,6 +13,7 @@ import { RUNNER_MODEL } from "../agents/runner";
 import { trackTabs } from "./browser-tools";
 import { pageKey, type Approval } from "./guards";
 import { ensureFlue, registeredAgent } from "./flue";
+import { errorFields, log } from "./log";
 import { loadProcedureRun, ProcedureConflictError, ProcedureNotFoundError } from "./procedures";
 import { SkillConflictError, SkillValidationError } from "./skills";
 import { addEvent, clearWaiting, isFinished, redactAll, runWaitingCheckpoint } from "./run-state";
@@ -225,6 +226,8 @@ export async function startRun({
     } as unknown as Run;
     created = r;
     store.runs.set(r.id, r);
+    // Ids, the model and the source only: never an input, a secret or the task's text.
+    log.info("run.started", { runId: r.id, procedureId, source: whatsappIntent ? "whatsapp" : "dashboard", model: RUNNER_MODEL, autoApprove, inputs: Object.keys(runInputs).length });
     trackTabs(r);
     r.timer = setInterval(() => tick(r), 1000);
     r.timer.unref?.();
@@ -235,6 +238,7 @@ export async function startRun({
       else void finalize(r, "error", { error: "The live browser connection ended." });
     });
   } catch (e) {
+    log.error("run.start_failed", { runId: session.id, procedureId, ...errorFields(e) });
     if (created?.timer) clearInterval(created.timer);
     store.runs.delete(session.id);
     await sleepless(closeBrowserSession(release, browser));
@@ -529,6 +533,10 @@ export function finalize(run: Run, status: RunStatus, extra: { summary?: string;
     // A run the person stopped is not a failure: a neutral note, not a red line.
     else addEvent(run, { kind: "note", tool: "runner", text: `Run ${status}.`, ok: status !== "failed" && status !== "error" });
     run.status = status;
+    // The status, the duration and the counts: never the summary, the error text or a URL (the model wrote them, or they carry a secret).
+    const ended = { runId: run.id, procedureId: run.procedureId, status, durationMs: (run.endedAt ?? Date.now()) - run.startedAt, actions: run.actions, events: run.events.length };
+    if (status === "succeeded" || status === "stopped") log.info("run.finished", ended);
+    else log.warn("run.failed", ended);
     // toView redacts every string, including a summary the model wrote or a URL that carries a secret.
     const view = toView(run);
     await writeFile(path.join(dir, "run.json"), JSON.stringify(view, null, 2)).catch(() => {});

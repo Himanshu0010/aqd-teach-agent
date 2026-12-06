@@ -4,7 +4,7 @@
 //
 // Every job carries a trace id (docs/platform/ARCHITECTURE.md, "Logs and traces"): the one of the request or job that queued it,
 // so the worker can run it, and the rows it writes, under the trace of the inbound event it serves.
-import { currentTraceId, isTraceId, newTraceId } from "../log";
+import { currentTraceId, isTraceId, log, newTraceId } from "../log";
 import { JobKind, parseJobPayload, type JobPayloads, type JobStatus } from "./contracts";
 import type { Queryable } from "./db";
 
@@ -118,10 +118,32 @@ export async function enqueueJob<K extends JobKind>(db: Queryable, input: Enqueu
       isTraceId(input.traceId) ? input.traceId : (currentTraceId() ?? newTraceId()),
     ],
   );
-  if (rows[0]) return toJob(rows[0]);
+  if (rows[0]) {
+    const job = toJob(rows[0]);
+    logEnqueued(job, true);
+    return job;
+  }
   const existing = await db.query<JobRow>("select * from jobs where kind = $1 and ref_id = $2", [input.kind, input.refId]);
   if (!existing.rows[0] || existing.rows[0].agent_id !== input.agentId) throw new JobConflictError();
-  return toJob(existing.rows[0]);
+  const job = toJob(existing.rows[0]);
+  logEnqueued(job, false);
+  return job;
+}
+
+/**
+ * `job.enqueued`, under the trace of whatever queued it. The job's own fields are `queuedJobId` and `queuedKind`, because `jobId` and
+ * `kind` are the context's: the job being run when one job queues the next. The trace is the job's, which is the queuer's unless it
+ * already existed. Written when the insert ran; in a transaction that later rolls back, the job never existed.
+ */
+function logEnqueued(job: Job, created: boolean): void {
+  log.info("job.enqueued", {
+    queuedJobId: job.id,
+    queuedKind: job.kind,
+    agentId: job.agentId,
+    created,
+    status: job.status,
+    ...(job.traceId !== null && job.traceId !== currentTraceId() ? { queuedTraceId: job.traceId } : {}),
+  });
 }
 
 /**

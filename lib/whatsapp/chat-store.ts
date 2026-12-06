@@ -2,6 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { mkdir, readdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 import pg from "pg";
+import { errorFields, log } from "../log";
 import type { ChatContext, MessageTarget, WhatsAppIntent } from "./contracts";
 
 type RunRequest = {
@@ -129,7 +130,8 @@ function postgresChatStore(directory: string, connectionString: string): ChatSto
     connectionString, application_name: "teach-agent-whatsapp", max: 4, connectionTimeoutMillis: 5_000, statement_timeout: 10_000,
   });
   // pg emits an error on the pool if an idle connection closes unexpectedly.
-  pool.on("error", () => console.error("WhatsApp conversation database connection was interrupted."));
+  // The class and code only: a database error's message can quote what was being written.
+  pool.on("error", (error) => log.error("whatsapp.store_connection_failed", errorFields(error)));
   let setup: Promise<void> | undefined;
   let closing: Promise<void> | undefined;
 

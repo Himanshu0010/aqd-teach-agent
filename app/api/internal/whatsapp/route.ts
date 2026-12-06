@@ -1,6 +1,7 @@
 import { timingSafeEqual } from "node:crypto";
 import * as v from "valibot";
-import { newTraceId, traceIdFromHeaders, withLogContext } from "@/lib/log";
+import { withRequestLog, type RequestNote } from "@/lib/http-log";
+import { errorFields, log, maskPhoneNumber } from "@/lib/log";
 import { readCapped } from "@/lib/read-body";
 import { isSafeId } from "@/lib/store";
 import { WhatsAppBackendError } from "@/lib/whatsapp/contracts";
@@ -77,15 +78,19 @@ async function dispatch(request: v.InferOutput<typeof body>): Promise<unknown> {
   }
 }
 
+/** Calls the bot makes on a timer while a run is active or to look for notices: logged at debug when they succeed, so polling is not a line every few seconds. */
+const POLLING_OPS: ReadonlySet<string> = new Set(["authorize", "getRun"]);
+
 /**
  * Each call runs under the trace of the WhatsApp message the bot is handling (its `x-aqd-trace-id`), or a new one, so the turn it
- * records and the jobs it queues carry it (docs/platform/ARCHITECTURE.md, "Logs and traces").
+ * records and the jobs it queues carry it (docs/platform/ARCHITECTURE.md, "Logs and traces"). It is logged as `http.request` with the
+ * operation and the masked phone; a notice poll that found nothing, and the bot's run polling, only at debug.
  */
 export function POST(req: Request) {
-  return withLogContext({ traceId: traceIdFromHeaders(req.headers) ?? newTraceId() }, () => handle(req));
+  return withRequestLog(req, (note) => handle(req, note), { trace: "header" });
 }
 
-async function handle(req: Request) {
+async function handle(req: Request, note: RequestNote) {
   if (!validWorker(req)) return Response.json({ error: "Not found." }, { status: 404, headers });
   const raw = await readCapped(req, 64 * 1024);
   if (raw === undefined) return Response.json({ error: "Request too large." }, { status: 413, headers });
@@ -97,12 +102,23 @@ async function handle(req: Request) {
   }
   const validated = v.safeParse(body, parsed);
   if (!validated.success) return Response.json({ error: "Invalid request." }, { status: 400, headers });
+  const request = validated.output;
+  note({ op: request.op, ...("phone" in request ? { phone: maskPhoneNumber(request.phone) } : {}) });
+  if (POLLING_OPS.has(request.op)) note.quiet();
   try {
-    return Response.json({ result: (await dispatch(validated.output)) ?? null }, { headers });
+    const result = await dispatch(request);
+    if (request.op === "claimNotices") {
+      const claimed = Array.isArray(result) ? result.length : 0;
+      note({ notices: claimed });
+      if (claimed === 0) note.quiet();
+    }
+    return Response.json({ result: result ?? null }, { headers });
   } catch (error) {
     if (error instanceof WhatsAppBackendError) {
+      note({ reason: "backend_error" });
       return Response.json({ error: error.message }, { status: error.status, headers });
     }
+    log.error("whatsapp.rpc_failed", { op: request.op, ...errorFields(error) });
     return Response.json({ error: "I couldn't complete the request. Try again shortly." }, { status: 503, headers });
   }
 }

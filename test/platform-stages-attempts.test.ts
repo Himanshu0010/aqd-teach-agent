@@ -455,7 +455,9 @@ test("an observer that throws cannot change a stage's outcome, and the observer 
     assert.equal(seen.length, 1);
     const text = JSON.stringify(seen);
     assert.ok(!text.includes("invoice"), "timings and outcomes only");
-    assert.deepEqual(Object.keys(seen[0] as object).sort(), ["attemptId", "durationMs", "outcome", "reattached", "stage"]);
+    // The model id and what it used (numbers only) are measurements, not content.
+    assert.deepEqual(Object.keys(seen[0] as object).sort(), ["attemptId", "durationMs", "model", "outcome", "reattached", "stage", "usage"]);
+    assert.ok(Object.values((seen[0] as { usage: Record<string, unknown> }).usage).every((value) => typeof value === "number"));
   }, {
     onStage: (event) => {
       seen.push(event);
