@@ -49,7 +49,10 @@ async function configured(pool: pg.Pool, fn: () => Promise<void>): Promise<void>
 }
 
 const none = { forward: 0, review: 0, skip: 0 };
-const quiet = { live: none, shadow: none };
+const noForwards = { sent: 0, queued: 0, unknown: 0, notSent: 0 };
+const quiet = { live: none, shadow: none, liveForwards: noForwards };
+/** Live forwards that were all sent, as the outbox reports them. */
+const sentForwards = (sent: number) => ({ ...noForwards, sent });
 
 // ---------------------------------------------------------------------------------------------------------------
 // Without a database
@@ -75,7 +78,7 @@ test("dashboardUrl links a skill and run only under a secure public URL", () => 
 
 test("emailSkillStatus words every state from stored values only", () => {
   const status = (value: Parameters<typeof emailSkillStatus>[0]) => emailSkillStatus(value);
-  const done = { live: { forward: 3, review: 1, skip: 8 }, shadow: none };
+  const done = { live: { forward: 3, review: 1, skip: 8 }, shadow: none, liveForwards: sentForwards(3) };
   const base = { authoringState: "approved" as const, mode: "live" as const, versionNumber: 2, last24h: done };
   assert.equal(status(base), "Live (it handles mail on its own), version 2. Last 24 hours: 3 forwarded, 1 flagged for review, 8 skipped.");
   assert.equal(
@@ -100,7 +103,7 @@ test("emailSkillStatus words every state from stored values only", () => {
 
 test("emailSkillStatus never words a shadow decision as done, in any mode, and names both when a day has both", () => {
   const status = (value: Parameters<typeof emailSkillStatus>[0]) => emailSkillStatus(value);
-  const shadowed = { live: none, shadow: { forward: 2, review: 1, skip: 0 } };
+  const shadowed = { live: none, shadow: { forward: 2, review: 1, skip: 0 }, liveForwards: noForwards };
   const base = { authoringState: "approved" as const, versionNumber: 1, last24h: shadowed };
   const would = "would have forwarded 2, flagged 1 for review and skipped 0 (shadow mode, nothing sent)";
   assert.equal(status({ ...base, mode: "shadow" }), `Shadow mode (it logs what it would do and sends nothing), version 1. Last 24 hours: ${would}.`);
@@ -108,7 +111,7 @@ test("emailSkillStatus never words a shadow decision as done, in any mode, and n
   assert.equal(status({ ...base, mode: "paused" }), `Paused (it is not handling mail), version 1. Last 24 hours, before it was paused: ${would}.`);
   // Moved from shadow to live within the day: what it did and what it only would have done, each worded for its mode.
   assert.equal(
-    status({ ...base, mode: "live", last24h: { live: { forward: 1, review: 0, skip: 4 }, shadow: shadowed.shadow } }),
+    status({ ...base, mode: "live", last24h: { live: { forward: 1, review: 0, skip: 4 }, shadow: shadowed.shadow, liveForwards: sentForwards(1) } }),
     `Live (it handles mail on its own), version 1. Last 24 hours: 1 forwarded, 0 flagged for review, 4 skipped; ${would}.`,
   );
   for (const mode of ["paused", "shadow", "live"] as const) {
@@ -116,6 +119,24 @@ test("emailSkillStatus never words a shadow decision as done, in any mode, and n
     assert.doesNotMatch(line, /\b2 forward|\b\d+ forwarded/, `${mode}: a shadow count never reads as done`);
     assert.match(line, /would have forwarded 2/, mode);
   }
+});
+
+test("emailSkillStatus says forwarded only for a live forward that was sent, and where the others are", () => {
+  const status = (value: Parameters<typeof emailSkillStatus>[0]) => emailSkillStatus(value);
+  // The review finding: three live forwards, one sent, one stopped by the daily cap, one failed. Only one email went out.
+  const day = { live: { forward: 3, review: 0, skip: 0 }, shadow: none, liveForwards: { ...noForwards, sent: 1, notSent: 2 } };
+  const base = { authoringState: "approved" as const, versionNumber: 1, last24h: day };
+  assert.equal(status({ ...base, mode: "live" }), "Live (it handles mail on its own), version 1. Last 24 hours: 1 forwarded, 2 forwards not sent (stopped or failed), 0 flagged for review, 0 skipped.");
+  // Pausing suppresses the queued forwards: before the pause they were decided, not sent.
+  assert.equal(
+    status({ ...base, mode: "paused", last24h: { ...day, liveForwards: { ...noForwards, notSent: 3 } } }),
+    "Paused (it is not handling mail), version 1. Last 24 hours, before it was paused: 0 forwarded, 3 forwards not sent (stopped or failed), 0 flagged for review, 0 skipped.",
+  );
+  // Still in the outbox, and a send that never reported back: neither is said to be forwarded.
+  assert.equal(
+    status({ ...base, mode: "live", last24h: { live: { forward: 4, review: 1, skip: 2 }, shadow: none, liveForwards: { sent: 0, queued: 3, unknown: 1, notSent: 0 } } }),
+    "Live (it handles mail on its own), version 1. Last 24 hours: 0 forwarded, 3 forwards still queued, 1 forward with an unknown outcome, 1 flagged for review, 2 skipped.",
+  );
 });
 
 test("personalAgentForPhone is null when the platform is not configured, and never touches a database", async () => {
@@ -186,7 +207,7 @@ test("emailSkillSummaries reports each email skill's setup, mode, pinned version
         { action: "forward", ago: "10 days" },
       ],
     });
-    const live = await seedEmailSkill(pool, agent, { title: "Live skill", mode: "live", decisions: [{ action: "forward", mode: "live" }, { action: "review", mode: "live" }] });
+    const live = await seedEmailSkill(pool, agent, { title: "Live skill", mode: "live", decisions: [{ action: "forward", mode: "live", effect: "sent" }, { action: "review", mode: "live" }] });
     const paused = await seedEmailSkill(pool, agent, { title: "Paused skill", mode: "paused" });
 
     const summaries = await emailSkillSummaries(agent.id, pool);
@@ -205,12 +226,12 @@ test("emailSkillSummaries reports each email skill's setup, mode, pinned version
     assert.equal(byTitle["Shadow skill"]!.id, shadow.skill.id);
     assert.equal(byTitle["Shadow skill"]!.mode, "shadow");
     assert.equal(byTitle["Shadow skill"]!.versionNumber, 1);
-    assert.deepEqual(byTitle["Shadow skill"]!.last24h, { live: none, shadow: { forward: 2, review: 1, skip: 1 } }, "only the last 24 hours count");
+    assert.deepEqual(byTitle["Shadow skill"]!.last24h, { live: none, shadow: { forward: 2, review: 1, skip: 1 }, liveForwards: noForwards }, "only the last 24 hours count");
     assert.equal(byTitle["Shadow skill"]!.dashboardUrl, `https://example.com/?skill=${shadow.skill.id}`);
 
     assert.equal(byTitle["Live skill"]!.id, live.skill.id);
     assert.equal(byTitle["Live skill"]!.mode, "live");
-    assert.deepEqual(byTitle["Live skill"]!.last24h, { live: { forward: 1, review: 1, skip: 0 }, shadow: none });
+    assert.deepEqual(byTitle["Live skill"]!.last24h, { live: { forward: 1, review: 1, skip: 0 }, shadow: none, liveForwards: sentForwards(1) });
     assert.equal(byTitle["Paused skill"]!.id, paused.skill.id);
     assert.equal(byTitle["Paused skill"]!.mode, "paused");
   });
@@ -246,7 +267,7 @@ test("emailSkillSummaries reads only the given agent's email skills", { skip }, 
 
     const summaries = await emailSkillSummaries(mine.id, pool);
     assert.deepEqual(summaries.map(({ id }) => id), [own.skill.id], "no other agent's skill and no browser skill");
-    assert.deepEqual(summaries[0]!.last24h, { live: none, shadow: { forward: 0, review: 0, skip: 1 } }, "counts never include another agent's decisions");
+    assert.deepEqual(summaries[0]!.last24h, { live: none, shadow: { forward: 0, review: 0, skip: 1 }, liveForwards: noForwards }, "counts never include another agent's decisions");
     assert.deepEqual((await emailSkillSummaries(theirs.id, pool)).map(({ id }) => id), [foreign.skill.id]);
     assert.deepEqual(await emailSkillSummaries("00000000-0000-4000-8000-000000000000", pool), []);
   });
@@ -260,7 +281,7 @@ test("emailSkillSummaries counts decisions of the skill itself, and holds a skil
     // A decision from an earlier time pinned to the same skill keeps it out of the day's counts without removing the skill.
     await seedDecision(pool, busy, { action: "forward", ago: "2 days" });
     const byTitle = Object.fromEntries((await emailSkillSummaries(agent.id, pool)).map((summary) => [summary.title, summary]));
-    assert.deepEqual(byTitle["Busy"]!.last24h, { live: none, shadow: { forward: 0, review: 2, skip: 1 } });
+    assert.deepEqual(byTitle["Busy"]!.last24h, { live: none, shadow: { forward: 0, review: 2, skip: 1 }, liveForwards: noForwards });
     assert.deepEqual(byTitle["Quiet"]!.last24h, quiet);
   });
 });
@@ -272,20 +293,75 @@ test("emailSkillSummaries counts each decision by the mode it was made in, not t
     await seedEmailSkill(pool, agent, {
       title: "Went live",
       mode: "live",
-      decisions: [{ action: "forward", mode: "shadow", ago: "5 hours" }, { action: "review", mode: "shadow", ago: "4 hours" }, { action: "forward", mode: "live" }],
+      decisions: [{ action: "forward", mode: "shadow", ago: "5 hours" }, { action: "review", mode: "shadow", ago: "4 hours" }, { action: "forward", mode: "live", effect: "sent" }],
     });
     // Paused after a day in shadow mode (the live finding): its decisions were all shadow ones.
     await seedEmailSkill(pool, agent, { title: "Paused after shadow", mode: "paused", decisions: [{ action: "forward", ago: "3 hours" }, { action: "forward", ago: "2 hours" }, { action: "review", ago: "1 hour" }] });
     const byTitle = Object.fromEntries((await emailSkillSummaries(agent.id, pool)).map((summary) => [summary.title, summary]));
-    assert.deepEqual(byTitle["Went live"]!.last24h, { live: { forward: 1, review: 0, skip: 0 }, shadow: { forward: 1, review: 1, skip: 0 } });
+    assert.deepEqual(byTitle["Went live"]!.last24h, { live: { forward: 1, review: 0, skip: 0 }, shadow: { forward: 1, review: 1, skip: 0 }, liveForwards: sentForwards(1) });
     assert.equal(
       emailSkillStatus(byTitle["Went live"]!),
       "Live (it handles mail on its own), version 1. Last 24 hours: 1 forwarded, 0 flagged for review, 0 skipped; would have forwarded 1, flagged 1 for review and skipped 0 (shadow mode, nothing sent).",
     );
-    assert.deepEqual(byTitle["Paused after shadow"]!.last24h, { live: none, shadow: { forward: 2, review: 1, skip: 0 } });
+    assert.deepEqual(byTitle["Paused after shadow"]!.last24h, { live: none, shadow: { forward: 2, review: 1, skip: 0 }, liveForwards: noForwards });
     assert.equal(
       emailSkillStatus(byTitle["Paused after shadow"]!),
       "Paused (it is not handling mail), version 1. Last 24 hours, before it was paused: would have forwarded 2, flagged 1 for review and skipped 0 (shadow mode, nothing sent).",
+    );
+  });
+});
+
+test("emailSkillSummaries counts a live forward as forwarded only when its outbox effect was sent", { skip }, async () => {
+  await withTestSchema(async (pool) => {
+    const agent = await newAgent(pool);
+    // The review finding's probe: three live forwards, sent, stopped by the daily cap, and failed. One email went out.
+    const probe = await seedEmailSkill(pool, agent, {
+      title: "Probe",
+      mode: "live",
+      decisions: (["sent", "suppressed", "failed"] as const).map((effect) => ({ action: "forward" as const, mode: "live" as const, effect })),
+    });
+    // Every effect status, a live forward with no effect at all, and a shadow forward (which never has one).
+    await seedEmailSkill(pool, agent, {
+      title: "Every outcome",
+      mode: "live",
+      decisions: [
+        ...(["sent", "pending", "authorized", "unknown", "failed", "suppressed", "cancelled"] as const).map((effect) => ({ action: "forward" as const, mode: "live" as const, effect })),
+        { action: "forward", mode: "live" },
+        { action: "forward", mode: "shadow", ago: "6 hours" },
+        { action: "review", mode: "live" },
+        { action: "skip", mode: "live" },
+        // A sent forward from before the day counts nowhere.
+        { action: "forward", mode: "live", effect: "sent", ago: "2 days" },
+      ],
+    });
+    // Paused while forwards were queued: the outbox suppressed them as not live.
+    await seedEmailSkill(pool, agent, {
+      title: "Paused with a queue",
+      mode: "paused",
+      decisions: [{ action: "forward", mode: "live", effect: "sent", ago: "3 hours" }, { action: "forward", mode: "live", effect: "suppressed", ago: "1 hour" }, { action: "forward", mode: "live", effect: "suppressed", ago: "1 hour" }],
+    });
+    const byTitle = Object.fromEntries((await emailSkillSummaries(agent.id, pool)).map((summary) => [summary.title, summary]));
+
+    assert.deepEqual(byTitle["Probe"]!.last24h, { live: { forward: 3, review: 0, skip: 0 }, shadow: none, liveForwards: { sent: 1, queued: 0, unknown: 0, notSent: 2 } });
+    assert.equal(
+      emailSkillStatus(byTitle["Probe"]!),
+      "Live (it handles mail on its own), version 1. Last 24 hours: 1 forwarded, 2 forwards not sent (stopped or failed), 0 flagged for review, 0 skipped.",
+    );
+    assert.equal(byTitle["Probe"]!.id, probe.skill.id);
+
+    assert.deepEqual(byTitle["Every outcome"]!.last24h, {
+      live: { forward: 8, review: 1, skip: 1 },
+      shadow: { forward: 1, review: 0, skip: 0 },
+      liveForwards: { sent: 1, queued: 2, unknown: 1, notSent: 4 },
+    });
+    assert.equal(
+      emailSkillStatus(byTitle["Every outcome"]!),
+      "Live (it handles mail on its own), version 1. Last 24 hours: 1 forwarded, 2 forwards still queued, 1 forward with an unknown outcome, 4 forwards not sent (stopped or failed), 1 flagged for review, 1 skipped; would have forwarded 1, flagged 0 for review and skipped 0 (shadow mode, nothing sent).",
+    );
+
+    assert.equal(
+      emailSkillStatus(byTitle["Paused with a queue"]!),
+      "Paused (it is not handling mail), version 1. Last 24 hours, before it was paused: 1 forwarded, 2 forwards not sent (stopped or failed), 0 flagged for review, 0 skipped.",
     );
   });
 });

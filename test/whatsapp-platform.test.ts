@@ -324,7 +324,7 @@ test("an email skill's status reply words its mode and its day for paused, shado
     const shadowDay = [{ action: "forward" as const, ago: "3 hours" }, { action: "forward" as const, ago: "2 hours" }, { action: "review" as const, ago: "1 hour" }];
     const paused = await seedEmailSkill(pool, mine, { title: "Invoice triage", mode: "paused", decisions: shadowDay });
     const shadow = await seedEmailSkill(pool, mine, { title: "Shadow triage", mode: "shadow", decisions: shadowDay });
-    const live = await seedEmailSkill(pool, mine, { title: "Live triage", mode: "live", decisions: [{ action: "forward", mode: "live" }, { action: "review", mode: "live" }] });
+    const live = await seedEmailSkill(pool, mine, { title: "Live triage", mode: "live", decisions: [{ action: "forward", mode: "live", effect: "sent" }, { action: "review", mode: "live" }] });
     const would = "would have forwarded 2, flagged 1 for review and skipped 0 (shadow mode, nothing sent)";
     const cases = [
       [paused, `*Invoice triage* is an email skill.\nPaused (it is not handling mail), version 1. Last 24 hours, before it was paused: ${would}.`],

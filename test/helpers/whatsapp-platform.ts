@@ -23,6 +23,8 @@ export type SeededDecision = {
   ruleId?: string | null;
   /** The sender's address of the message that was decided. Default none. */
   from?: string;
+  /** The status of the outbox effect a live forward wrote, or omitted for none (only a sent one is a forwarded email). */
+  effect?: "pending" | "authorized" | "sent" | "unknown" | "failed" | "suppressed" | "cancelled";
 };
 
 /** An admitted inbound event with a decision pinned to it. The skill needs an approved version to pin. */
@@ -51,6 +53,13 @@ export async function seedDecision(pool: pg.Pool, seed: Pick<Seeded, "agent" | "
       options.reason ?? "No rule matched.",
     ],
   );
+  if (options.effect !== undefined) {
+    await pool.query(
+      `insert into outbox_effects (effect_key, agent_id, skill_id, decision_id, version_id, generation, recipient, payload, payload_hash, status, created_at)
+       values ($1, $2, $3, $4, $5, 1, 'finance@example.com', '{}'::jsonb, $6, $7, now() - $8::interval)`,
+      [sha256Hex(randomUUID()), agent.id, skill.id, decision.rows[0]!.id, version.id, sha256Hex(randomUUID()), options.effect, options.ago ?? "0 seconds"],
+    );
+  }
   return decision.rows[0]!.id;
 }
 
