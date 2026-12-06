@@ -23,6 +23,7 @@ import {
   listOwnerNotices,
   NOTICE_LEASE_MS,
   queueOwnerNotice,
+  REMINDER_HISTORY_MARKER,
   resolveDestination,
   sweepNotices,
   type NoticeKind,
@@ -441,7 +442,8 @@ test("the bot claims the notices of the phones it serves, each held with a lease
 
     // A bot that serves only Alice's phone is given only hers.
     const claimed = await claimWhatsAppNotices(pool, { limit: 10, served: SERVED_ALICE, now });
-    assert.deepEqual(claimed, [{ id: ours.id, phone: ALICE, text: "Mine" }]);
+    // A reminder is the owner's own note, so the bot is told to keep a marker of it in its history, not its text.
+    assert.deepEqual(claimed, [{ id: ours.id, phone: ALICE, text: "Mine", logAs: REMINDER_HISTORY_MARKER }]);
     assert.deepEqual(await statusOf(pool, others.id).then((row) => [row.status, row.attempts]), ["queued", 0], "Bob's notice is untouched");
     const mineRow = (await pool.query("select status, attempts, lease_until from owner_notices where id = $1", [ours.id])).rows[0];
     assert.deepEqual([mineRow.status, mineRow.attempts, mineRow.lease_until.getTime()], ["sending", 1, now.getTime() + NOTICE_LEASE_MS]);
@@ -455,6 +457,15 @@ test("the bot claims the notices of the phones it serves, each held with a lease
     assert.equal(await ackWhatsAppNotice(pool, others.id, { sent: true, providerId: "x" }, { served: SERVED_BOTH }), true, "served, it can be");
     assert.equal(await ackWhatsAppNotice(pool, randomUUID(), { sent: true }, { served: SERVED_BOTH }), false);
     assert.equal(await ackWhatsAppNotice(pool, "not-a-uuid", { sent: true }, { served: SERVED_BOTH }), false);
+  });
+});
+
+test("only a reminder is claimed with a marker for the bot's history: a digest holds counts and subjects, not the owner's words", { skip }, async () => {
+  await withTestSchema(async (pool) => {
+    const mine = await ownerOf(pool, alice);
+    const noon = new Date("2026-11-10T08:00:00Z"); // midday in the default zone, outside the default quiet hours
+    const digest = (await insertNotice(pool, { agentId: mine.id, kind: "daily_digest", dedupeKey: `wa:${randomUUID()}`, subject: "s", body: "Your agent's update", channel: "whatsapp", destination: ALICE, status: "queued", lastError: null, now: noon }))!;
+    assert.deepEqual(await claimWhatsAppNotices(pool, { limit: 10, served: SERVED_ALICE, now: noon }), [{ id: digest.id, phone: ALICE, text: "Your agent's update" }]);
   });
 });
 
@@ -546,7 +557,7 @@ test("a WhatsApp notice that was waiting when the owner turned the channel off, 
     // Back on WhatsApp, a notice is claimed as usual.
     await updateOwnerSettings(pool, agent.id, { notifyChannel: "whatsapp" });
     const third = await whatsappNotice(pool, agent.id, ALICE, { body: "Back on WhatsApp" });
-    assert.deepEqual(await claimWhatsAppNotices(pool, { limit: 5, served: SERVED_ALICE }), [{ id: third.id, phone: ALICE, text: "Back on WhatsApp" }]);
+    assert.deepEqual(await claimWhatsAppNotices(pool, { limit: 5, served: SERVED_ALICE }), [{ id: third.id, phone: ALICE, text: "Back on WhatsApp", logAs: REMINDER_HISTORY_MARKER }]);
   });
 });
 

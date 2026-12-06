@@ -21,6 +21,7 @@ const wait = v.variant("kind", [
 const context = v.object({
   message,
   history: v.pipe(v.array(v.object({ role: v.picklist(["user", "assistant"]), text: message })), v.maxLength(12)),
+  historySince: v.optional(v.pipe(v.number(), v.integer(), v.minValue(0))),
   pending: v.optional(v.object({ skillId: v.optional(id), request: requestText, inputs })),
   run: v.optional(v.object({
     title: v.string(),

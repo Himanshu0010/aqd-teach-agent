@@ -1,8 +1,9 @@
 import { createHash } from "node:crypto";
 import path from "node:path";
+import { ownerTurnRetentionDays } from "../platform/config";
 import { RUNS_DIR } from "../store";
 import { FINISHED } from "../types";
-import { chatStore, type ActiveRun, type ChatState } from "./chat-store";
+import { chatStore, type ActiveRun, type ChatState, type HistoryTurn } from "./chat-store";
 import {
   WhatsAppBackendError,
   type ChatContext,
@@ -23,6 +24,8 @@ const WORKING_DELAY = 2500;
 const NOTICE_POLL = 30_000;
 /** Most notices claimed at a time: each is held for two minutes while the bot sends it. */
 const NOTICE_BATCH = 10;
+/** How often the bot drops the short history that has aged out and the stored turns past their retention. */
+const SWEEP_INTERVAL = 60 * 60_000;
 const RUN_TIMEOUT = 20 * 60_000;
 const INPUT_TIMEOUT = 24 * 60 * 60_000;
 const HISTORY_LIMIT = 128;
@@ -85,9 +88,15 @@ function needsSensitiveInput(skill: WhatsAppSkill) {
   return skill.inputs.some(({ name, source, description }) => source === "secret" || CREDENTIAL.test(name.replaceAll("_", " ")) || CREDENTIAL.test(description));
 }
 
-function recentHistory(state: ChatState, now: number) {
+function recentHistory(state: ChatState, now: number): HistoryTurn[] {
   return state.history && now - state.history.updatedAt < INPUT_TIMEOUT ? state.history.turns : [];
 }
+
+/** When a turn was written: a turn kept before turns carried their time counts as written when the history was last updated. */
+const writtenAt = (state: ChatState, turn: HistoryTurn) => turn.at ?? state.history?.updatedAt ?? 0;
+
+/** The history as the backend is told it: the words only. When each turn was written is the bot's business (see `historySince`). */
+const plainHistory = (turns: HistoryTurn[]): ChatContext["history"] => turns.map(({ role, text }) => ({ role, text }));
 
 function remember(state: ChatState, now: number, ...turns: ChatContext["history"]) {
   const safe = turns.filter(({ text }) => text.trim() && !CREDENTIAL_ASSIGNMENT.test(text))
@@ -95,7 +104,8 @@ function remember(state: ChatState, now: number, ...turns: ChatContext["history"
   if (safe.length) {
     state.history = {
       updatedAt: now,
-      turns: [...recentHistory(state, now), ...safe.map(({ role, text }) => ({ role, text: limit(text, CHAT_TURN_LENGTH) }))].slice(-CHAT_TURNS),
+      // The turns already there keep the time they have: a turn without one is given the history's time before the history moves on.
+      turns: [...recentHistory(state, now).map((turn) => ({ ...turn, at: writtenAt(state, turn) })), ...safe.map(({ role, text }) => ({ role, text: limit(text, CHAT_TURN_LENGTH), at: now }))].slice(-CHAT_TURNS),
     };
   }
   return safe;
@@ -118,6 +128,10 @@ export function createWhatsAppBot(backend: WhatsAppBackend, {
   const working = new Set<string>();
   let pollTimer: ReturnType<typeof setInterval> | undefined;
   let noticeTimer: ReturnType<typeof setInterval> | undefined;
+  let sweepTimer: ReturnType<typeof setInterval> | undefined;
+  let sweeping = false;
+  // The same window as the owner's conversation log in the app. Read now so a bad value stops the bot at start, naming the variable.
+  const turnRetentionMs = ownerTurnRetentionDays() * 86_400_000;
   let delivering = false;
   let scanning = false;
   const polling = new Set<string>();
@@ -306,7 +320,8 @@ export function createWhatsAppBot(backend: WhatsAppBackend, {
       await backend.ackNotice(notice.id, { sent: true, ...(providerId === undefined ? {} : { providerId }) }).catch(() => {});
       try {
         const state = await stateStore.read(notice.phone);
-        await stateStore.save(state, remember(state, Date.now(), { role: "assistant", text }));
+        // A reminder is the owner's own note, so its history entry is a marker: a forget could not otherwise be sure to reach every copy.
+        await stateStore.save(state, remember(state, Date.now(), { role: "assistant", text: notice.logAs ?? text }));
       } catch {
         // The notice is sent and answered; only the note of it in the chat's history is lost.
       }
@@ -331,20 +346,52 @@ export function createWhatsAppBot(backend: WhatsAppBackend, {
     void pollNotices().catch(() => {});
   }
 
+  /**
+   * Retention for what the bot keeps of the conversation: the short history of a chat that has gone quiet for more than a day is of no
+   * use to the model any more (it is dropped from the saved state), and the stored turns are deleted once they are past the same
+   * retention as the owner's conversation log in the app. Nothing reads the stored turns back, so this is all the retention they have.
+   * A chat's state is changed under its own lock, like every other change to it.
+   */
+  async function sweepHistory(now = Date.now()) {
+    if (sweeping || closed) return;
+    sweeping = true;
+    try {
+      for (const phone of await stateStore.phonesWithHistoryBefore(now - INPUT_TIMEOUT)) {
+        await serial(phone, async () => {
+          const state = await stateStore.read(phone);
+          if (!state.history || now - state.history.updatedAt < INPUT_TIMEOUT) return;
+          delete state.history;
+          await stateStore.save(state);
+        });
+      }
+      await stateStore.purgeTurns(now - turnRetentionMs);
+    } finally {
+      sweeping = false;
+    }
+  }
+
+  function wakeSweep() {
+    void sweepHistory().catch(() => console.error("WhatsApp worker could not sweep its old conversation history."));
+  }
+
   function resume() {
     if (closed) return;
     pollTimer ??= setInterval(wake, pollIntervalMs);
     pollTimer.unref?.();
     noticeTimer ??= setInterval(wakeNotices, noticePollMs);
     noticeTimer.unref?.();
+    sweepTimer ??= setInterval(wakeSweep, SWEEP_INTERVAL);
+    sweepTimer.unref?.();
     wake();
     wakeNotices();
+    wakeSweep();
   }
 
   async function close() {
     closed = true;
     clearInterval(pollTimer);
     clearInterval(noticeTimer);
+    clearInterval(sweepTimer);
     for (const timer of timers.values()) clearTimeout(timer);
     timers.clear();
     if (locks.size) {
@@ -358,11 +405,30 @@ export function createWhatsAppBot(backend: WhatsAppBackend, {
     await stateStore.close();
   }
 
-  async function conversationalReply(state: ChatState, message: IncomingMessage, text: string, reaction: Reaction = "✅") {
+  /** `kept` is what the short history keeps in place of the reply (a marker for a view of what the agent stored about the owner). */
+  async function conversationalReply(state: ChatState, message: IncomingMessage, text: string, reaction: Reaction = "✅", kept?: string) {
     const replyText = limit(text, REPLY_LIMIT);
     await messenger.reply(message.target, replyText);
-    await stateStore.save(state, remember(state, Date.now(), { role: "assistant", text: replyText }));
+    await stateStore.save(state, remember(state, Date.now(), { role: "assistant", text: kept ?? replyText }));
     await finishReaction(message.target, reaction).catch(() => {});
+  }
+
+  /**
+   * The owner forgot at `forgotAt` (the app says so with every decision for an owner who ever did): what this bot wrote at or before it
+   * goes, from the chat's short history, from a pending request, and from the turns stored for it. The app's forget cannot reach this
+   * process or its database. Done once per forget.
+   */
+  async function forgetBefore(state: ChatState, forgotAt: number) {
+    if (forgotAt <= (state.forgotAppliedAt ?? 0)) return;
+    if (state.history) {
+      const turns = state.history.turns.filter((turn) => writtenAt(state, turn) > forgotAt);
+      if (turns.length) state.history = { ...state.history, turns };
+      else delete state.history;
+    }
+    // A request waiting for the owner's next answer is their words too; it lives 24 hours, so it began at its expiry minus that.
+    if (state.pending && state.pending.expiresAt - INPUT_TIMEOUT <= forgotAt) delete state.pending;
+    state.forgotAppliedAt = forgotAt;
+    await stateStore.erase(state, forgotAt);
   }
 
   async function openSecurely(state: ChatState, message: IncomingMessage, url?: string) {
@@ -476,10 +542,13 @@ export function createWhatsAppBot(backend: WhatsAppBackend, {
       return openSecurely(state, message, run?.dashboardUrl);
     }
     const history = recentHistory(state, receivedAt);
+    // The app compares this with the owner's last forget, so a history written before it never reaches the model (see forgetBefore).
+    const historySince = history.length ? Math.min(...history.map((turn) => writtenAt(state, turn))) : undefined;
     const approval = deliveredApproval(active, run, message, receivedAt);
     const context: ChatContext = {
       message: text,
-      history,
+      history: plainHistory(history),
+      ...(historySince === undefined ? {} : { historySince }),
       pending: pending && { skillId: pending.skillId, request: pending.request, inputs: pending.inputs },
       run: active && {
         title: active.title,
@@ -494,6 +563,7 @@ export function createWhatsAppBot(backend: WhatsAppBackend, {
     await stateStore.save(state, remember(state, receivedAt, { role: "user", text }));
 
     const decision = await backend.respond(state.phone, context);
+    if (decision.forgotAt !== undefined) await forgetBefore(state, decision.forgotAt);
 
     if (decision.kind === "start") {
       return prepareRun(state, message, decision, pending?.request ?? text, receivedAt);
@@ -513,7 +583,7 @@ export function createWhatsAppBot(backend: WhatsAppBackend, {
     } else {
       delete state.pending;
     }
-    return conversationalReply(state, message, decision.text || errorMessage, decision.clarification ? "❓" : "✅");
+    return conversationalReply(state, message, decision.text || errorMessage, decision.clarification ? "❓" : "✅", decision.logAs);
   }
 
   async function handle(message: IncomingMessage) {
@@ -550,5 +620,5 @@ export function createWhatsAppBot(backend: WhatsAppBackend, {
     });
   }
 
-  return { handle, resume, close, ready: () => stateStore.ready() };
+  return { handle, resume, close, sweep: sweepHistory, ready: () => stateStore.ready() };
 }

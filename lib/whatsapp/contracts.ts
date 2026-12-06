@@ -64,6 +64,12 @@ export type ChatContext = {
   message: string;
   history: { role: "user" | "assistant"; text: string }[];
   /**
+   * When the oldest turn of `history` was written (epoch milliseconds), absent when there is none. The history lives in the bot's own
+   * process and database, which the app cannot reach, so the app compares this with the owner's last forget: a history that has a turn
+   * from before it is left out of the model's input, and the decision says when the owner forgot (`forgotAt`) so that the bot erases it.
+   */
+  historySince?: number;
+  /**
    * What the personal agent knows about this person (profile, memory, earlier skills, the rolling summary), as one block of text
    * written by `renderOwnerContext`, or absent when there is nothing. The backend fills it; the chat model reads it as data.
    */
@@ -86,10 +92,29 @@ export type ChatContext = {
   };
 };
 
-export type ChatDecision =
-  | { kind: "reply"; text: string; clarification?: boolean; pending?: ChatContext["pending"] }
+export type ChatDecision = (
+  | {
+      kind: "reply";
+      text: string;
+      clarification?: boolean;
+      pending?: ChatContext["pending"];
+      /**
+       * What the bot keeps in its short history in place of `text` when the reply is a view of what the agent stored about the owner
+       * (MEMORY, PROFILE, REMINDERS): the same marker the owner's conversation log keeps. A copy of the view in the bot's history would
+       * outlive the entry the owner forgets.
+       */
+      logAs?: string;
+    }
   | { kind: "start"; skillId: string; inputs: Record<string, string>; intent: WhatsAppIntent }
-  | { kind: "control"; action: "approve" | "decline" | "answer" | "revise" | "stop"; text?: string };
+  | { kind: "control"; action: "approve" | "decline" | "answer" | "revise" | "stop"; text?: string }
+) & {
+  /**
+   * When the owner last forgot (FORGET ALL on WhatsApp, or the dashboard's forget), in epoch milliseconds, set on every decision for an
+   * owner who ever did. The bot erases what it wrote at or before it: its short history of the chat, a pending request, and the turns it
+   * stored. The bot's conversation store is another process and database, which the app's own forget cannot reach.
+   */
+  forgotAt?: number;
+};
 
 export type WhatsAppRun = {
   id: string;
@@ -110,7 +135,13 @@ export type RunControl =
   | { action: "stop" };
 
 /** A message the agent sends its owner on its own (a digest, a reminder), claimed by the bot to deliver to the owner's chat. */
-export type WhatsAppNotice = { id: string; phone: string; text: string };
+export type WhatsAppNotice = {
+  id: string;
+  phone: string;
+  text: string;
+  /** What the bot keeps in its short history in place of `text`. A reminder's text is the owner's own note, which a forget has to be able to reach. */
+  logAs?: string;
+};
 
 export type NoticeAck = { sent: boolean; providerId?: string };
 

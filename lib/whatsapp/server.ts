@@ -98,7 +98,31 @@ async function answerCommand(side: OwnerSide, phone: string, message: string): P
     text = logged = COMMAND_FAILED;
   }
   await recordOwnerTurnSafely(side.db, { agentId: side.agent.id, channel: "whatsapp", kind: "command", ownerText: message, replyText: logged }, { review: false });
-  return { kind: "reply", text };
+  // The bot keeps the same marker in its own short history, for the same reason the log does.
+  return { kind: "reply", text, ...(logged === text ? {} : { logAs: logged }) };
+}
+
+/**
+ * When the owner last forgot, in epoch milliseconds: null when never, undefined when it cannot be read. The bot's short history of the
+ * chat and the turns it stored live in another process and database, which a forget here cannot reach, so every decision tells the bot
+ * when the owner forgot and it erases what it wrote up to then.
+ */
+async function lastForget(side: OwnerSide): Promise<number | null | undefined> {
+  try {
+    const { rows } = await side.db.query<{ forgot_at: Date | null }>("select forgot_at from personal_agents where id = $1", [side.agent.id]);
+    return rows[0]?.forgot_at?.getTime() ?? null;
+  } catch (error) {
+    console.warn(`WhatsApp could not read when the owner last forgot: ${describeError(error)}.`);
+    return undefined;
+  }
+}
+
+/** The bot's history as the model may see it: nothing of it once the owner forgot after its oldest turn, or when that cannot be told. */
+function historyAfterForget(context: ChatContext, forgotAt: number | null | undefined): ChatContext["history"] {
+  if (context.history.length === 0 || forgotAt === null) return context.history;
+  // An unreadable forget leaves no way to know what the owner has forgotten, and a bot that did not say when its history began is as unknown.
+  if (forgotAt === undefined || context.historySince === undefined || forgotAt >= context.historySince) return [];
+  return context.history;
 }
 
 /** What the agent knows about the owner, as the block the chat model reads; undefined when there is nothing or it cannot be read. */
@@ -258,10 +282,11 @@ export const whatsappServer: WhatsAppBackend = {
     void catalogReads.catch(() => undefined);
     const side = await ownerSide(phone);
     // A registered command (HELP, PROFILE, ...) is answered by code, before any model call.
-    if (side) {
-      const answered = await answerCommand(side, phone, context.message);
-      if (answered) return answered;
-    }
+    const answered = side ? await answerCommand(side, phone, context.message) : undefined;
+    // Read after a command: FORGET ALL moves it, and the bot is told in this very reply.
+    const forgotAt = side ? await lastForget(side) : null;
+    const told = (decision: ChatDecision): ChatDecision => (typeof forgotAt === "number" ? { ...decision, forgotAt } : decision);
+    if (answered) return told(answered);
     // The owner's words go in their conversation log before the model is asked, and the reply is added once it is known.
     const [[summaries, email], turn, known, localTime] = await Promise.all([
       catalogReads,
@@ -272,12 +297,13 @@ export const whatsappServer: WhatsAppBackend = {
     const owned = (await Promise.all(summaries.filter(({ error }) => !error).map(({ id }) => ownSkill(owner, id)))).filter((detail) => detail !== undefined).map(skillView);
     const catalog = [...owned, ...email];
     // `owner` and `localTime` are filled here and only here: whatever the caller sent under those names is not what the agent knows about this person.
-    const { owner: _sent, localTime: _clock, ...asked } = context;
-    const proposed = await respondToWhatsApp({ ...asked, ...(known === undefined ? {} : { owner: known }), ...(localTime === undefined ? {} : { localTime }) }, catalog);
+    // `historySince` is for this check alone, and is not part of what the model reads.
+    const { owner: _sent, localTime: _clock, historySince: _since, ...asked } = context;
+    const proposed = await respondToWhatsApp({ ...asked, history: historyAfterForget(context, forgotAt), ...(known === undefined ? {} : { owner: known }), ...(localTime === undefined ? {} : { localTime }) }, catalog);
     // A reminder the model proposed is made (or refused) here, and the bot only ever sees the reply.
     const decision = proposed.kind === "remind" ? await setReminder(side, turn, proposed, { phone, startedAt, message: context.message }) : proposed;
     if (side && turn) await setTurnReply(side.db, side.agent.id, turn.id, renderedReply(decision, catalog));
-    return decision;
+    return told(decision);
   },
 
   async startRun(phone, skillId, fields, requestId, intent) {

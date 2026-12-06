@@ -327,7 +327,8 @@ test("REMINDERS and CANCEL REMINDERS are answered by code, and a message that on
     assert.match(list.result.text, /^Your reminders \(1\):\n1\. .*\(Asia\/Dubai\): Call Sam\nSend CANCEL REMINDERS to cancel them all\.$/);
     assert.ok(!list.result.text.includes("Bob's own"), "another person's reminders are never listed");
     assert.deepEqual((await respond(ALICE, "/Cancel Reminders")).result, { kind: "reply", text: "Cancelled 1 reminder." });
-    assert.deepEqual((await respond(ALICE, "REMINDERS")).result, { kind: "reply", text: "No reminders scheduled." });
+    // The bot's own short history keeps the same marker the log does, never the list.
+    assert.deepEqual((await respond(ALICE, "REMINDERS")).result, { kind: "reply", text: "No reminders scheduled.", logAs: "[reminders shown]" });
     assert.equal(modelCalls, 0, "the model was not asked for any of them");
     assert.equal((await remindersOf(pool, theirs.id)).length, 1, "Bob's reminder is still there");
     assert.equal((await remindersOf(pool, mine.id)).length, 0);

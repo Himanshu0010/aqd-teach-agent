@@ -245,6 +245,7 @@ Retention (`lib/platform/retention.ts`, existing hourly sweep):
 - `owner_turns` older than `AQD_OWNER_TURN_RETENTION_DAYS` (default 180) are deleted. The summary keeps the gist.
 - `owner_notices` older than 90 days are deleted.
 - `email_challenges` past expiry are deleted.
+- The WhatsApp bot's own copy of the conversation is not in this database: it sweeps its short histories and stored turns itself, and a forget is told to it (Integration, item 12).
 - The `result` of settled `memory_review` and `owner_summary` stage attempts, once their job is over and they are 7 days old, is replaced by an empty one valid for the stage's schema (`clearOwnerStageResults`). It is the model's rewording of the owner's words (the whole summary), and the attempt row would otherwise keep a second copy past the turns' retention and past a forget. `OwnerPurgeCounts` counts them as `ownerStageResults`.
 
 ## Module layout
@@ -749,7 +750,7 @@ As built (`schedules.ts`, `schedule-content.ts`):
 - **WhatsApp.** The bot (`scripts/whatsapp.ts`, `lib/whatsapp/bot.ts`) polls the app over the existing internal loopback RPC every 30 s, through new `WhatsAppBackend` methods:
   - `claimNotices(limit)` marks notices for phones that the bot serves as `sending` with a 2-minute lease and returns them;
   - `ackNotice(id, {sent: boolean, providerId?})` records the outcome. An expired lease becomes `unknown`, and is not re-sent.
-  - The bot sends each claimed notice to the phone's chat with `messenger.reply`, adapting the target shape as the transport needs. It also records the notice in that chat's short history so the model knows what it said.
+  - The bot sends each claimed notice to the phone's chat with `messenger.reply`, adapting the target shape as the transport needs. It also records the notice in that chat's short history so the model knows what it said (a reminder, which is the owner's own note, as the marker `[reminder sent]` the claim gives it in `logAs`, so that a forget can be sure to reach every copy; see "The bot's own copy of the conversation").
 - **Email verification.**
   - `POST /api/agent/profile/email {address}` creates or replaces the challenge with a 6-digit code (sha256 stored, 15 minutes). There are at most 3 sends per hour per agent.
   - It sends an `email_code` notice to that address. This is the only kind that may go to an unverified address, and it bypasses quiet hours and the cap.
@@ -818,6 +819,14 @@ The four PRs were built apart and merged into one branch. This section lists wha
 10. **Small robustness.** `findOwnerCommand` skips a command whose `match` throws (the log names the command only). `renderDigest` names at most eight waiting and eight paused skills and keeps the dashboard link as the last line. The worker's health line and alerts report owner notices in `unknown` (`unknown_notices=`), as they report unknown outbox effects.
 11. **The wiring, checked.** The activation route calls `refreshSkillRecallSafely` and `ensureDefaultSchedules`; the goal and answers turns queue `memory.review` (and approvals, activations and commands queue none); `PlatformWorker.handledKinds` lists the kinds the default wiring handles and a test holds that it is every `JobKind`, and that every kind is leased in `LEASE_ORDER`; the WhatsApp `respond` path records the turn, answers a command before the model, and makes a reminder from a `remind` decision; the Memory tab shows the newest summary.
 
+12. **The bot's own copy of the conversation is forgettable** (the review of the integration). The WhatsApp bot keeps its own record of each chat, in its own process and database: a short history (the last 8 turns, 24 hours) in its state file or in `teach_whatsapp_chats`, and, with `AQD_WHATSAPP_DATABASE_URL`, every turn in `teach_whatsapp_turns`. The chat model is shown the short history, so a forget that left it would let the model recite what the owner asked to forget. It is held by five rules:
+    - **The app says when the owner forgot.** Every `respond` decision for an owner who ever forgot carries `forgotAt` (epoch milliseconds, read from `personal_agents.forgot_at` after any command ran, so `FORGET ALL`'s own reply carries it). The bot erases what it wrote at or before it (`forgetBefore`): the turns of the short history, a pending request, and the stored turns (`ChatStore.erase`). It does this once per forget (`ChatState.forgotAppliedAt`). The dashboard's forget is covered the same way, at the owner's next message.
+    - **The model never sees a history from before the forget.** The bot's history turns carry the time they were written, and the request says when the *oldest* one was (`ChatContext.historySince`, not the newest: a notice appended after the forget would otherwise hide the older turns). The app leaves the whole history out of the model's input when the forget is at or after that time, or when the forget cannot be read, or when a bot does not say. The field is bookkeeping and never reaches the model.
+    - **A reply that shows stored data is kept as a marker.** `answerCommand` returns the same `logAs` marker the owner log keeps (`[memory list shown]`, `[profile shown]`, `[reminders shown]`, `[forgot entry 2]`) in the decision, and the bot keeps that in its history in place of the reply. The owner still reads the whole reply.
+    - **A reminder notice is kept as a marker too.** The claim gives a reminder `logAs: [reminder sent]`. Other kinds of notice hold counts and mail subjects, not the owner's words, and are kept as they were said.
+    - **Retention.** Every hour (and when the bot connects) the bot drops the short history of a chat that has been quiet for more than a day, and deletes the stored turns older than `AQD_OWNER_TURN_RETENTION_DAYS` (the same window as the owner log; a bad value stops the bot at start). Nothing reads the stored turns back, so this is all the retention they have. A forget that is told to the bot deletes them sooner.
+
+    What a `FORGET <n>` leaves is unchanged: the owner's own earlier messages stay in the history for a day, as the reply says.
 Two pilot notes. Migration `006_command_turns` has to be run before the app restarts (see PILOT_RUNBOOK.md). And the notice sweep and quiet hours are separate: a notice held by quiet hours at the claim is failed by the sweep after a day, as before.
 
 ## Rules for every PR

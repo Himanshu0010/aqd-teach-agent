@@ -318,7 +318,7 @@ test("through the app the bot is given the notices of the accounts it serves and
     const claimed = await rpc({ op: "claimNotices", limit: 10 });
     assert.equal(claimed.status, 200);
     assert.deepEqual(new Set(claimed.result.map((entry: WhatsAppNotice) => entry.id)), new Set([forAlice.id, forBob.id]));
-    assert.deepEqual(claimed.result.find((entry: WhatsAppNotice) => entry.id === forAlice.id), { id: forAlice.id, phone: ALICE, text: "Reminder: Call Sam" });
+    assert.deepEqual(claimed.result.find((entry: WhatsAppNotice) => entry.id === forAlice.id), { id: forAlice.id, phone: ALICE, text: "Reminder: Call Sam", logAs: "[reminder sent]" });
     const status = async (id: string) => (await pool.query("select status, last_error from owner_notices where id = $1", [id])).rows[0];
     assert.equal((await status(forStranger.id)).status, "queued", "a phone that has no account is not served");
     assert.deepEqual(await status(crossed.id), { status: "suppressed", last_error: "destination_not_account_phone" });

@@ -452,7 +452,10 @@ async function finish(tx: Queryable, notice: Pick<NoticeRow, "id" | "agent_id" |
 // ---------------------------------------------------------------------------------------------------------------
 // WhatsApp: claimed by the bot
 
-export type ClaimedNotice = { id: string; phone: string; text: string };
+/** What the bot's short history of the chat keeps in place of a reminder's text: the text is the owner's own note, and a forget has to be able to reach every copy. */
+export const REMINDER_HISTORY_MARKER = "[reminder sent]";
+
+export type ClaimedNotice = { id: string; phone: string; text: string; logAs?: string };
 
 /**
  * The phones the bot serves, each with the owner of the account it belongs to. A notice is delivered only to a phone in this
@@ -523,7 +526,7 @@ export async function claimWhatsAppNotices(db: Queryable, options: { limit: numb
           "update owner_notices set status = 'sending', attempts = attempts + 1, lease_until = $3, last_error = null, updated_at = $4 where id = $1 and agent_id = $2",
           [row.id, row.agent_id, new Date(now.getTime() + NOTICE_LEASE_MS), now],
         );
-        claimed.push({ id: row.id, phone: row.destination!, text: row.body });
+        claimed.push({ id: row.id, phone: row.destination!, text: row.body, ...(row.kind === "reminder" ? { logAs: REMINDER_HISTORY_MARKER } : {}) });
       }
     }
     return claimed;
