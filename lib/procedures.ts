@@ -5,6 +5,7 @@ import path from "node:path";
 import * as v from "valibot";
 import { compileTask } from "./compile";
 import { legacyStepText } from "./legacy";
+import { log } from "./log";
 import {
   generatedSkill,
   parseTaskSkill,
@@ -115,6 +116,8 @@ export async function inspectProcedure(id: string): Promise<Inspected | undefine
   let task: TaughtTask | undefined;
   let legacy = false;
   let problem: string | undefined;
+  // What the log line says about the problem: a code and the schema paths, never the messages (they quote the taught values).
+  let problemFields: { reason: string; issuePaths?: string[] } | undefined;
   const raw = await readFile(path.join(dir, "task.json"), "utf8").catch(() => undefined);
   let saved: unknown;
   if (raw !== undefined) {
@@ -122,12 +125,16 @@ export async function inspectProcedure(id: string): Promise<Inspected | undefine
       saved = JSON.parse(raw);
     } catch {
       problem = "task.json is not valid JSON";
+      problemFields = { reason: "invalid_json" };
     }
   }
   if (saved !== undefined) {
     const parsed = v.safeParse(TaughtTask, saved);
     if (parsed.success) task = parsed.output;
-    else problem = `task.json is not valid (${parsed.issues.slice(0, 3).map((i) => `${v.getDotPath(i) ?? "root"}: ${i.message}`).join("; ")})`;
+    else {
+      problem = `task.json is not valid (${parsed.issues.slice(0, 3).map((i) => `${v.getDotPath(i) ?? "root"}: ${i.message}`).join("; ")})`;
+      problemFields = { reason: "invalid_task", issuePaths: parsed.issues.slice(0, 3).map((i) => (v.getDotPath(i) ?? "root").split(".").map((part) => (/^[A-Za-z0-9_-]{1,40}$/.test(part) ? part : "*")).join(".")) };
+    }
   }
   if (!task) {
     // No task.json, or an unreadable one: the old procedure.json is the fallback.
@@ -135,14 +142,14 @@ export async function inspectProcedure(id: string): Promise<Inspected | undefine
     if (old && Array.isArray(old.steps)) {
       task = fromLegacy(old);
       legacy = true;
-      if (problem) console.warn(`[procedures] ${id}: ${problem}; showing the legacy procedure.json instead`);
+      if (problemFields) log.warn("procedure.unreadable", { procedureId: id, ...problemFields, fallback: "legacy" });
     }
   }
   const steps = await readJson<RecordedStep[]>(path.join(dir, "steps.json"));
   if (!task) {
     if (!problem && !Array.isArray(steps)) return undefined;
     const canRebuild = Array.isArray(steps) && steps.some((step) => step?.kind && step.kind !== "navigate");
-    if (problem) console.warn(`[procedures] ${id}: ${problem}`);
+    if (problemFields) log.warn("procedure.unreadable", { procedureId: id, ...problemFields, fallback: null });
     const error = problem ?? (canRebuild
       ? "The recording was saved. Build its Flue skill to run it."
       : "No browser actions were recorded. Start a new teaching and demonstrate the task in the live browser.");

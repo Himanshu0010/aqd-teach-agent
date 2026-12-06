@@ -147,6 +147,7 @@ export async function jobById(pool: pg.Pool, kind: JobKind, refId: string, overr
     lastError: row.last_error,
     createdAt: row.created_at,
     updatedAt: row.updated_at,
+    traceId: row.trace_id,
     ...overrides,
   };
 }

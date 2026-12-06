@@ -14,6 +14,9 @@
 //   stopped instead of watching a spinner that never ends.
 // - Nothing here logs or stores mail content. A failure is described by its class and database code, never its message,
 //   since a database error can quote the row it refused, and the row can be mail.
+// - Each job runs inside a log context ({ traceId, jobId, kind, agentId, attempt }, lib/log.ts): every line its handler logs carries
+//   them, and every row it writes, the jobs it queues included, carries its trace id. The trace is the one the job was queued with
+//   (the ingress request, the WhatsApp turn, the job before it), or the job's own id for a job queued before traces existed.
 //
 // Between jobs, each tick sweeps: due schedules are queued as `schedule.run` jobs (sweepDueSchedules, owner/schedules.ts) and
 // unanswered notices are made `unknown` (sweepNotices), stalled sends are made `unknown` (reconcileStalledEffects), research runs whose Gmail
@@ -33,10 +36,12 @@
 import { randomBytes } from "node:crypto";
 import type pg from "pg";
 import { ValiError } from "valibot";
+import { log, withLogContext } from "../log";
 import { agentEmailAddress, ConfigError } from "./config";
 import type { Connection } from "./connections";
 import { parseJobPayload, type JobKind } from "./contracts";
 import { CohortsNotAssignedError, EvidenceSourceNotFoundError } from "./evidence";
+import { readWorkerHealth, type WorkerHealth } from "./health";
 import { stopPlatformFlue } from "./flue";
 import { completeJob, failJob, heartbeat, leaseJobs, type Job } from "./jobs";
 import { handleMailDecide, recordFailedDecisions } from "./decide";
@@ -138,17 +143,25 @@ export class PermanentJobError extends Error {
 
 /**
  * What the handler of a job needs besides the job: a signal that aborts when the worker no longer owns the lease, and, for
- * a mail decision, the shared agent address as it was when the job was leased.
+ * a mail decision, the shared agent address as it was when the job was leased. A handler that only handed its job back to wait,
+ * having done nothing (a notice held by the outbound stop looks again every minute), calls `idle()`: while it keeps doing so, the
+ * job's later leases log job.started and job.settled at debug, so a hold that lasts a day is not three info lines a minute.
+ * `rechecking` says this job's previous lease in this process was such a one.
  */
-export type HandlerContext = { signal: AbortSignal; sharedAddress?: string };
+export type HandlerContext = { signal: AbortSignal; sharedAddress?: string; rechecking?: boolean; idle?(): void };
 
 /** `done` completes the job, `retry` asks for another attempt after a backoff. A thrown error is settled like `retry`, or permanently for a validation error. */
 export type JobHandler = (job: Job, context: HandlerContext) => Promise<"done" | "retry">;
 
-export type LogFields = Record<string, string | number | boolean | null>;
+export type LogFields = Record<string, string | number | boolean | null | readonly string[]>;
 
-/** Receives structured events. Fields are ids, counts, and codes; never mail content or secrets. */
+/**
+ * Receives structured events. Fields are ids, counts, and codes; never mail content or secrets. The default is the process logger
+ * (`log` from lib/log.ts), which adds the job's log context to every line; tests inject their own.
+ */
 export type WorkerLogger = {
+  /** Lines worth having only while debugging (a held job looking again). A logger without it drops them. */
+  debug?(event: string, fields?: LogFields): void;
   info(event: string, fields?: LogFields): void;
   warn(event: string, fields?: LogFields): void;
   error(event: string, fields?: LogFields): void;
@@ -168,6 +181,7 @@ export type PlatformWorkerOptions = {
   concurrency?: number;
   /** Job lease length; heartbeats come every third of it. Default 60 s. */
   leaseMs?: number;
+  /** Where events go. Default the process logger (lib/log.ts). */
   logger?: WorkerLogger;
   /**
    * The shared agent address (mail from it is a loop). Default AQD_AGENT_EMAIL_ADDRESS, read each time mail decisions are
@@ -224,43 +238,6 @@ export type TickResult = {
   released: number;
 };
 
-export type WorkerHealth = {
-  /** Jobs waiting to run (queued, whether or not due). */
-  queued: number;
-  /** How long the oldest due job has been waiting, or null when none is due. */
-  oldestQueuedAgeMs: number | null;
-  /** Effects whose send outcome is unknown and needs an operator. */
-  unknownEffects: number;
-  /**
-   * Notices to an owner (a digest, a reminder, a verification code) that became unknown in the last 24 hours: sent for all anyone can tell,
-   * or not. They are never sent again by themselves, so someone has to look at the channel. Only the last day counts, as for failed jobs:
-   * a notice has no operator route that settles it (only a late answer from the bot can), and one that is unknown stays in the ledger for
-   * 90 days, so counting it for as long would keep the alert on every line of the health output for three months about something nobody can act on.
-   */
-  unknownNotices: number;
-  /** Jobs that failed for good in the last 24 hours. */
-  failedJobs: number;
-  /** Handlers running in this process right now. */
-  inFlight: number;
-  /** What is over its target right now, in a sentence each (see healthAlerts). Empty when nothing is. */
-  alerts: string[];
-};
-
-/** A due job that has waited this long means the worker is behind (the plan's target: 60 seconds from accepted event to decision). */
-export const QUEUE_WAIT_ALERT_MS = 60_000;
-
-/** The alert sentences for a health reading. Pure. */
-export function healthAlerts(health: Omit<WorkerHealth, "alerts">): string[] {
-  const alerts: string[] = [];
-  if (health.oldestQueuedAgeMs !== null && health.oldestQueuedAgeMs > QUEUE_WAIT_ALERT_MS) {
-    alerts.push(`the oldest due job has waited ${Math.round(health.oldestQueuedAgeMs / 1000)} s`);
-  }
-  if (health.unknownEffects > 0) alerts.push(`${health.unknownEffects} send(s) with an unknown outcome need a person`);
-  if (health.unknownNotices > 0) alerts.push(`${health.unknownNotices} notice(s) to an owner with an unknown outcome in the last 24 hours need a person`);
-  if (health.failedJobs > 0) alerts.push(`${health.failedJobs} job(s) failed for good in the last 24 hours`);
-  return alerts;
-}
-
 export interface PlatformWorker {
   /** The lease owner this worker records on every job it leases. */
   readonly owner: string;
@@ -282,14 +259,8 @@ export interface PlatformWorker {
   health(): Promise<WorkerHealth>;
 }
 
-/** Logs one JSON line per event to the console. */
-export function consoleLogger(): WorkerLogger {
-  const write = (level: "info" | "warn" | "error") => (event: string, fields: LogFields = {}) => {
-    const line = JSON.stringify({ ts: new Date().toISOString(), level, event, ...fields });
-    (level === "info" ? console.log : level === "warn" ? console.warn : console.error)(line);
-  };
-  return { info: write("info"), warn: write("warn"), error: write("error") };
-}
+// The health reading lives in health.ts, so the operator's tool and the app can read it without loading the worker.
+export { healthAlerts, QUEUE_WAIT_ALERT_MS, readWorkerHealth, type WorkerHealth } from "./health";
 
 /** Drops every event. */
 export const silentLogger: WorkerLogger = { info() {}, warn() {}, error() {} };
@@ -329,7 +300,14 @@ type Running = {
   beating: boolean;
   timer: NodeJS.Timeout | undefined;
   promise: Promise<Outcome>;
+  /** The job's previous lease in this process only handed it back to wait (see HandlerContext). */
+  rechecking: boolean;
+  /** This lease only handed the job back to wait: the handler called `idle()`. */
+  idle: boolean;
 };
+
+/** Job ids whose last lease here was idle are kept up to this many; past it the set starts again (the next lease of each logs at info once). */
+const MAX_IDLE_JOBS = 10_000;
 
 type Outcome = "done" | "retried" | "failed" | "lost" | "released";
 
@@ -362,6 +340,8 @@ class Worker implements PlatformWorker {
   }
   /** Every handler this process is running. A set of runs, not a map by job id: a lapsed lease can be leased to this worker again while the first handler still runs. */
   private readonly running = new Set<Running>();
+  /** Jobs whose last lease here was idle (see HandlerContext): their next lease logs its start and end at debug. */
+  private readonly idleJobs = new Set<string>();
   private readonly evidenceGates = new Map<string, Gate>();
 
   private loop: Promise<void> | undefined;
@@ -383,7 +363,7 @@ class Worker implements PlatformWorker {
 
   constructor(private readonly options: PlatformWorkerOptions) {
     this.pool = options.pool;
-    this.logger = options.logger ?? consoleLogger();
+    this.logger = options.logger ?? log;
     this.pollMs = positive("pollMs", options.pollMs, DEFAULT_POLL_MS);
     this.concurrency = positive("concurrency", options.concurrency, DEFAULT_CONCURRENCY);
     this.leaseMs = positive("leaseMs", options.leaseMs, DEFAULT_LEASE_MS);
@@ -540,8 +520,13 @@ class Worker implements PlatformWorker {
   }
 
   private launch(job: Job, sharedAddress: string | undefined): Running {
-    const running = { job, runId: runIdOf(job), sharedAddress, abort: new AbortController(), lost: false, abandoned: false, beating: false, timer: undefined } as Running;
-    running.promise = this.execute(running).finally(() => {
+    const running = {
+      job, runId: runIdOf(job), sharedAddress, abort: new AbortController(), lost: false, abandoned: false, beating: false, timer: undefined,
+      rechecking: this.idleJobs.has(job.id), idle: false,
+    } as Running;
+    // Everything the job does (its handler, its heartbeat, the jobs and rows it writes) runs in its log context and trace.
+    const context = { traceId: traceIdOf(job), jobId: job.id, kind: job.kind, agentId: job.agentId, attempt: job.attempts };
+    running.promise = withLogContext(context, () => this.execute(running)).finally(() => {
       clearInterval(running.timer);
       this.running.delete(running);
       this.poke();
@@ -555,6 +540,15 @@ class Worker implements PlatformWorker {
   private async execute(running: Running): Promise<Outcome> {
     const { job } = running;
     const started = Date.now();
+    // A job looking again at what held it last time (see HandlerContext) is not news until it does something.
+    const startedFields = {
+      ...jobFields(job),
+      maxAttempts: job.maxAttempts,
+      // How long the job was due before this lease took it: the queue's share of the latency.
+      waitMs: Math.max(0, started - job.runAfter.getTime()),
+    };
+    if (running.rechecking) this.logger.debug?.("job.started", { ...startedFields, rechecking: true });
+    else this.logger.info("job.started", startedFields);
     this.startHeartbeat(running);
     let outcome: Outcome;
     try {
@@ -563,15 +557,15 @@ class Worker implements PlatformWorker {
     } catch (error) {
       outcome = await this.settleError(running, error);
     }
-    this.logger.info("job.settled", {
-      kind: job.kind,
-      jobId: job.id,
-      agentId: job.agentId,
-      attempt: job.attempts,
-      maxAttempts: job.maxAttempts,
-      outcome,
-      ms: Date.now() - started,
-    });
+    const settledFields = { ...jobFields(job), maxAttempts: job.maxAttempts, outcome, durationMs: Date.now() - started };
+    const idle = running.idle && outcome === "released";
+    if (idle) {
+      if (this.idleJobs.size >= MAX_IDLE_JOBS) this.idleJobs.clear();
+      this.idleJobs.add(job.id);
+    } else this.idleJobs.delete(job.id);
+    // The first idle lease is a state change (the job is now held) and logs at info; the ones after it, until it does work, at debug.
+    if (idle && running.rechecking) this.logger.debug?.("job.settled", { ...settledFields, rechecking: true });
+    else this.logger.info("job.settled", settledFields);
     return outcome;
   }
 
@@ -585,7 +579,14 @@ class Worker implements PlatformWorker {
     }
     const handler = this.handlers[job.kind];
     if (!handler) throw new PermanentJobError(`There is no handler for ${job.kind} jobs.`);
-    const context: HandlerContext = { signal: running.abort.signal, ...(running.sharedAddress === undefined ? {} : { sharedAddress: running.sharedAddress }) };
+    const context: HandlerContext = {
+      signal: running.abort.signal,
+      ...(running.sharedAddress === undefined ? {} : { sharedAddress: running.sharedAddress }),
+      rechecking: running.rechecking,
+      idle: () => {
+        running.idle = true;
+      },
+    };
     if (job.kind === "research.evidence" && running.runId !== null) {
       return this.gateFor(running.runId).run(() => (running.abort.signal.aborted ? Promise.resolve("done" as const) : handler(job, context)));
     }
@@ -604,6 +605,7 @@ class Worker implements PlatformWorker {
     const status = await this.guarded(running, () =>
       failJob(this.pool, job, { error: "The handler asked for another attempt.", retryable: true, backoffMs: this.backoff(job.attempts) }),
     );
+    this.noteFailed(job, status, { reason: "retry_requested" });
     return this.afterFailJob(running, status);
   }
 
@@ -614,7 +616,20 @@ class Worker implements PlatformWorker {
     this.logger.error("job.error", { kind: job.kind, jobId: job.id, agentId: job.agentId, attempt: job.attempts, permanent, error: description });
     if (running.lost || running.abandoned) return "lost";
     const status = await this.guarded(running, () => failJob(this.pool, job, { error: description, retryable: !permanent, backoffMs: this.backoff(job.attempts) }));
+    this.noteFailed(job, status, { reason: permanent ? "permanent_error" : "error", ...errorFields(error) });
     return this.afterFailJob(running, status);
+  }
+
+  /**
+   * `job.failed`, once the queue has recorded the failure: whether the job will run again (a warning) or failed for good (an error).
+   * Nothing when the lease was lost, since this run did not settle the job.
+   */
+  private noteFailed(job: Job, status: "queued" | "failed" | null, fields: LogFields): void {
+    if (status === null) return;
+    const willRetry = status === "queued";
+    const event = { ...jobFields(job), maxAttempts: job.maxAttempts, willRetry, ...fields };
+    if (willRetry) this.logger.warn("job.failed", event);
+    else this.logger.error("job.failed", event);
   }
 
   /**
@@ -711,7 +726,7 @@ class Worker implements PlatformWorker {
       "replay.fresh": (job, context) => this.replayFresh(job, context.signal),
       // The personal layer's schedules and notices (docs/platform/PERSONAL_LAYER.md, PR D).
       "schedule.run": (job) => handleScheduleRun(pool, job, { now: this.now }),
-      "notice.send": (job) => handleNoticeSend(pool, job, { transport, now: this.now, sendDeadlineMs: this.sendDeadlineMs }),
+      "notice.send": (job, context) => handleNoticeSend(pool, job, { transport, now: this.now, sendDeadlineMs: this.sendDeadlineMs, hold: context }),
       // The personal layer (docs/platform/PERSONAL_LAYER.md): what is worth remembering from something the owner said.
       "memory.review": (job, context) => handleMemoryReview(pool, job, { stages, log: (event, fields) => this.logger.info(event, fields) }, { signal: context.signal }),
       // The personal layer (docs/platform/PERSONAL_LAYER.md): the rolling summary of the owner's conversation, once they go quiet.
@@ -957,25 +972,8 @@ class Worker implements PlatformWorker {
 
   // -- health ------------------------------------------------------------------------------------------------------
 
-  async health(): Promise<WorkerHealth> {
-    const { rows } = await this.pool.query<{ queued: number; oldest_ms: number | null; unknown_effects: number; unknown_notices: number; failed_jobs: number }>(
-      `select
-         (select count(*) from jobs where status = 'queued')::int as queued,
-         (select (extract(epoch from (now() - min(run_after))) * 1000)::float8 from jobs where status = 'queued' and run_after <= now()) as oldest_ms,
-         (select count(*) from outbox_effects where status = 'unknown')::int as unknown_effects,
-         (select count(*) from owner_notices where status = 'unknown' and updated_at > now() - interval '24 hours')::int as unknown_notices,
-         (select count(*) from jobs where status = 'failed' and updated_at > now() - interval '24 hours')::int as failed_jobs`,
-    );
-    const row = rows[0]!;
-    const reading = {
-      queued: row.queued,
-      oldestQueuedAgeMs: row.oldest_ms === null ? null : Math.max(0, Math.round(row.oldest_ms)),
-      unknownEffects: row.unknown_effects,
-      unknownNotices: row.unknown_notices,
-      failedJobs: row.failed_jobs,
-      inFlight: this.running.size,
-    };
-    return { ...reading, alerts: healthAlerts(reading) };
+  health(): Promise<WorkerHealth> {
+    return readWorkerHealth(this.pool, this.running.size);
   }
 }
 
@@ -988,6 +986,23 @@ const emptyResult = (): TickResult => ({ leased: 0, done: 0, retried: 0, failed:
 function leasedAddress(context: HandlerContext): string {
   if (context.sharedAddress === undefined) throw new Error("The mail decision was started without the shared agent address.");
   return context.sharedAddress;
+}
+
+/** The trace a job runs under: the one it was queued with, or its own id for a job queued before trace ids existed. */
+function traceIdOf(job: Job): string {
+  return job.traceId ?? job.id;
+}
+
+/** The fields every job event carries, so a logger without the log context (a test's) still sees which job and trace it was. */
+function jobFields(job: Job): LogFields {
+  return { kind: job.kind, jobId: job.id, agentId: job.agentId, attempt: job.attempts, traceId: traceIdOf(job) };
+}
+
+/** An error's class and code, for `job.failed`. Never its message (see describeFailure). */
+function errorFields(error: unknown): LogFields {
+  const name = error instanceof Error && /^[A-Za-z0-9_.$-]{1,60}$/.test(error.name) ? error.name : "Error";
+  const code = (error as { code?: unknown } | null)?.code;
+  return { errorName: name, errorCode: typeof code === "string" && /^[A-Za-z0-9_]{1,40}$/.test(code) ? code : null };
 }
 
 /** The research run a job works for, when its payload names one. Used to bound the batches of one run that run together. */

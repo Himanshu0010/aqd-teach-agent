@@ -146,6 +146,8 @@ export type WhatsAppNotice = {
   text: string;
   /** What the bot keeps in its short history in place of `text`. A reminder's text is the owner's own note, which a forget has to be able to reach. */
   logAs?: string;
+  /** The notice's own trace id (the turn or the occurrence it came from): the bot delivers and answers for it under that trace. */
+  traceId?: string;
 };
 
 export type NoticeAck = { sent: boolean; providerId?: string };

@@ -1,8 +1,8 @@
-// audit_events writer. Audit details are owner-visible history, so mail content never goes in.
+// audit_events writer. Audit details are owner-visible history, so mail content never goes in. Each event records the trace id
+// of the request or job that made it (docs/platform/ARCHITECTURE.md, "Logs and traces").
+import { currentTraceId } from "../log";
+import { MAIL_CONTENT_KEYS } from "../redact";
 import type { Queryable } from "./db";
-
-/** Property names that carry mail content anywhere in the platform (NormalizedMail.text, evidence excerpts, raw MIME). */
-const MAIL_CONTENT_KEYS = new Set(["text", "body", "excerpt", "raw"]);
 
 export type AuditEntry = {
   /** Null for platform-wide operations that belong to no agent. */
@@ -42,7 +42,7 @@ export async function audit(db: Queryable, entry: AuditEntry): Promise<void> {
   if (!entry.actor.trim()) throw new Error("An audit event needs an actor.");
   if (!entry.operation.trim()) throw new Error("An audit event needs an operation.");
   await db.query(
-    "insert into audit_events (agent_id, actor, operation, target, detail) values ($1, $2, $3, $4, $5::jsonb)",
-    [entry.agentId, entry.actor, entry.operation, entry.target ?? null, JSON.stringify(redact(entry.detail ?? {}))],
+    "insert into audit_events (agent_id, actor, operation, target, detail, trace_id) values ($1, $2, $3, $4, $5::jsonb, $6)",
+    [entry.agentId, entry.actor, entry.operation, entry.target ?? null, JSON.stringify(redact(entry.detail ?? {})), currentTraceId()],
   );
 }

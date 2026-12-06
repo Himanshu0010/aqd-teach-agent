@@ -155,7 +155,11 @@ export async function handleSummaryRoll(db: Queryable, job: Pick<Job, "id" | "ag
   for (let request = 0; request < MAX_REQUESTS_PER_JOB; request++) {
     if (deps.signal?.aborted) return "retry";
     const step = await rollOnce(db, job, uptoTurnId, deps);
-    if (step.status === "nothing") return "done";
+    if (step.status === "nothing") {
+      // The turn is gone or forgotten, or a later summary already covers it.
+      deps.log?.("summary.skipped", { agentId: job.agentId, jobId: job.id, reason: "nothing_to_fold", requests: request });
+      return "done";
+    }
     if (step.status === "kept") {
       deps.log?.("summary.kept", { agentId: job.agentId, jobId: job.id, reason: step.reason });
       return step.retry ? "retry" : "done";

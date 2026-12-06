@@ -12,6 +12,7 @@
 // whose model call was in flight when the owner forgot cannot save what it learned from words they have just asked to be forgotten
 // (`applyMemory`, `setProfileField`), and no read after it sees an older turn or summary. The whole thing is one transaction under
 // the lock every memory writer takes, so a write in flight either lands first and is cleared with the rest, or waits and is refused.
+import { log } from "../../log";
 import { audit } from "../audit";
 import { inTransaction, type Queryable } from "../db";
 import { cancelJobs } from "../jobs";
@@ -79,8 +80,9 @@ export async function forgetEverything(db: Queryable, agentId: string, actor: st
       notices,
       jobs,
     };
-    // Counts only: nothing the owner said goes in an audit detail.
+    // Counts only: nothing the owner said goes in an audit detail, or in the log line (the counts per table of what was cleared).
     await audit(tx, { agentId, actor, operation: "owner.forget", target: agentId, detail: { ...counts } });
+    log.info("owner.forgot", { agentId, via: actor.split(":", 1)[0], ...counts });
     return counts;
   });
 }

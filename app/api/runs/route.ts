@@ -1,12 +1,23 @@
-// Start an LLM run of a taught task: POST { procedureId, inputs, secrets, autoApprove }.
+// Start an LLM run of a taught task: POST { procedureId, inputs, secrets, autoApprove }. Both methods are logged as `http.request`
+// under a trace of their own (lib/http-log.ts), and the run itself logs `run.started` and `run.finished` / `run.failed` (lib/runs.ts).
 import { RunInputError, startRun } from "@/lib/runs";
 import { requireUser } from "@/lib/api-auth";
 import { BrowserProfileError } from "@/lib/browser-profile";
+import { withRequestLog } from "@/lib/http-log";
+import { errorFields, log } from "@/lib/log";
 import { isOwner } from "@/lib/ownership";
 import { listWhatsAppRuns } from "@/lib/run-feed";
 import { isSafeId } from "@/lib/store";
 
-export async function GET(req: Request) {
+export function GET(req: Request) {
+  return withRequestLog(req, () => listRuns(req));
+}
+
+export function POST(req: Request) {
+  return withRequestLog(req, () => start(req));
+}
+
+async function listRuns(req: Request) {
   const user = await requireUser(req);
   if (user instanceof Response) return user;
   const headers = { "cache-control": "no-store" };
@@ -21,7 +32,7 @@ const strings = (x: unknown): Record<string, string> =>
     ? Object.fromEntries(Object.entries(x).filter((e): e is [string, string] => typeof e[1] === "string" || typeof e[1] === "number").map(([k, val]) => [k, String(val)]))
     : {};
 
-export async function POST(req: Request) {
+async function start(req: Request) {
   const user = await requireUser(req);
   if (user instanceof Response) return user;
   const body = (await req.json().catch(() => null)) as { procedureId?: unknown; inputs?: unknown; secrets?: unknown; autoApprove?: unknown } | null;
@@ -45,6 +56,7 @@ export async function POST(req: Request) {
     if (e instanceof BrowserProfileError) {
       return Response.json({ error: e.message }, { status: e.code === "busy" ? 409 : 503 });
     }
+    log.error("run.start_failed", { procedureId: body.procedureId, ...errorFields(e) });
     return Response.json({ error: "Could not start the run. Check the server configuration and try again." }, { status: 500 });
   }
 }
