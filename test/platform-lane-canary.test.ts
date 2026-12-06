@@ -8,7 +8,7 @@ import { test } from "node:test";
 import { testDatabaseUrl } from "./helpers/platform-db";
 
 /** Whether the environment says this is a pipeline (`CI` set to anything but an empty or false-looking value). */
-export const inPipeline = (env: NodeJS.ProcessEnv = process.env): boolean => {
+export const inPipeline = (env: Record<string, string | undefined> = process.env): boolean => {
   const value = env.CI?.trim().toLowerCase();
   return value !== undefined && value !== "" && value !== "0" && value !== "false";
 };
